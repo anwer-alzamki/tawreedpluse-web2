@@ -1946,13 +1946,66 @@ describe('WhatsApp AI Commerce Integration', () => {
       expect(malNestedRes.status).toBe(200);
       expect(malNestedRes.body.data).toMatchObject({ received: true, accepted: 0 });
 
-      // 7. Structured logs contain NO secrets, phone numbers, or customer message text
+      // 7. GET verification succeeds with WHATSAPP_ENABLED=false, WHATSAPP_AUTO_REPLY_ENABLED=false, WHATSAPP_TEST_MODE=false
+      const validGet = await request(app.getHttpServer())
+        .get('/api/v1/whatsapp/webhook')
+        .set('User-Agent', 'facebookexternalhit/1.1')
+        .query({ 'hub.mode': 'subscribe', 'hub.verify_token': WA_VERIFY_TOKEN, 'hub.challenge': 'challenge-phase2-ok' });
+      expect(validGet.status).toBe(200);
+      expect(validGet.headers['content-type']).toContain('text/plain');
+      expect(validGet.text).toBe('challenge-phase2-ok');
+
+      // Incorrect token -> 403 JSON
+      const badTokenGet = await request(app.getHttpServer())
+        .get('/api/v1/whatsapp/webhook')
+        .set('User-Agent', 'facebookexternalhit/1.1')
+        .query({ 'hub.mode': 'subscribe', 'hub.verify_token': 'wrong-token-value', 'hub.challenge': 'challenge-1' });
+      expect(badTokenGet.status).toBe(403);
+      expect(badTokenGet.headers['content-type']).toContain('application/json');
+
+      // Missing token -> 403 JSON
+      const missingTokenGet = await request(app.getHttpServer())
+        .get('/api/v1/whatsapp/webhook')
+        .query({ 'hub.mode': 'subscribe', 'hub.challenge': 'challenge-1' });
+      expect(missingTokenGet.status).toBe(403);
+      expect(missingTokenGet.headers['content-type']).toContain('application/json');
+
+      // Bare crawler GET without params -> 403 JSON safely
+      const crawlerGet = await request(app.getHttpServer())
+        .get('/api/v1/whatsapp/webhook')
+        .set('User-Agent', 'facebookexternalhit/1.1');
+      expect(crawlerGet.status).toBe(403);
+      expect(crawlerGet.headers['content-type']).toContain('application/json');
+
+      // Array query params -> 403 JSON safely
+      const arrayTokenGet = await request(app.getHttpServer())
+        .get('/api/v1/whatsapp/webhook')
+        .query({ 'hub.mode': 'subscribe', 'hub.verify_token': [WA_VERIFY_TOKEN, 'extra'], 'hub.challenge': 'challenge-1' });
+      expect(arrayTokenGet.status).toBe(403);
+
+      // Missing challenge -> 403 JSON safely
+      const missingChallengeGet = await request(app.getHttpServer())
+        .get('/api/v1/whatsapp/webhook')
+        .query({ 'hub.mode': 'subscribe', 'hub.verify_token': WA_VERIFY_TOKEN });
+      expect(missingChallengeGet.status).toBe(403);
+
+      // POST missing signature -> still 401
+      const missingSigPost = await request(app.getHttpServer())
+        .post('/api/v1/whatsapp/webhook')
+        .set('Content-Type', 'application/json')
+        .send(signedInbound.raw);
+      expect(missingSigPost.status).toBe(401);
+
+      // 8. Structured logs contain NO secrets, phone numbers, challenge values, or customer message text
       const allLogs = [...logSpy.mock.calls, ...warnSpy.mock.calls].flat().map(String).join('\n');
       expect(allLogs).toContain('whatsapp.inbound.received');
       expect(allLogs).toContain('whatsapp.webhook.duplicate_ignored');
       expect(allLogs).toContain('whatsapp.status.processed');
+      expect(allLogs).toContain('whatsapp.webhook.get_verification_failed');
       expect(allLogs).not.toContain(WA_APP_SECRET);
       expect(allLogs).not.toContain(WA_VERIFY_TOKEN);
+      expect(allLogs).not.toContain('wrong-token-value');
+      expect(allLogs).not.toContain('challenge-phase2-ok');
       expect(allLogs).not.toContain('967771918046');
       expect(allLogs).not.toContain('مرحبا اختبار المرحلة الثانية');
     } finally {

@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DeliveryMethod, InvoiceDeliveryStatus, PaymentMethod, Prisma, WholesaleQualificationStatus } from '@prisma/client';
 import { createHmac } from 'crypto';
@@ -9,7 +9,7 @@ import { detectMessageLanguage, isExplicitConfirmationMessage } from './gemini-c
 import { InvoicePdfService } from './invoice-pdf.service';
 import { WhatsAppClient } from './whatsapp.client';
 import { WhatsAppCommerceToolsService, type ToolExecutionContext } from './whatsapp-commerce.tools';
-import { formatProductCaption } from './whatsapp.service';
+import { WhatsAppService, formatProductCaption } from './whatsapp.service';
 import {
   isValidMetaPayloadShape,
   normalizeWaId,
@@ -656,5 +656,72 @@ describe('Tawreed Plus branding, delivery defaults, JWT migration & PDF invoices
     // Calling again does not duplicate customer delivery
     await service.generateAndDeliver('ord-1', '967771234567');
     expect(waClient.sendDocumentById).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('WhatsAppService.verifyWebhook GET verification', () => {
+  const buildService = (verifyToken: string) =>
+    new WhatsAppService(
+      {} as any,
+      new ConfigService({
+        whatsapp: {
+          enabled: false,
+          autoReplyEnabled: false,
+          sandboxMode: false,
+          verifyToken,
+        },
+      }),
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+    );
+
+  it('succeeds when mode=subscribe, token matches via SHA-256 timingSafeEqual, and outbound flags are false', () => {
+    const svc = buildService('super-secret-verify-token');
+    expect(svc.verifyWebhook('subscribe', 'super-secret-verify-token', 'challenge-999')).toBe('challenge-999');
+  });
+
+  it('rejects missing params, invalid mode, missing config, missing challenge, mismatched token, and array values with safe logs', () => {
+    const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      const svc = buildService('super-secret-verify-token');
+      const unconfigured = buildService('');
+
+      expect(() => svc.verifyWebhook(undefined, undefined, undefined)).toThrow(ForbiddenException);
+      expect(() => svc.verifyWebhook('unsubscribe', 'super-secret-verify-token', 'ch-1')).toThrow(ForbiddenException);
+      expect(() => unconfigured.verifyWebhook('subscribe', 'super-secret-verify-token', 'ch-1')).toThrow(ForbiddenException);
+      expect(() => svc.verifyWebhook('subscribe', 'super-secret-verify-token', '')).toThrow(ForbiddenException);
+      expect(() => svc.verifyWebhook('subscribe', 'wrong-token', 'ch-1')).toThrow(ForbiddenException);
+      expect(() => svc.verifyWebhook('subscribe', ['super-secret-verify-token', 'extra'], 'ch-1')).toThrow(ForbiddenException);
+      expect(() => svc.verifyWebhook('subscribe', 'super-secret-verify-token', ['ch-1', 'ch-2'])).toThrow(ForbiddenException);
+
+      const events = warnSpy.mock.calls.map(([msg]) => JSON.parse(String(msg)));
+      expect(events.map((e) => e.reason)).toEqual([
+        'missing_query_params',
+        'invalid_mode',
+        'missing_verify_token_config',
+        'missing_challenge',
+        'token_mismatch',
+        'token_mismatch',
+        'missing_challenge',
+      ]);
+      for (const e of events) {
+        expect(e).toMatchObject({ event: 'whatsapp.webhook.get_verification_failed' });
+        expect(Object.keys(e).sort()).toEqual(['event', 'hasChallenge', 'hasMode', 'hasToken', 'reason']);
+      }
+      const serialized = warnSpy.mock.calls.flat().map(String).join('\n');
+      expect(serialized).not.toContain('super-secret-verify-token');
+      expect(serialized).not.toContain('wrong-token');
+      expect(serialized).not.toContain('ch-1');
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

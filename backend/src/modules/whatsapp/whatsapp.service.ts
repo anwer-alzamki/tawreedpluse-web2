@@ -8,6 +8,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { createHash, timingSafeEqual } from 'crypto';
 import {
   Prisma,
   WhatsAppConversationStatus,
@@ -93,12 +94,54 @@ export class WhatsAppService implements OnModuleInit {
     return this.queue.driver === 'bullmq' && !isServerless;
   }
 
-  verifyWebhook(mode?: string, token?: string, challenge?: string): string {
+  verifyWebhook(mode?: unknown, token?: unknown, challenge?: unknown): string {
     const s = this.settings;
-    if (mode !== 'subscribe' || !s.verifyToken || token !== s.verifyToken || !challenge) {
+    const modeStr = typeof mode === 'string' ? mode : undefined;
+    const tokenStr = typeof token === 'string' ? token : undefined;
+    const challengeStr = typeof challenge === 'string' ? challenge : undefined;
+
+    const hasMode = Boolean(mode !== undefined && mode !== '');
+    const hasToken = Boolean(token !== undefined && token !== '');
+    const hasChallenge = Boolean(challenge !== undefined && challenge !== '');
+
+    const fail = (
+      reason: 'missing_query_params' | 'invalid_mode' | 'missing_verify_token_config' | 'missing_challenge' | 'token_mismatch',
+    ): never => {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'whatsapp.webhook.get_verification_failed',
+          reason,
+          hasMode,
+          hasToken,
+          hasChallenge,
+        }),
+      );
       throw new ForbiddenException('Webhook verification failed');
+    };
+
+    if (!hasMode && !hasToken && !hasChallenge) {
+      return fail('missing_query_params');
     }
-    return challenge;
+    if (modeStr !== 'subscribe') {
+      return fail('invalid_mode');
+    }
+    if (!s?.verifyToken) {
+      return fail('missing_verify_token_config');
+    }
+    if (!challengeStr) {
+      return fail('missing_challenge');
+    }
+    if (!tokenStr) {
+      return fail('token_mismatch');
+    }
+
+    const providedDigest = createHash('sha256').update(tokenStr, 'utf8').digest();
+    const expectedDigest = createHash('sha256').update(s.verifyToken, 'utf8').digest();
+    if (!timingSafeEqual(providedDigest, expectedDigest)) {
+      return fail('token_mismatch');
+    }
+
+    return challengeStr;
   }
 
   async handleWebhook(rawBody: Buffer | undefined, signatureHeader: string | undefined, payload: MetaWebhookPayload) {
