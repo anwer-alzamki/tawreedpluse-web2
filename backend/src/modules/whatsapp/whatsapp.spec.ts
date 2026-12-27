@@ -1,6 +1,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { BadRequestException, ForbiddenException, Logger, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import { Test } from '@nestjs/testing';
 import { DeliveryMethod, InvoiceDeliveryStatus, PaymentMethod, Prisma, WholesaleQualificationStatus } from '@prisma/client';
 import { createHmac } from 'crypto';
 import { JWT_ACCEPTED_AUDIENCES, JWT_ACCEPTED_ISSUERS, JWT_AUDIENCE, JWT_ISSUER } from '../../common/types/principal';
@@ -8,6 +10,7 @@ import { DEFAULT_DELIVERY_METHODS } from '../delivery/delivery.constants';
 import { detectMessageLanguage, isExplicitConfirmationMessage } from './gemini-commerce.service';
 import { InvoicePdfService } from './invoice-pdf.service';
 import { WhatsAppClient } from './whatsapp.client';
+import { WhatsAppWebhookController } from './whatsapp.controller';
 import { WhatsAppCommerceToolsService, type ToolExecutionContext } from './whatsapp-commerce.tools';
 import { WhatsAppService, formatProductCaption } from './whatsapp.service';
 import {
@@ -722,6 +725,47 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
       expect(serialized).not.toContain('ch-1');
     } finally {
       warnSpy.mockRestore();
+    }
+  });
+
+  it('documents hub.mode, sensitive hub.verify_token, and hub.challenge as required string query parameters in OpenAPI', async () => {
+    const mod = await Test.createTestingModule({
+      controllers: [WhatsAppWebhookController],
+      providers: [{ provide: WhatsAppService, useValue: {} }],
+    }).compile();
+    const app = mod.createNestApplication();
+    app.setGlobalPrefix('api/v1');
+    try {
+      const doc = SwaggerModule.createDocument(app, new DocumentBuilder().setTitle('tawreed').setVersion('1.0').build());
+      const getOp = doc.paths['/api/v1/whatsapp/webhook']?.get;
+      expect(getOp).toBeDefined();
+      const params = (getOp!.parameters ?? []) as Array<Record<string, any>>;
+      expect(params).toHaveLength(3);
+
+      const byName = Object.fromEntries(params.map((p) => [p.name, p]));
+      expect(byName['hub.mode']).toMatchObject({
+        name: 'hub.mode',
+        in: 'query',
+        required: true,
+        schema: { type: 'string', example: 'subscribe' },
+      });
+      expect(byName['hub.verify_token']).toMatchObject({
+        name: 'hub.verify_token',
+        in: 'query',
+        required: true,
+        schema: { type: 'string', format: 'password' },
+      });
+      expect(byName['hub.verify_token'].example).toBeUndefined();
+      expect(byName['hub.verify_token'].schema.example).toBeUndefined();
+      expect(byName['hub.verify_token'].schema.default).toBeUndefined();
+      expect(byName['hub.challenge']).toMatchObject({
+        name: 'hub.challenge',
+        in: 'query',
+        required: true,
+        schema: { type: 'string', example: '123456789' },
+      });
+    } finally {
+      await app.close();
     }
   });
 });

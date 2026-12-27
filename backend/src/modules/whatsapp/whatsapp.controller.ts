@@ -1,5 +1,5 @@
 import { Body, Controller, Get, Headers, HttpCode, Param, ParseIntPipe, Post, Query, Req, Res, StreamableFile } from '@nestjs/common';
-import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { SkipThrottle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
 import { AdminApi, Public, RawResponse, RequirePermissions } from '../../common/decorators';
@@ -19,6 +19,26 @@ export class WhatsAppWebhookController {
   @SkipThrottle()
   @RawResponse()
   @ApiOperation({ summary: 'Meta WhatsApp Cloud API webhook verification challenge' })
+  @ApiQuery({
+    name: 'hub.mode',
+    required: true,
+    type: String,
+    example: 'subscribe',
+    description: 'Meta webhook verification mode (must be "subscribe")',
+  })
+  @ApiQuery({
+    name: 'hub.verify_token',
+    required: true,
+    schema: { type: 'string', format: 'password' },
+    description: 'Sensitive webhook verification token matching configured WHATSAPP_VERIFY_TOKEN',
+  })
+  @ApiQuery({
+    name: 'hub.challenge',
+    required: true,
+    type: String,
+    example: '123456789',
+    description: 'Challenge string echoed back in plain text when verification succeeds',
+  })
   verify(
     @Query('hub.mode') mode: unknown,
     @Query('hub.verify_token') token: unknown,
