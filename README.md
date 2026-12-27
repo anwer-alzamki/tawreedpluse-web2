@@ -1,4 +1,4 @@
-# SHELY Platform
+# tawreedpluse.ye
 
 Monorepo (npm workspaces) with two apps:
 

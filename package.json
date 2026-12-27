@@ -1,8 +1,8 @@
 {
-  "name": "shely-platform",
+  "name": "tawreedpluse.ye",
   "version": "1.0.0",
   "private": true,
-  "description": "SHELY - Luxury Beauty & Cosmetics E-commerce Admin Dashboard and Flutter Backend API",
+  "description": "tawreedpluse.ye - E-commerce Admin Dashboard and Backend API",
   "scripts": {
     "dev:backend": "npm --prefix backend run start:dev",
     "dev:frontend": "npm --prefix frontend run dev",

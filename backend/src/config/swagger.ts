@@ -21,10 +21,10 @@ export function resolveSwaggerUiAssetsDir(): string | undefined {
 
 export function setupSwagger(app: INestApplication) {
   const doc = new DocumentBuilder()
-    .setTitle('SHELY API')
+    .setTitle('tawreedpluse.ye API')
     .setDescription(
       [
-        'REST API for the SHELY admin dashboard (`/admin/*`) and the Flutter mobile app.',
+        'REST API for the tawreedpluse.ye admin dashboard (`/admin/*`) and the Flutter mobile app.',
         '',
         '* Responses use the envelope `{ success, statusCode, message, data, meta? }`.',
         '* Money values are decimal strings (e.g. `"149.00"`).',

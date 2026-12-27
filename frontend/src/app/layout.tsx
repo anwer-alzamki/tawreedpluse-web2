@@ -40,16 +40,16 @@ const cairoLatin = localFont({
 });
 
 export const metadata: Metadata = {
-  title: { default: "SHELY Admin", template: "%s · SHELY Admin" },
-  description: "SHELY beauty & cosmetics store management dashboard",
+  title: { default: "tawreedpluse.ye Admin", template: "%s · tawreedpluse.ye Admin" },
+  description: "tawreedpluse.ye store management dashboard",
   robots: { index: false, follow: false },
   icons: { icon: "/favicon.svg" },
 };
 
 export const viewport: Viewport = {
   themeColor: [
-    { media: "(prefers-color-scheme: light)", color: "#FFF7FA" },
-    { media: "(prefers-color-scheme: dark)", color: "#171114" },
+    { media: "(prefers-color-scheme: light)", color: "#F4FBF8" },
+    { media: "(prefers-color-scheme: dark)", color: "#0F1A16" },
   ],
 };
 

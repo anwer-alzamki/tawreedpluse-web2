@@ -1,7 +1,7 @@
 {
-  "name": "shely-backend",
+  "name": "tawreedpluse-backend",
   "version": "1.0.0",
-  "description": "SHELY Beauty E-commerce RESTful API & Admin Backend",
+  "description": "tawreedpluse.ye E-commerce RESTful API & Admin Backend",
   "private": true,
   "scripts": {
     "build": "nest build -p tsconfig.build.json && node scripts/copy-swagger-assets.cjs",

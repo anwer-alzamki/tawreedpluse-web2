@@ -31,7 +31,7 @@ export function InvoiceView({ id }: { id: string }) {
 
   const { order, store, contact } = query.data;
   const currency = order.currency || BASE_CURRENCY; // orders placed before dual currency keep "SAR"
-  const storeName = store ? pick(store, "storeName") : "SHELY";
+  const storeName = store ? pick(store, "storeName") : "tawreedpluse.ye";
   const storeAddress = store ? (locale === "ar" ? store.addressAr || store.addressEn : store.addressEn || store.addressAr) : null;
   const billTo = addressLines(order.shippingAddress);
   const due = balanceDue(order);

@@ -64,7 +64,7 @@ async function bootstrap() {
   if (config.get<boolean>('swaggerEnabled')) setupSwagger(app);
   const port = config.get<number>('port')!;
   await app.listen(port, '0.0.0.0');
-  Logger.log(`SHELY API listening on http://localhost:${port}/api/v1 (docs: /api/docs)`, 'Bootstrap');
+  Logger.log(`tawreedpluse.ye API listening on http://localhost:${port}/api/v1 (docs: /api/docs)`, 'Bootstrap');
 }
 
 if (require.main === module) {

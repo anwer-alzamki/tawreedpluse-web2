@@ -10,17 +10,17 @@ const config: Config = {
     container: { center: true, padding: "1rem" },
     extend: {
       colors: {
-        // Raw SHELY brand tokens (fixed, theme-independent)
-        shely: {
-          primary: "#E98BAF",
-          deep: "#D96B96",
-          soft: "#FCE8EF",
-          bg: "#FFF7FA",
+        // Raw tawreedpluse.ye brand tokens (fixed, theme-independent)
+        brand: {
+          primary: "#46B192",
+          deep: "#147A5D",
+          soft: "#E3F5EE",
+          bg: "#F4FBF8",
           white: "#FFFFFF",
-          text: "#30252B",
-          muted: "#8B7B83",
-          border: "#F1DCE4",
-          success: "#36A779",
+          text: "#1B2D27",
+          muted: "#546E66",
+          border: "#CEE6DD",
+          success: "#229B68",
           warning: "#E9A23B",
           error: "#DC5B68",
         },
@@ -46,9 +46,9 @@ const config: Config = {
         arabic: ["var(--font-arabic)", "var(--font-arabic-latin)", "system-ui", "sans-serif"],
       },
       boxShadow: {
-        soft: "0 4px 20px -2px rgba(233, 139, 175, 0.12)",
-        card: "0 2px 12px rgba(48, 37, 43, 0.04)",
-        elevated: "0 10px 30px -5px rgba(217, 107, 150, 0.15)",
+        soft: "0 4px 20px -2px rgba(20, 122, 93, 0.12)",
+        card: "0 2px 12px rgba(27, 45, 39, 0.05)",
+        elevated: "0 10px 30px -5px rgba(20, 122, 93, 0.16)",
       },
       borderRadius: {
         card: "16px",

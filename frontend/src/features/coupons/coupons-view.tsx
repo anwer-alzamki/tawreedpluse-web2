@@ -124,7 +124,7 @@ function CouponDialog({ open, onOpenChange, coupon }: { open: boolean; onOpenCha
                   id="c-code"
                   dir="ltr"
                   className="font-mono uppercase"
-                  placeholder="SHELY20"
+                  placeholder="TAWREED20"
                   readOnly={!!coupon && coupon.usedCount > 0}
                   {...form.register("code")}
                   aria-invalid={!!e.code}

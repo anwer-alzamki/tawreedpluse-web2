@@ -76,7 +76,7 @@ export function DraftVariants({
                 </NativeSelect>
               </FormField>
               <FormField label={t("products.variantValue")} htmlFor={`v-${i}-value`} error={e?.value} required>
-                <Input id={`v-${i}-value`} dir="ltr" placeholder="50ml / #E98BAF / L" {...register(`variants.${i}.value`)} />
+                <Input id={`v-${i}-value`} dir="ltr" placeholder="50ml / #46B192 / L" {...register(`variants.${i}.value`)} />
               </FormField>
               <FormField
                 label={`${t("products.additionalPrice")} (${currency})`}

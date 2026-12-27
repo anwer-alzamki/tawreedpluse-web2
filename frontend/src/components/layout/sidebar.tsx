@@ -83,7 +83,7 @@ export function Sidebar() {
         )}
       >
         <div className={cn("flex h-16 items-center border-b border-border px-5", collapsed && "justify-center px-0")}>
-          <Link href="/" aria-label="SHELY dashboard">
+          <Link href="/" aria-label="tawreedpluse.ye dashboard">
             <Logo collapsed={collapsed} subtitle={t("app.tagline")} />
           </Link>
         </div>

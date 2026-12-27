@@ -65,16 +65,16 @@ export function LoginView() {
   return (
     <div className="grid min-h-screen lg:grid-cols-[1.05fr_1fr]">
       {/* Brand panel */}
-      <div className="relative hidden overflow-hidden bg-gradient-to-br from-[#FCE8EF] via-[#F7D3E1] to-[#E98BAF] lg:flex lg:flex-col lg:justify-between lg:p-12">
-        <div className="pointer-events-none absolute -end-24 -top-24 h-96 w-96 rounded-full bg-white/30 blur-3xl" aria-hidden />
-        <div className="pointer-events-none absolute -bottom-32 -start-16 h-[28rem] w-[28rem] rounded-full bg-[#D96B96]/25 blur-3xl" aria-hidden />
-        <Logo className="relative [&_span]:text-[#30252B]" subtitle={t("app.tagline")} />
+      <div className="relative hidden overflow-hidden bg-gradient-to-br from-[#E3F5EE] via-[#B4E4D3] to-[#46B192] lg:flex lg:flex-col lg:justify-between lg:p-12">
+        <div className="pointer-events-none absolute -end-24 -top-24 h-96 w-96 rounded-full bg-white/35 blur-3xl" aria-hidden />
+        <div className="pointer-events-none absolute -bottom-32 -start-16 h-[28rem] w-[28rem] rounded-full bg-[#147A5D]/25 blur-3xl" aria-hidden />
+        <Logo className="relative [&_span]:text-[#1B2D27]" subtitle={t("app.tagline")} />
         <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.6 }} className="relative max-w-md space-y-4">
           <LogoMark className="h-16 w-16 drop-shadow-lg" />
-          <h2 className="font-display text-4xl font-semibold leading-tight text-[#30252B]">{t("auth.brandLine")}</h2>
-          <p className="text-base leading-relaxed text-[#5b4651]">{t("auth.brandBody")}</p>
+          <h2 className="font-display text-4xl font-semibold leading-tight text-[#1B2D27]">{t("auth.brandLine")}</h2>
+          <p className="text-base leading-relaxed text-[#264238]">{t("auth.brandBody")}</p>
         </motion.div>
-        <p className="relative text-xs text-[#5b4651]">© {new Date().getFullYear()} SHELY</p>
+        <p className="relative text-xs text-[#264238]">© {new Date().getFullYear()} tawreedpluse.ye</p>
       </div>
 
       {/* Form panel */}
@@ -106,7 +106,7 @@ export function LoginView() {
                     autoComplete="username"
                     dir="ltr"
                     className="h-11 ps-9 text-start"
-                    placeholder="admin@shely.com"
+                    placeholder="admin@tawreedpluse.ye"
                     aria-invalid={!!form.formState.errors.identifier}
                     {...form.register("identifier")}
                   />

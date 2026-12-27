@@ -11,7 +11,7 @@ export interface ChartTheme {
   axis: string;
 }
 
-const LIGHT: ChartTheme = { series1: "#d96b96", series2: "#2a78d6", series3: "#1baf7a", grid: "#f1dce4", axis: "#8b7b83" };
+const LIGHT: ChartTheme = { series1: "#147a5d", series2: "#2a78d6", series3: "#d99326", grid: "#cee6dd", axis: "#546e66" };
 
 /** Chart colours come from the CSS variables in globals.css so they follow light/dark mode. */
 export function useChartTheme(): ChartTheme {
@@ -36,17 +36,17 @@ export const STATUS_COLORS: Record<string, string> = {
   PENDING: "#E9A23B",
   CONFIRMED: "#2a78d6",
   PROCESSING: "#7c6bd6",
-  SHIPPED: "#d96b96",
+  SHIPPED: "#147a5d",
   DELIVERED: "#1baf7a",
   CANCELLED: "#dc5b68",
-  RETURNED: "#8b7b83",
+  RETURNED: "#546e66",
 };
 
 export const tooltipStyle: React.CSSProperties = {
   background: "rgb(var(--card))",
   border: "1px solid rgb(var(--border))",
   borderRadius: 12,
-  boxShadow: "0 10px 30px -5px rgba(217, 107, 150, 0.15)",
+  boxShadow: "0 10px 30px -5px rgba(20, 122, 93, 0.16)",
   color: "rgb(var(--foreground))",
   fontSize: 12,
   padding: "8px 12px",
