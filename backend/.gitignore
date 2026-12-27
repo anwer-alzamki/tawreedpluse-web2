@@ -2,4 +2,8 @@ node_modules
 dist
 coverage
 .env
+.env.sandbox
+.env*.local
+!.env.example
+!.env.sandbox.example
 *.log

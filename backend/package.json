@@ -8,6 +8,8 @@
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
     "start": "nest start",
     "start:dev": "nest start --watch",
+    "start:sandbox": "ENV_FILE=.env.sandbox nest start --watch",
+    "whatsapp:sandbox": "node scripts/whatsapp-sandbox.cjs",
     "start:debug": "nest start --debug --watch",
     "start:prod": "node dist/main",
     "start:worker": "node dist/worker",

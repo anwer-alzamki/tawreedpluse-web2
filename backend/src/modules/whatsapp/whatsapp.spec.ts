@@ -132,6 +132,52 @@ describe('WhatsAppClient media safety', () => {
     expect(body.text.body).toBe('Product A - 1000 YER');
     fetchSpy.mockRestore();
   });
+
+  it('enforces verified test recipients, tags TEST MODE, and sends hello_world templates in sandbox mode', async () => {
+    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ messages: [{ id: 'wamid.sandbox.1' }] }),
+    } as Response);
+
+    const cfg = new ConfigService({
+      whatsapp: {
+        enabled: true,
+        sandboxMode: true,
+        testRecipients: ['967771918046'],
+        accessToken: 'sandbox-token',
+        phoneNumberId: '1526680273863603',
+        apiVersion: 'v25.0',
+        graphBaseUrl: 'https://graph.facebook.com',
+      },
+    });
+    const client = new WhatsAppClient(cfg);
+
+    // Unverified recipient is blocked before calling Meta Graph API
+    const blocked = await client.sendText('967700000000', 'Hello');
+    expect(blocked).toMatchObject({ status: 'FAILED', errorCode: 'SANDBOX_UNVERIFIED_RECIPIENT' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Verified recipient receives hello_world template on v25.0
+    const tplRes = await client.sendTemplate('967771918046', 'hello_world', 'en_US');
+    expect(tplRes).toEqual({ externalMessageId: 'wamid.sandbox.1', status: 'SENT' });
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'https://graph.facebook.com/v25.0/1526680273863603/messages',
+      expect.objectContaining({ method: 'POST' }),
+    );
+
+    // Outbound text & interactive messages carry explicit TEST MODE markers
+    await client.sendText('+967 771 918 046', 'Wholesale reply');
+    const textPayload = JSON.parse(String((fetchSpy.mock.calls[1][1] as RequestInit).body));
+    expect(textPayload.text.body).toBe('[TEST MODE]\nWholesale reply');
+
+    await client.sendInteractiveButtons('967771918046', 'Choose option', [{ id: 'OPT_1', title: 'Yes' }]);
+    const btnPayload = JSON.parse(String((fetchSpy.mock.calls[2][1] as RequestInit).body));
+    expect(btnPayload.interactive.body.text).toContain('[TEST MODE]');
+    expect(btnPayload.interactive.footer.text).toContain('TEST MODE');
+
+    fetchSpy.mockRestore();
+  });
 });
 
 describe('WhatsAppCommerceToolsService safeguards', () => {

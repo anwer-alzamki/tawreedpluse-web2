@@ -56,6 +56,9 @@ export interface WholesaleConfig {
 /** WhatsApp Business Cloud API & Gemini Commerce integration. Server-side only. */
 export interface WhatsAppConfig {
   enabled: boolean;
+  sandboxMode: boolean;
+  testRecipients: string[];
+  sandboxPhoneNumberIds: string[];
   verifyToken: string;
   appSecret: string;
   accessToken: string;
@@ -134,6 +137,18 @@ export function validateEnv(env: Record<string, unknown>): Record<string, unknow
   return env;
 }
 
+export const DEFAULT_META_SANDBOX_PHONE_NUMBER_IDS = ['1526680273863603'] as const;
+
+export function parseWaRecipientList(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const unique = new Set<string>();
+  for (const part of raw.split(/[,;]+/)) {
+    const digits = part.replace(/\D/g, '');
+    if (digits) unique.add(digits);
+  }
+  return [...unique];
+}
+
 /** Fails startup on a broken WhatsApp integration configuration without leaking secrets. */
 export function validateWhatsAppEnv(env: Record<string, unknown>): void {
   const str = (k: string) => (env[k] === undefined || env[k] === null ? '' : String(env[k]).trim());
@@ -141,15 +156,49 @@ export function validateWhatsAppEnv(env: Record<string, unknown>): void {
   if (rawEnabled && !['1', 'true', 'yes', 'on', '0', 'false', 'no', 'off'].includes(rawEnabled)) {
     throw new Error('WHATSAPP_ENABLED must be true or false');
   }
+  for (const key of ['WHATSAPP_SANDBOX_MODE', 'WHATSAPP_TEST_MODE'] as const) {
+    const rawFlag = str(key).toLowerCase();
+    if (rawFlag && !['1', 'true', 'yes', 'on', '0', 'false', 'no', 'off'].includes(rawFlag)) {
+      throw new Error(`${key} must be true or false`);
+    }
+  }
+  const sandboxMode = bool(str('WHATSAPP_SANDBOX_MODE') || str('WHATSAPP_TEST_MODE'), false);
+  const isProduction =
+    str('NODE_ENV').toLowerCase() === 'production' || str('VERCEL_ENV').toLowerCase() === 'production';
+
+  if (isProduction && sandboxMode) {
+    throw new Error('WhatsApp sandbox TEST MODE (WHATSAPP_SANDBOX_MODE=true) is forbidden in production');
+  }
+
+  const sandboxPhoneIds = new Set<string>([
+    ...DEFAULT_META_SANDBOX_PHONE_NUMBER_IDS,
+    ...parseWaRecipientList(str('WHATSAPP_SANDBOX_PHONE_NUMBER_IDS')),
+  ]);
+  const configuredPhoneId = str('WHATSAPP_PHONE_NUMBER_ID');
+  if (isProduction && bool(rawEnabled, false) && configuredPhoneId && sandboxPhoneIds.has(configuredPhoneId)) {
+    throw new Error('Sandbox test WHATSAPP_PHONE_NUMBER_ID cannot be used in production');
+  }
+
   const mode = str('WHATSAPP_PROCESSING_MODE').toLowerCase();
   if (mode && !['auto', 'inline', 'queue'].includes(mode)) {
     throw new Error('WHATSAPP_PROCESSING_MODE must be auto, inline, or queue');
   }
   const apiVer = str('WHATSAPP_API_VERSION');
   if (apiVer && !/^v\d+\.\d+$/.test(apiVer)) {
-    throw new Error('WHATSAPP_API_VERSION must match format v21.0');
+    throw new Error('WHATSAPP_API_VERSION must match format v25.0');
   }
   if (!bool(rawEnabled, false)) return;
+
+  if (sandboxMode) {
+    const recipients = parseWaRecipientList(str('WHATSAPP_TEST_RECIPIENTS'));
+    if (!recipients.length) {
+      throw new Error('WHATSAPP_SANDBOX_MODE=true requires at least one verified test number in WHATSAPP_TEST_RECIPIENTS');
+    }
+    const invalid = recipients.filter((r) => r.length < 7 || r.length > 15);
+    if (invalid.length) {
+      throw new Error('WHATSAPP_TEST_RECIPIENTS entries must be valid 7-15 digit E.164 phone numbers');
+    }
+  }
 
   const requiredWa = ['WHATSAPP_VERIFY_TOKEN', 'WHATSAPP_APP_SECRET', 'WHATSAPP_ACCESS_TOKEN', 'WHATSAPP_PHONE_NUMBER_ID'].filter(
     (k) => !str(k),
@@ -159,7 +208,7 @@ export function validateWhatsAppEnv(env: Record<string, unknown>): void {
   }
   if (/\s/.test(str('WHATSAPP_ACCESS_TOKEN'))) throw new Error('WHATSAPP_ACCESS_TOKEN must not contain whitespace');
   if (/\s/.test(str('WHATSAPP_APP_SECRET'))) throw new Error('WHATSAPP_APP_SECRET must not contain whitespace');
-  if (!/^\d{5,32}$/.test(str('WHATSAPP_PHONE_NUMBER_ID'))) {
+  if (!/^\d{5,32}$/.test(configuredPhoneId)) {
     throw new Error('WHATSAPP_PHONE_NUMBER_ID must be numeric');
   }
 }
@@ -340,6 +389,14 @@ export default (): AppConfig => {
     },
     whatsapp: {
       enabled: bool(e.WHATSAPP_ENABLED, false),
+      sandboxMode: bool(cleanEnv(e.WHATSAPP_SANDBOX_MODE) || cleanEnv(e.WHATSAPP_TEST_MODE), false),
+      testRecipients: parseWaRecipientList(cleanEnv(e.WHATSAPP_TEST_RECIPIENTS)),
+      sandboxPhoneNumberIds: [
+        ...new Set<string>([
+          ...DEFAULT_META_SANDBOX_PHONE_NUMBER_IDS,
+          ...parseWaRecipientList(cleanEnv(e.WHATSAPP_SANDBOX_PHONE_NUMBER_IDS)),
+        ]),
+      ],
       verifyToken: (cleanEnv(e.WHATSAPP_VERIFY_TOKEN) ?? '').trim(),
       appSecret: (cleanEnv(e.WHATSAPP_APP_SECRET) ?? '').trim(),
       accessToken: (cleanEnv(e.WHATSAPP_ACCESS_TOKEN) ?? '').trim(),

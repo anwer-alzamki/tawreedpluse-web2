@@ -106,3 +106,33 @@ ALLOW_PRODUCTION_DB_WRITE=true npm run prisma:seed
 1. **Instant Feature Kill Switch (Zero Downtime):** Set `WHATSAPP_ENABLED=false` in Vercel / backend environment and redeploy (or disable webhook subscription in Meta Developer Portal). Existing Flutter app, Dashboard, and Orders APIs remain 100% unaffected.
 2. **Deployment Rollback:** Run `vercel rollback <previous-deployment-url>` (or promote the previous ready backend deployment in Vercel Dashboard).
 3. **Database Compatibility:** Because all schema changes are additive (`whatsapp_*` tables and nullable `orders.idempotencyKey`), rolling back application code to the previous release requires **no destructive database rollback**.
+
+---
+
+## 8. Free WhatsApp Cloud API Sandbox (TEST MODE)
+
+Use Meta's official free test WhatsApp Business Account and test phone number for local development and QA without touching production numbers, production databases, or Vercel env vars.
+
+### Sandbox Safeguards
+- **Isolated Env File:** Copy `backend/.env.sandbox.example` to `backend/.env.sandbox` (gitignored) and run with `npm --prefix backend run start:sandbox` (`ENV_FILE=.env.sandbox`).
+- **Explicit `TEST MODE`:** Outbound sandbox texts, image captions, interactive footers, startup logs, webhook responses (`mode: "TEST_MODE"`), and `GET /api/v1/admin/whatsapp/sandbox-status` all clearly identify sandbox mode.
+- **Verified Recipients Only:** When `WHATSAPP_SANDBOX_MODE=true`, both inbound processing and outbound Graph API calls are restricted strictly to phone numbers listed in `WHATSAPP_TEST_RECIPIENTS` (unverified numbers are blocked with `SANDBOX_UNVERIFIED_RECIPIENT`).
+- **Production Guard:** Startup fails immediately if `WHATSAPP_SANDBOX_MODE=true` (`WHATSAPP_TEST_MODE=true`) or Meta's sandbox test `WHATSAPP_PHONE_NUMBER_ID` (`1526680273863603`) is used when `NODE_ENV=production` or `VERCEL_ENV=production`.
+
+### Quick Commands
+```bash
+# Validate sandbox configuration without printing secrets
+npm --prefix backend run whatsapp:sandbox -- verify-env
+
+# Send Meta hello_world template to first verified test recipient
+npm --prefix backend run whatsapp:sandbox -- send-hello
+
+# Start backend in isolated TEST MODE
+npm --prefix backend run start:sandbox
+
+# Expose local webhook over HTTPS (example: Cloudflare Quick Tunnel or ngrok)
+cloudflared tunnel --url http://127.0.0.1:4000
+
+# Verify GET challenge, invalid signature rejection, and duplicate protection locally
+npm --prefix backend run whatsapp:sandbox -- simulate-webhook http://127.0.0.1:4000
+```

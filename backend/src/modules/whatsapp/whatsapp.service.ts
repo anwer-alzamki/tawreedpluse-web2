@@ -61,6 +61,11 @@ export class WhatsAppService implements OnModuleInit {
   ) {}
 
   onModuleInit() {
+    if (this.settings?.sandboxMode) {
+      this.logger.warn(
+        `[TEST MODE] WhatsApp Cloud API running in SANDBOX TEST MODE (api=${this.settings.apiVersion}, phoneNumberId=${this.settings.phoneNumberId}, verifiedRecipients=${this.settings.testRecipients.length})`,
+      );
+    }
     if (this.shouldUseQueue()) {
       this.queue.register<{ eventId: string }>(WHATSAPP_INBOUND_JOB, async (data) => {
         await this.processInboundEvent(data.eventId);
@@ -140,7 +145,13 @@ export class WhatsAppService implements OnModuleInit {
       }
     }
 
-    return { received: true, accepted, duplicates, statusesUpdated };
+    return {
+      received: true,
+      ...(s.sandboxMode ? { mode: 'TEST_MODE', sandboxMode: true } : {}),
+      accepted,
+      duplicates,
+      statusesUpdated,
+    };
   }
 
   private async processStatusEvent(eventId: string, ev: NormalizedStatusEvent) {
@@ -168,7 +179,7 @@ export class WhatsAppService implements OnModuleInit {
     }
   }
 
-  async processInboundEvent(eventId: string): Promise<{ skipped?: boolean; orderNumber?: string }> {
+  async processInboundEvent(eventId: string): Promise<{ skipped?: boolean; blockedUnverified?: boolean; orderNumber?: string }> {
     const claimed = await this.prisma.whatsAppWebhookEvent.updateMany({
       where: {
         id: eventId,
@@ -183,6 +194,19 @@ export class WhatsAppService implements OnModuleInit {
     const ev = row.payload as unknown as NormalizedInboundEvent;
 
     try {
+      if (this.settings?.sandboxMode && !this.waClient.isSandboxRecipientAllowed(ev.waId)) {
+        this.logger.warn('[TEST MODE] Ignored inbound WhatsApp message from unverified test number');
+        await this.prisma.whatsAppWebhookEvent.update({
+          where: { id: eventId },
+          data: {
+            status: WhatsAppWebhookEventStatus.PROCESSED,
+            processedAt: new Date(),
+            lastError: 'TEST MODE: sender is not in WHATSAPP_TEST_RECIPIENTS',
+          },
+        });
+        return { blockedUnverified: true };
+      }
+
       const waCustomer = await this.waCustomers.resolveOrCreate(ev.waId, ev.profileName);
       const conversation = await this.waCustomers.getOrCreateConversation(waCustomer.id);
       const lang: Lang = detectMessageLanguage(ev.textBody, waCustomer.locale === 'en' ? 'en' : 'ar');
@@ -199,7 +223,7 @@ export class WhatsAppService implements OnModuleInit {
         payload: ev.raw,
       });
 
-      await this.waClient.markAsRead(ev.externalMessageId);
+      await this.waClient.markAsRead(ev.externalMessageId, ev.waId);
 
       // Per-customer rate limit protection.
       const allowed = await this.checkRateLimit(waCustomer.customerId);
@@ -543,6 +567,21 @@ export class WhatsAppService implements OnModuleInit {
       this.prisma.whatsAppWebhookEvent.count(),
     ]);
     return paginated(rows, total, page, limit);
+  }
+
+  getSandboxStatus() {
+    const s = this.settings;
+    return {
+      mode: s.sandboxMode ? 'TEST_MODE' : 'LIVE',
+      enabled: s.enabled,
+      sandboxMode: s.sandboxMode,
+      apiVersion: s.apiVersion,
+      phoneNumberId: s.phoneNumberId || null,
+      verifiedTestRecipientCount: s.testRecipients.length,
+      hasAccessToken: Boolean(s.accessToken),
+      hasAppSecret: Boolean(s.appSecret),
+      hasVerifyToken: Boolean(s.verifyToken),
+    };
   }
 }
 

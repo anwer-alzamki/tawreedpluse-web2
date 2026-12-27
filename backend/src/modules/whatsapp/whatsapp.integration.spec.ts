@@ -1578,4 +1578,139 @@ describe('WhatsApp AI Commerce Integration', () => {
     expect(pdfRes.headers['content-type']).toContain('application/pdf');
     expect(pdfRes.body.subarray(0, 5).toString('ascii')).toBe('%PDF-');
   });
+
+  it('enforces verified test recipients, tags TEST MODE replies, and exposes non-secret sandbox-status in sandbox mode', async () => {
+    await app.close();
+    Object.assign(process.env, {
+      NODE_ENV: 'development',
+      WHATSAPP_SANDBOX_MODE: 'true',
+      WHATSAPP_TEST_RECIPIENTS: '967771918046',
+      WHATSAPP_API_VERSION: 'v25.0',
+      WHATSAPP_PHONE_NUMBER_ID: '1526680273863603',
+    });
+
+    const sandboxModule = await Test.createTestingModule({
+      imports: [
+        ConfigModule.forRoot({ isGlobal: true, ignoreEnvFile: true, load: [configuration], cache: false }),
+        JwtModule.register({
+          global: true,
+          secret: JWT_SECRET,
+          signOptions: { issuer: JWT_ISSUER, algorithm: 'HS256' },
+          verifyOptions: { issuer: [...JWT_ACCEPTED_ISSUERS], algorithms: ['HS256'] },
+        }),
+      ],
+      controllers: [WhatsAppWebhookController, AdminWhatsAppController],
+      providers: [
+        CacheService,
+        { provide: QueueService, useValue: { driver: 'inline', register: jest.fn(), add: jest.fn() } },
+        StorageService,
+        GeminiAiClient,
+        ProductsPublicService,
+        InventoryService,
+        CartService,
+        DeliveryService,
+        PaymentMethodsService,
+        CouponsService,
+        OrdersService,
+        CustomersService,
+        { provide: TokenService, useValue: { revokeAllFor: jest.fn(async () => undefined) } },
+        WhatsAppClient,
+        WhatsAppCustomerService,
+        WholesaleQualificationService,
+        InvoicePdfService,
+        WhatsAppCommerceToolsService,
+        GeminiCommerceService,
+        WhatsAppService,
+        { provide: PrismaService, useValue: mock.db },
+        { provide: SettingsService, useValue: { getStore: jest.fn(async () => mock.state.store) } },
+        { provide: ExchangeRateService, useValue: { lockedRate: jest.fn(async () => null) } },
+        { provide: NotificationsService, useValue: { notifyAdmins: jest.fn(async () => undefined), notifyCustomer: jest.fn(async () => undefined) } },
+        {
+          provide: AccessControlService,
+          useValue: {
+            invalidateCustomer: jest.fn(async () => undefined),
+            loadCustomer: async () => null,
+            loadAdmin: async (id: string) =>
+              id === IDS.admin
+                ? {
+                    type: 'admin',
+                    id,
+                    email: 'admin@tawreedpluse.ye',
+                    fullName: 'Admin',
+                    roles: ['ADMIN'],
+                    permissions: ['whatsapp:view'],
+                  }
+                : null,
+          },
+        },
+        { provide: APP_GUARD, useClass: AuthGuard },
+        { provide: APP_GUARD, useClass: PermissionsGuard },
+        { provide: APP_INTERCEPTOR, useClass: TransformInterceptor },
+        { provide: APP_FILTER, useClass: AllExceptionsFilter },
+      ],
+    }).compile();
+
+    app = sandboxModule.createNestApplication<NestExpressApplication>({ rawBody: true });
+    app.setGlobalPrefix('api/v1');
+    app.useBodyParser('json', {
+      limit: '1mb',
+      verify: (req: IncomingMessage & { rawBody?: Buffer }, _res: unknown, buf: Buffer) => {
+        req.rawBody = buf;
+      },
+    });
+    app.useGlobalPipes(createValidationPipe());
+    await app.init();
+    jwt = sandboxModule.get(JwtService);
+
+    // 1. Unverified number is blocked in TEST MODE without calling Meta or Gemini
+    const blockedSigned = signMeta({
+      object: 'whatsapp_business_account',
+      entry: [{ changes: [{ value: { messages: [{ id: 'wamid.unverified.1', from: '967700000000', type: 'text', text: { body: 'مرحبا' } }] } }] }],
+    });
+    const blockedRes = await request(app.getHttpServer())
+      .post('/api/v1/whatsapp/webhook')
+      .set('x-hub-signature-256', blockedSigned.sig)
+      .set('Content-Type', 'application/json')
+      .send(blockedSigned.raw);
+    expect(blockedRes.status).toBe(200);
+    expect(blockedRes.body.data).toMatchObject({ received: true, mode: 'TEST_MODE', sandboxMode: true });
+    expect(fetchCalls.some((c) => c.url.includes('graph.facebook.com'))).toBe(false);
+
+    // 2. Verified test recipient (967771918046) receives TEST MODE reply via v25.0 test phone ID
+    const verifiedSigned = signMeta({
+      object: 'whatsapp_business_account',
+      entry: [{ changes: [{ value: { contacts: [{ wa_id: '967771918046', profile: { name: 'Tester' } }], messages: [{ id: 'wamid.verified.1', from: '967771918046', type: 'text', text: { body: 'hello' } }] } }] }],
+    });
+    const verifiedRes = await request(app.getHttpServer())
+      .post('/api/v1/whatsapp/webhook')
+      .set('x-hub-signature-256', verifiedSigned.sig)
+      .set('Content-Type', 'application/json')
+      .send(verifiedSigned.raw);
+    expect(verifiedRes.status).toBe(200);
+    expect(verifiedRes.body.data).toMatchObject({ received: true, mode: 'TEST_MODE', accepted: 1 });
+    const graphCalls = fetchCalls.filter((c) => c.url.includes('https://graph.facebook.com/v25.0/1526680273863603/messages'));
+    expect(graphCalls.length).toBeGreaterThanOrEqual(1);
+    const replyCall = graphCalls.find((c) => c.body?.type === 'interactive' || c.body?.type === 'text');
+    expect(replyCall).toBeDefined();
+    const sentText = replyCall!.body?.interactive?.body?.text ?? replyCall!.body?.text?.body;
+    expect(sentText).toContain('[TEST MODE]');
+
+    // 3. Admin sandbox-status endpoint returns status without exposing secrets
+    const adminToken = await jwt.signAsync({ sub: IDS.admin, typ: 'admin', email: 'admin@tawreedpluse.ye' }, { audience: JWT_AUDIENCE.admin });
+    const statusRes = await request(app.getHttpServer())
+      .get('/api/v1/admin/whatsapp/sandbox-status')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(statusRes.status).toBe(200);
+    expect(statusRes.body.data).toEqual({
+      mode: 'TEST_MODE',
+      enabled: true,
+      sandboxMode: true,
+      apiVersion: 'v25.0',
+      phoneNumberId: '1526680273863603',
+      verifiedTestRecipientCount: 1,
+      hasAccessToken: true,
+      hasAppSecret: true,
+      hasVerifyToken: true,
+    });
+  });
 });

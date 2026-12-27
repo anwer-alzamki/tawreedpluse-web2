@@ -37,11 +37,14 @@ export class WhatsAppClient {
   get settings(): WhatsAppConfig {
     return (this.config?.get<AppConfig['whatsapp']>('whatsapp') ?? {
       enabled: false,
+      sandboxMode: false,
+      testRecipients: [],
+      sandboxPhoneNumberIds: ['1526680273863603'],
       verifyToken: '',
       appSecret: '',
       accessToken: '',
       phoneNumberId: '',
-      apiVersion: 'v21.0',
+      apiVersion: 'v25.0',
       graphBaseUrl: 'https://graph.facebook.com',
       processingMode: 'auto',
       geminiModel: 'gemini-flash-lite-latest',
@@ -59,9 +62,60 @@ export class WhatsAppClient {
     return s.enabled && Boolean(s.accessToken && s.phoneNumberId);
   }
 
+  get isSandboxMode(): boolean {
+    return Boolean(this.settings?.sandboxMode);
+  }
+
+  isSandboxRecipientAllowed(waId: string): boolean {
+    const s = this.settings;
+    if (!s?.sandboxMode) return true;
+    const normalized = normalizeWaId(waId);
+    if (!normalized) return false;
+    return Array.isArray(s.testRecipients) && s.testRecipients.includes(normalized);
+  }
+
+  private tagSandboxText(text: string): string {
+    if (!this.isSandboxMode) return text;
+    if (text.startsWith('[TEST MODE]')) return text;
+    return `[TEST MODE]\n${text}`;
+  }
+
+  private tagSandboxInline(text: string): string {
+    if (!this.isSandboxMode) return text;
+    if (text.startsWith('[TEST MODE]')) return text;
+    return `[TEST MODE] ${text}`;
+  }
+
+  private sandboxFooter(footerText?: string): string | undefined {
+    if (!this.isSandboxMode) return footerText;
+    if (footerText?.includes('TEST MODE')) return footerText;
+    return footerText ? `TEST MODE · ${footerText}` : 'TEST MODE · tawreedpluse.ye';
+  }
+
+  async sendTemplate(
+    toWaId: string,
+    templateName: string,
+    languageCode = 'en_US',
+    components?: Array<Record<string, unknown>>,
+  ): Promise<WhatsAppSendResult> {
+    const name = templateName.trim();
+    if (!name) return { externalMessageId: null, status: 'FAILED', errorMessage: 'Empty template name' };
+    return this.sendGraphMessage({
+      messaging_product: 'whatsapp',
+      to: normalizeWaId(toWaId),
+      type: 'template',
+      template: {
+        name,
+        language: { code: languageCode },
+        ...(components?.length ? { components } : {}),
+      },
+    });
+  }
+
   async sendText(toWaId: string, body: string): Promise<WhatsAppSendResult> {
-    const text = body.trim();
-    if (!text) return { externalMessageId: null, status: 'FAILED', errorMessage: 'Empty message body' };
+    const trimmed = body.trim();
+    if (!trimmed) return { externalMessageId: null, status: 'FAILED', errorMessage: 'Empty message body' };
+    const text = this.tagSandboxText(trimmed);
     const chunks = chunkText(text, 3900);
     let lastResult: WhatsAppSendResult = { externalMessageId: null, status: 'FAILED' };
     for (const chunk of chunks) {
@@ -77,9 +131,12 @@ export class WhatsAppClient {
   }
 
   async sendImage(toWaId: string, imageUrl: string, caption?: string): Promise<WhatsAppSendResult> {
+    const taggedCaption = caption ? this.tagSandboxInline(caption) : undefined;
     if (!isPublicHttpsUrl(imageUrl)) {
       this.logger.warn(`Skipping non-HTTPS WhatsApp image URL`);
-      return caption ? this.sendText(toWaId, caption) : { externalMessageId: null, status: 'FAILED', errorMessage: 'Invalid image URL' };
+      return taggedCaption
+        ? this.sendText(toWaId, taggedCaption)
+        : { externalMessageId: null, status: 'FAILED', errorMessage: 'Invalid image URL' };
     }
     const res = await this.sendGraphMessage({
       messaging_product: 'whatsapp',
@@ -88,12 +145,12 @@ export class WhatsAppClient {
       type: 'image',
       image: {
         link: imageUrl,
-        ...(caption ? { caption: caption.slice(0, 1024) } : {}),
+        ...(taggedCaption ? { caption: taggedCaption.slice(0, 1024) } : {}),
       },
     });
-    if (res.status === 'FAILED' && caption) {
+    if (res.status === 'FAILED' && res.errorCode !== 'SANDBOX_UNVERIFIED_RECIPIENT' && taggedCaption) {
       // Fall back to plain text if Meta rejects the remote image fetch so the customer still gets the product info.
-      return this.sendText(toWaId, caption);
+      return this.sendText(toWaId, taggedCaption);
     }
     return res;
   }
@@ -109,6 +166,7 @@ export class WhatsAppClient {
       reply: { id: b.id.slice(0, 256), title: b.title.slice(0, 20) },
     }));
     if (!safeButtons.length) return this.sendText(toWaId, bodyText);
+    const footer = this.sandboxFooter(opts?.footerText);
     return this.sendGraphMessage({
       messaging_product: 'whatsapp',
       recipient_type: 'individual',
@@ -117,8 +175,8 @@ export class WhatsAppClient {
       interactive: {
         type: 'button',
         ...(opts?.headerText ? { header: { type: 'text', text: opts.headerText.slice(0, 60) } } : {}),
-        body: { text: bodyText.slice(0, 1024) },
-        ...(opts?.footerText ? { footer: { text: opts.footerText.slice(0, 60) } } : {}),
+        body: { text: this.tagSandboxText(bodyText).slice(0, 1024) },
+        ...(footer ? { footer: { text: footer.slice(0, 60) } } : {}),
         action: { buttons: safeButtons },
       },
     });
@@ -143,6 +201,7 @@ export class WhatsAppClient {
         })),
       }));
     if (!safeSections.length) return this.sendText(toWaId, bodyText);
+    const footer = this.sandboxFooter(opts?.footerText);
     return this.sendGraphMessage({
       messaging_product: 'whatsapp',
       recipient_type: 'individual',
@@ -151,8 +210,8 @@ export class WhatsAppClient {
       interactive: {
         type: 'list',
         ...(opts?.headerText ? { header: { type: 'text', text: opts.headerText.slice(0, 60) } } : {}),
-        body: { text: bodyText.slice(0, 1024) },
-        ...(opts?.footerText ? { footer: { text: opts.footerText.slice(0, 60) } } : {}),
+        body: { text: this.tagSandboxText(bodyText).slice(0, 1024) },
+        ...(footer ? { footer: { text: footer.slice(0, 60) } } : {}),
         action: {
           button: buttonLabel.slice(0, 20),
           sections: safeSections,
@@ -183,6 +242,7 @@ export class WhatsAppClient {
   }
 
   async sendDocumentById(toWaId: string, mediaId: string, filename: string, caption?: string): Promise<WhatsAppSendResult> {
+    const taggedCaption = caption ? this.tagSandboxInline(caption) : undefined;
     return this.sendGraphMessage({
       messaging_product: 'whatsapp',
       recipient_type: 'individual',
@@ -191,7 +251,7 @@ export class WhatsAppClient {
       document: {
         id: mediaId,
         filename: filename.slice(0, 120),
-        ...(caption ? { caption: caption.slice(0, 1024) } : {}),
+        ...(taggedCaption ? { caption: taggedCaption.slice(0, 1024) } : {}),
       },
     });
   }
@@ -200,6 +260,7 @@ export class WhatsAppClient {
     if (!isPublicHttpsUrl(documentUrl)) {
       return { externalMessageId: null, status: 'FAILED', errorMessage: 'Invalid document HTTPS URL' };
     }
+    const taggedCaption = caption ? this.tagSandboxInline(caption) : undefined;
     return this.sendGraphMessage({
       messaging_product: 'whatsapp',
       recipient_type: 'individual',
@@ -208,13 +269,14 @@ export class WhatsAppClient {
       document: {
         link: documentUrl,
         filename: filename.slice(0, 120),
-        ...(caption ? { caption: caption.slice(0, 1024) } : {}),
+        ...(taggedCaption ? { caption: taggedCaption.slice(0, 1024) } : {}),
       },
     });
   }
 
-  async markAsRead(externalMessageId: string): Promise<void> {
+  async markAsRead(externalMessageId: string, senderWaId?: string): Promise<void> {
     if (!this.canSend || !externalMessageId) return;
+    if (senderWaId && !this.isSandboxRecipientAllowed(senderWaId)) return;
     await this.sendGraphMessage({
       messaging_product: 'whatsapp',
       status: 'read',
@@ -255,6 +317,15 @@ export class WhatsAppClient {
     const s = this.settings;
     if (!this.canSend) {
       return { externalMessageId: null, status: 'FAILED', errorMessage: 'WhatsApp Cloud API is disabled or unconfigured' };
+    }
+    if (s.sandboxMode && typeof payload.to === 'string' && !this.isSandboxRecipientAllowed(payload.to)) {
+      this.logger.warn('[TEST MODE] Blocked outbound WhatsApp message to unverified test recipient');
+      return {
+        externalMessageId: null,
+        status: 'FAILED',
+        errorCode: 'SANDBOX_UNVERIFIED_RECIPIENT',
+        errorMessage: 'TEST MODE: recipient is not in WHATSAPP_TEST_RECIPIENTS',
+      };
     }
     const url = `${s.graphBaseUrl}/${s.apiVersion}/${encodeURIComponent(s.phoneNumberId)}/messages`;
     for (let attempt = 0; attempt < 2; attempt++) {

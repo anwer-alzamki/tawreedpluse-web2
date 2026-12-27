@@ -3,8 +3,10 @@ node_modules/
 
 # Environment variables
 .env
+.env.sandbox
 .env*.local
 !.env.example
+!.env.sandbox.example
 
 # Build & cache outputs
 dist/

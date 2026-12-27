@@ -41,9 +41,21 @@ import { PaymentMethodsModule } from './modules/payment-methods/payment-methods.
 import { WhatsAppModule } from './modules/whatsapp/whatsapp.module';
 // <feature-modules-imports>
 
+function resolveEnvFilePaths(): string[] {
+  const custom = process.env.ENV_FILE?.trim();
+  if (custom) return [custom];
+  return ['.env'];
+}
+
 @Module({
   imports: [
-    ConfigModule.forRoot({ isGlobal: true, load: [configuration], validate: validateEnv, cache: true }),
+    ConfigModule.forRoot({
+      isGlobal: true,
+      envFilePath: resolveEnvFilePaths(),
+      load: [configuration],
+      validate: validateEnv,
+      cache: true,
+    }),
     ThrottlerModule.forRoot([{ name: 'default', ttl: 60_000, limit: globalRateLimit() }]),
     PrismaModule,
     InfrastructureModule,

@@ -47,11 +47,91 @@ describe('WhatsApp configuration', () => {
     try {
       expect(configuration().whatsapp).toMatchObject({
         enabled: true,
+        sandboxMode: false,
         phoneNumberId: wa.WHATSAPP_PHONE_NUMBER_ID,
         apiVersion: 'v21.0',
         processingMode: 'auto',
         geminiTimeoutMs: 18_000,
         maxProductCards: 4,
+      });
+    } finally {
+      process.env = saved;
+    }
+  });
+
+  it('enforces production guards against sandbox TEST MODE and Meta test phone number IDs', () => {
+    expect(() =>
+      validateEnv({
+        ...base,
+        ...wa,
+        NODE_ENV: 'production',
+        JWT_ACCESS_SECRET: 'prod-secret-at-least-32-characters-long',
+        WHATSAPP_SANDBOX_MODE: 'true',
+        WHATSAPP_TEST_RECIPIENTS: '967771918046',
+      }),
+    ).toThrow(/forbidden in production/i);
+
+    expect(() =>
+      validateEnv({
+        ...base,
+        ...wa,
+        VERCEL_ENV: 'production',
+        WHATSAPP_TEST_MODE: 'true',
+        WHATSAPP_TEST_RECIPIENTS: '967771918046',
+      }),
+    ).toThrow(/forbidden in production/i);
+
+    expect(() =>
+      validateEnv({
+        ...base,
+        ...wa,
+        NODE_ENV: 'production',
+        JWT_ACCESS_SECRET: 'prod-secret-at-least-32-characters-long',
+        WHATSAPP_PHONE_NUMBER_ID: '1526680273863603',
+      }),
+    ).toThrow(/cannot be used in production/i);
+  });
+
+  it('requires verified WHATSAPP_TEST_RECIPIENTS in sandbox mode and loads sandbox defaults', () => {
+    expect(() =>
+      validateEnv({
+        ...base,
+        ...wa,
+        NODE_ENV: 'development',
+        WHATSAPP_SANDBOX_MODE: 'true',
+      }),
+    ).toThrow(/WHATSAPP_TEST_RECIPIENTS/);
+
+    expect(() =>
+      validateEnv({
+        ...base,
+        ...wa,
+        NODE_ENV: 'development',
+        WHATSAPP_SANDBOX_MODE: 'true',
+        WHATSAPP_TEST_RECIPIENTS: '123',
+      }),
+    ).toThrow(/7-15 digit/);
+
+    const validSandbox = {
+      ...base,
+      ...wa,
+      NODE_ENV: 'development',
+      WHATSAPP_SANDBOX_MODE: 'true',
+      WHATSAPP_TEST_RECIPIENTS: '+967 771 918 046',
+      WHATSAPP_API_VERSION: 'v25.0',
+      WHATSAPP_PHONE_NUMBER_ID: '1526680273863603',
+    };
+    expect(() => validateEnv(validSandbox)).not.toThrow();
+
+    const saved = { ...process.env };
+    Object.assign(process.env, validSandbox);
+    try {
+      expect(configuration().whatsapp).toMatchObject({
+        enabled: true,
+        sandboxMode: true,
+        testRecipients: ['967771918046'],
+        apiVersion: 'v25.0',
+        phoneNumberId: '1526680273863603',
       });
     } finally {
       process.env = saved;

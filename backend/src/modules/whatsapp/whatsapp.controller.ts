@@ -48,6 +48,13 @@ export class AdminWhatsAppController {
     private readonly invoicePdf: InvoicePdfService,
   ) {}
 
+  @Get('sandbox-status')
+  @RequirePermissions('whatsapp:view')
+  @ApiOperation({ summary: 'Inspect WhatsApp Cloud API sandbox/TEST MODE status without exposing credentials' })
+  getSandboxStatus() {
+    return this.whatsapp.getSandboxStatus();
+  }
+
   @Get('conversations')
   @RequirePermissions('whatsapp:view')
   @ApiOperation({ summary: 'List WhatsApp customer conversations' })
