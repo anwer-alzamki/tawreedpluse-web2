@@ -161,6 +161,58 @@ export class WhatsAppClient {
     });
   }
 
+  async uploadMedia(buffer: Buffer, filename: string, mimeType: string): Promise<string | null> {
+    const s = this.settings;
+    if (!this.canSend || !buffer.length) return null;
+    try {
+      const form = new FormData();
+      form.append('messaging_product', 'whatsapp');
+      form.append('file', new Blob([new Uint8Array(buffer)], { type: mimeType }), filename);
+      const res = await fetch(`${s.graphBaseUrl}/${s.apiVersion}/${encodeURIComponent(s.phoneNumberId)}/media`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${s.accessToken}` },
+        body: form,
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      if (!res.ok) return null;
+      const json = (await res.json().catch(() => ({}))) as { id?: string };
+      return json.id ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  async sendDocumentById(toWaId: string, mediaId: string, filename: string, caption?: string): Promise<WhatsAppSendResult> {
+    return this.sendGraphMessage({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: normalizeWaId(toWaId),
+      type: 'document',
+      document: {
+        id: mediaId,
+        filename: filename.slice(0, 120),
+        ...(caption ? { caption: caption.slice(0, 1024) } : {}),
+      },
+    });
+  }
+
+  async sendDocumentByUrl(toWaId: string, documentUrl: string, filename: string, caption?: string): Promise<WhatsAppSendResult> {
+    if (!isPublicHttpsUrl(documentUrl)) {
+      return { externalMessageId: null, status: 'FAILED', errorMessage: 'Invalid document HTTPS URL' };
+    }
+    return this.sendGraphMessage({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: normalizeWaId(toWaId),
+      type: 'document',
+      document: {
+        link: documentUrl,
+        filename: filename.slice(0, 120),
+        ...(caption ? { caption: caption.slice(0, 1024) } : {}),
+      },
+    });
+  }
+
   async markAsRead(externalMessageId: string): Promise<void> {
     if (!this.canSend || !externalMessageId) return;
     await this.sendGraphMessage({

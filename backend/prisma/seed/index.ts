@@ -18,8 +18,11 @@ async function main() {
   try {
     await seedRbac(prisma);
     await seedReferenceData(prisma);
-    await seedCatalog(prisma);
-    await seedBeautyStudio(prisma); // fill-blanks only; never overwrites dashboard edits
+    // Legacy SHELY beauty catalog is excluded from Tawreed Plus seeding by default.
+    if (process.env.SEED_LEGACY_SHELY_CATALOG === 'true') {
+      await seedCatalog(prisma);
+      await seedBeautyStudio(prisma); // fill-blanks only; never overwrites dashboard edits
+    }
   } finally {
     await prisma.$disconnect();
   }

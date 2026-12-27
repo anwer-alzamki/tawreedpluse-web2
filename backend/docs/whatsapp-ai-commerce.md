@@ -6,13 +6,11 @@ Complete setup, operations, security, and deployment guide for the WhatsApp Busi
 
 ## 1. Architecture & Guarantees
 
-- **Single Source of Truth:** Uses the existing PostgreSQL database (`Product`, `ProductVariant`, `Category`, `CartItem`, `DeliverySettings`, `PickupPoint`, `PaymentMethodConfig`, `Coupon`, `Order`, `OrderItem`, `Customer`) managed via the existing admin dashboard.
-- **No Direct DB Access by Gemini:** Google Gemini runs strictly through 9 validated NestJS backend tools (`search_products`, `get_product_details`, `check_inventory`, `add_to_cart`, `update_cart`, `remove_from_cart`, `calculate_cart`, `confirm_order`, `get_order_status`).
-- **Transactional Checkout & Stock Safety:** `confirm_order` re-validates live cart items, YER prices, delivery fees, payment fees, and coupons against a SHA-256 `confirmationHash`, then calls `OrdersService.create(...)` with `InventoryService.reserve` (`SELECT ... FOR UPDATE` row locking) and `Order.idempotencyKey` to prevent overselling and duplicate confirmations.
-- **Webhook Security & Idempotency:**
-  - `GET /api/v1/whatsapp/webhook` verifies `hub.mode=subscribe` and `hub.verify_token`, returning raw plain text `hub.challenge`.
-  - `POST /api/v1/whatsapp/webhook` verifies `X-Hub-Signature-256` (`HMAC-SHA256` over raw request bytes `req.rawBody` using `WHATSAPP_APP_SECRET`) and deduplicates every message/status event in `whatsapp_webhook_events` (`dedupKey` unique constraint).
-- **Backward Compatibility:** Existing Flutter mobile APIs, JWT audiences, and the existing `/api/v1/ai-assistant/*` endpoints remain untouched.
+- **Single Source of Truth:** Uses the existing PostgreSQL database (`Product`, `ProductVariant`, `Category`, `CartItem`, `DeliverySettings`, `PickupPoint`, `PaymentMethodConfig`, `Coupon`, `Order`, `OrderItem`, `OrderInvoice`, `Customer`) managed via the existing admin dashboard.
+- **Wholesale Qualification Gate:** Every new WhatsApp customer completes a deterministic backend-enforced 3-step qualification flow (confirming they are a shop owner / business owner / wholesaler, collecting business name and business address) before Gemini or any catalog/price/cart/order endpoint reveals wholesale YER prices or accepts wholesale orders. Statuses: `NEW`, `QUALIFICATION_PENDING`, `ELIGIBLE`, `NOT_ELIGIBLE`, `SUSPENDED`, synchronized with `Customer.status` and manageable via `PATCH /api/v1/admin/customers/:id/qualification`.
+- **No Direct DB Access by Gemini:** Google Gemini runs strictly through 9 validated NestJS backend tools (`search_products`, `get_product_details`, `check_inventory`, `add_to_cart`, `update_cart`, `remove_from_cart`, `calculate_cart`, `confirm_order`, `get_order_status`), each enforcing `ELIGIBLE` wholesale status independently of Gemini.
+- **PDF Invoice & Delivery:** Every confirmed `TWD-` order generates a branded Tawreed Plus PDF invoice (`OrderInvoice`), stores it via `StorageService`, and delivers it over WhatsApp both to the customer and to the admin WhatsApp phone configured in Dashboard (`CONTACT_INFO.whatsapp`). Delivery failures are tracked for safe retry without cancelling the order.
+- **SHELY Separation & Backward Compatibility:** JWT tokens issue `tawreed-admin` / `tawreed-customer` (`tawreed-api`) while verifying both `tawreed-*` and legacy `shely-*` tokens during transition; `/api/v1/ai-assistant/*` and Flutter APIs remain intact; default delivery methods ship free (`0.00 YER`) with `taxRatePercent: 0` unless configured in Dashboard.
 
 ---
 
@@ -39,22 +37,27 @@ Configure these server-side variables in `backend/.env` (development) or Vercel 
 | `WHATSAPP_MAX_PRODUCT_CARDS` | Optional | `4` | Max product image cards sent per turn. |
 | `WHATSAPP_RATE_LIMIT_PER_MINUTE` | Optional | `12` | Per-customer inbound message rate limit per minute. |
 | `WHATSAPP_RATE_LIMIT_PER_DAY` | Optional | `150` | Per-customer inbound message rate limit per day. |
-| `PUBLIC_URL` | Yes in prod | — | Public HTTPS API URL so product `/images/*` and `/uploads/*` resolve to HTTPS for Meta image fetches. |
+| `WHOLESALE_HIDE_PUBLIC_PRICES` | Recommended (`true`) | `true` | Redacts wholesale YER prices on public/unqualified `GET /api/v1/products*` requests. |
+| `WHOLESALE_AUTO_QUALIFY` | Optional | `true` | Automatically promotes WhatsApp shoppers to `ELIGIBLE` once all 3 wholesale questions are answered (set `false` for manual admin approval). |
+| `PUBLIC_URL` | Yes in prod | — | Public HTTPS API URL so product `/images/*`, `/uploads/*`, and invoice URLs resolve to HTTPS for Meta fetches. |
 | `REDIS_URL` | Recommended | — | Redis connection string for shared rate limits and BullMQ worker mode. |
 
 ---
 
-## 3. Database Migration & RBAC Seed
+## 3. Database Migration & Safe Seed Policy
 
-The WhatsApp migration (`20261227120000_whatsapp_ai_commerce`) is strictly additive (`whatsapp_customers`, `whatsapp_conversations`, `whatsapp_messages`, `whatsapp_webhook_events`, `ai_tool_logs`, and nullable `orders.idempotencyKey`).
+Both migrations are strictly additive:
+- `20261227120000_whatsapp_ai_commerce` (`whatsapp_customers`, `whatsapp_conversations`, `whatsapp_messages`, `whatsapp_webhook_events`, `ai_tool_logs`, nullable `orders.idempotencyKey`)
+- `20261227150000_tawreed_qualification_invoices` (`WholesaleQualificationStatus`, `InvoiceDeliveryStatus`, nullable/defaulted qualification columns on `customers`, and `order_invoices` table)
 
-Run against your target PostgreSQL database (`DATABASE_URL_UNPOOLED` for Prisma CLI):
+Legacy SHELY beauty catalog seeds are gated off by default (`SEED_LEGACY_SHELY_CATALOG` must not be enabled on Tawreed Plus). Run only RBAC / YER reference seeding when initializing a fresh Tawreed Plus database:
 
 ```bash
 cd backend
 npx prisma migrate deploy
 npx prisma generate
-npm run prisma:seed   # syncs the new `whatsapp:view` RBAC permission
+# Dedicated fresh database only (never run blindly against populated prod):
+ALLOW_PRODUCTION_DB_WRITE=true npm run prisma:seed
 ```
 
 ---
@@ -86,10 +89,13 @@ npm run prisma:seed   # syncs the new `whatsapp:view` RBAC permission
 
 ## 6. Monitoring, Observability & Admin Inspection
 
-- **Admin Endpoints** (protected by `@AdminApi('WhatsApp')` and `whatsapp:view` permission):
+- **Admin Endpoints** (protected by `@AdminApi(...)`):
   - `GET /api/v1/admin/whatsapp/conversations` — list WhatsApp customer sessions and message/tool counts.
   - `GET /api/v1/admin/whatsapp/conversations/:id` — inspect full message history (`SENT` / `DELIVERED` / `READ` / `FAILED`) and Gemini `ai_tool_logs`.
   - `GET /api/v1/admin/whatsapp/events` — monitor webhook deduplication, failures, and retry attempts.
+  - `GET /api/v1/admin/whatsapp/invoices/:orderId/pdf` — stream the generated PDF invoice (`application/pdf`).
+  - `POST /api/v1/admin/whatsapp/invoices/:orderId/retry` — retry PDF WhatsApp delivery for customer and Dashboard-configured admin WhatsApp number.
+  - `PATCH /api/v1/admin/customers/:id/qualification` — approve (`ELIGIBLE`), reject (`NOT_ELIGIBLE`), suspend (`SUSPENDED`), or reset wholesale qualification status.
 - **Audit Logs:** Every confirmed WhatsApp order records an `audit_logs` entry (`entityType: 'WhatsAppOrder'`, `action: 'CREATE'`) plus `order_status_history`.
 - **Health Check:** `GET /api/v1/health` reports database latency as well as active `cache`, `queue`, and `storage` drivers.
 

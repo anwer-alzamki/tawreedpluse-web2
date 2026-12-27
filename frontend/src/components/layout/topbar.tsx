@@ -41,8 +41,8 @@ function GlobalSearch() {
         e.preventDefault();
         const term = q.trim();
         if (!term) return;
-        // Order numbers start with SHL-, SKUs/names go to products, otherwise customers.
-        if (/^shl-/i.test(term)) router.push(`/orders?search=${encodeURIComponent(term)}`);
+        // Order numbers start with TWD- (or legacy SHL-), SKUs/names go to products, otherwise customers.
+        if (/^(twd|shl)-/i.test(term)) router.push(`/orders?search=${encodeURIComponent(term)}`);
         else if (/@|^\+?\d{6,}$/.test(term)) router.push(`/customers?search=${encodeURIComponent(term)}`);
         else router.push(`/products?search=${encodeURIComponent(term)}`);
       }}

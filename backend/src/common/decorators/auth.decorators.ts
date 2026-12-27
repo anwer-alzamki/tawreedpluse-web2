@@ -1,10 +1,10 @@
 import { applyDecorators, SetMetadata } from '@nestjs/common';
 import { ApiBearerAuth, ApiForbiddenResponse, ApiTags, ApiUnauthorizedResponse } from '@nestjs/swagger';
 
-export const IS_PUBLIC_KEY = 'shely:isPublic';
-export const AUDIENCE_KEY = 'shely:audience';
-export const PERMISSIONS_KEY = 'shely:permissions';
-export const RAW_RESPONSE_KEY = 'shely:rawResponse';
+export const IS_PUBLIC_KEY = 'tawreed:isPublic';
+export const AUDIENCE_KEY = 'tawreed:audience';
+export const PERMISSIONS_KEY = 'tawreed:permissions';
+export const RAW_RESPONSE_KEY = 'tawreed:rawResponse';
 
 export type Audience = 'admin' | 'customer';
 

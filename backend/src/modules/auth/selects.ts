@@ -9,6 +9,12 @@ export const CUSTOMER_PUBLIC_SELECT = {
   avatar: true,
   city: true,
   status: true,
+  qualificationStatus: true,
+  isWholesaleBuyer: true,
+  businessName: true,
+  businessAddress: true,
+  qualificationNotes: true,
+  qualifiedAt: true,
   createdAt: true,
   updatedAt: true,
 } satisfies Prisma.CustomerSelect;

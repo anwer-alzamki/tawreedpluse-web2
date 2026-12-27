@@ -53,7 +53,7 @@ export class AccessControlService {
     if (cached !== undefined) return cached || null;
     const c = await this.prisma.customer.findFirst({
       where: { id: customerId, status: 'ACTIVE', deletedAt: null },
-      select: { id: true, email: true, fullName: true },
+      select: { id: true, email: true, fullName: true, qualificationStatus: true },
     });
     const principal: CustomerPrincipal | null = c ? { type: 'customer', ...c } : null;
     await this.cache.set(`principal:customer:${customerId}`, principal ?? false, TTL);

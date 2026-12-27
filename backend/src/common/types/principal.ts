@@ -1,3 +1,5 @@
+import type { WholesaleQualificationStatus } from '@prisma/client';
+
 export interface AdminPrincipal {
   type: 'admin';
   id: string;
@@ -14,6 +16,7 @@ export interface CustomerPrincipal {
   /** Customers may have no e-mail (phone is their primary identifier). */
   email: string | null;
   fullName: string;
+  qualificationStatus?: WholesaleQualificationStatus;
 }
 
 export type Principal = AdminPrincipal | CustomerPrincipal;
@@ -25,9 +28,18 @@ export interface JwtPayload {
 }
 
 export const JWT_AUDIENCE = {
-  admin: 'shely-admin',
-  customer: 'shely-customer',
+  admin: 'tawreed-admin',
+  customer: 'tawreed-customer',
 } as const;
+
+/** Accepted during safe transition from legacy SHELY tokens to Tawreed Plus tokens. */
+export const JWT_ACCEPTED_AUDIENCES = {
+  admin: ['tawreed-admin', 'shely-admin'],
+  customer: ['tawreed-customer', 'shely-customer'],
+} as const;
+
+export const JWT_ISSUER = 'tawreed-api';
+export const JWT_ACCEPTED_ISSUERS = ['tawreed-api', 'shely-api'] as const;
 
 export interface RequestMeta {
   ip?: string;

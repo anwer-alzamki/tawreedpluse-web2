@@ -566,23 +566,38 @@ enum CustomerStatus {
   SUSPENDED
 }
 
+enum WholesaleQualificationStatus {
+  NEW
+  QUALIFICATION_PENDING
+  ELIGIBLE
+  NOT_ELIGIBLE
+  SUSPENDED
+}
+
 model Customer {
-  id                  String               @id @default(uuid())
+  id                  String                       @id @default(uuid())
   fullName            String
-  phone               String               @unique
+  phone               String                       @unique
   /// Optional. Phone is the primary identifier. Postgres allows many NULLs under a unique index.
-  email               String?              @unique
+  email               String?                      @unique
   passwordHash        String
   avatar              String?
   city                String?
-  status              CustomerStatus       @default(ACTIVE)
-  totalSpend          Decimal              @default(0) @db.Decimal(12, 2) // sum of delivered (non-returned) order totals
-  orderCount          Int                  @default(0) // non-cancelled orders placed
+  status              CustomerStatus               @default(ACTIVE)
+  qualificationStatus WholesaleQualificationStatus @default(NEW)
+  isWholesaleBuyer    Boolean?
+  businessName        String?
+  businessAddress     String?
+  qualificationNotes  String?
+  qualifiedAt         DateTime?
+  qualifiedById       String?
+  totalSpend          Decimal                      @default(0) @db.Decimal(12, 2) // sum of delivered (non-returned) order totals
+  orderCount          Int                          @default(0) // non-cancelled orders placed
   lastOrderAt         DateTime?
   lastLoginAt         DateTime?
   deletedAt           DateTime?
-  createdAt           DateTime             @default(now())
-  updatedAt           DateTime             @updatedAt
+  createdAt           DateTime                     @default(now())
+  updatedAt           DateTime                     @updatedAt
   addresses           CustomerAddress[]
   orders              Order[]
   couponUsages        CouponUsage[]
@@ -596,6 +611,7 @@ model Customer {
   whatsappAccount     WhatsAppCustomer?
 
   @@index([status])
+  @@index([qualificationStatus])
   @@index([createdAt])
   @@index([deletedAt])
   @@map("customers")
@@ -877,6 +893,7 @@ model Order {
   payments               Payment[]
   couponUsage            CouponUsage?
   statusHistory          OrderStatusHistory[]
+  invoice                OrderInvoice?
 
   @@index([customerId, placedAt])
   @@index([status])
@@ -1497,4 +1514,38 @@ model AiToolLog {
   @@index([customerId, createdAt])
   @@index([toolName, createdAt])
   @@map("ai_tool_logs")
+}
+
+enum InvoiceDeliveryStatus {
+  PENDING
+  SENT
+  FAILED
+  SKIPPED
+}
+
+/// Generated PDF invoice for an order and WhatsApp delivery tracking for both customer and admin.
+model OrderInvoice {
+  id                     String                @id @default(uuid())
+  orderId                String                @unique
+  invoiceNumber          String                @unique
+  storageKey             String?
+  pdfUrl                 String?
+  customerDeliveryStatus InvoiceDeliveryStatus @default(PENDING)
+  customerExternalMsgId  String?
+  customerAttempts       Int                   @default(0)
+  customerLastError      String?
+  customerSentAt         DateTime?
+  adminDeliveryStatus    InvoiceDeliveryStatus @default(PENDING)
+  adminPhone             String?
+  adminExternalMsgId     String?
+  adminAttempts          Int                   @default(0)
+  adminLastError         String?
+  adminSentAt            DateTime?
+  createdAt              DateTime              @default(now())
+  updatedAt              DateTime              @updatedAt
+  order                  Order                 @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([customerDeliveryStatus])
+  @@index([adminDeliveryStatus])
+  @@map("order_invoices")
 }

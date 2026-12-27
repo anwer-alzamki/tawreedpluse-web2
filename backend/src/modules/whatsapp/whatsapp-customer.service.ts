@@ -31,8 +31,8 @@ export class WhatsAppCustomerService {
       include: { customer: true },
     });
     if (existing) {
-      if (existing.customer.deletedAt || existing.customer.status !== 'ACTIVE') {
-        throw new ForbiddenException('Customer account is suspended or deleted');
+      if (existing.customer.deletedAt) {
+        throw new ForbiddenException('Customer account is deleted');
       }
       await this.prisma.whatsAppCustomer.update({
         where: { id: existing.id },
@@ -52,9 +52,6 @@ export class WhatsAppCustomerService {
         let customer = await tx.customer.findFirst({
           where: { phone: { in: candidates }, deletedAt: null },
         });
-        if (customer && customer.status !== 'ACTIVE') {
-          throw new ForbiddenException('Customer account is suspended');
-        }
         if (!customer) {
           const passwordHash = await bcrypt.hash(randomBytes(32).toString('hex'), 10);
           customer = await tx.customer.create({

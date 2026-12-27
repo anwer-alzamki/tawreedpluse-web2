@@ -1,5 +1,5 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { ActorType, Order, OrderStatus, PaymentMethod, PaymentStatus, Prisma } from '@prisma/client';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { ActorType, Order, OrderStatus, PaymentMethod, PaymentStatus, Prisma, WholesaleQualificationStatus } from '@prisma/client';
 import { randomInt } from 'crypto';
 import { pick, type Lang } from '../../common/decorators';
 import { D, money, round2 } from '../../common/utils/money';
@@ -451,7 +451,22 @@ export class OrdersService {
       : computeTotals(lines, store, coupon, resolved.deliveryFee, paymentFee);
   }
 
+  private async assertWholesaleEligible(customerId: string) {
+    const c = await this.prisma.customer?.findUnique?.({
+      where: { id: customerId },
+      select: { status: true, deletedAt: true, qualificationStatus: true },
+    });
+    if (!c) return;
+    if (c.deletedAt || c.status !== 'ACTIVE') {
+      throw new ForbiddenException('Customer account is suspended or inactive');
+    }
+    if (c.qualificationStatus && c.qualificationStatus !== WholesaleQualificationStatus.ELIGIBLE) {
+      throw new ForbiddenException('Wholesale qualification is required before placing orders');
+    }
+  }
+
   async validateDelivery(customerId: string, dto: ValidateDeliveryDto, lang: Lang) {
+    await this.assertWholesaleEligible(customerId);
     const [resolved, store] = await Promise.all([
       this.delivery.resolveDeliverySelection(customerId, dto, this.prisma, lang),
       this.settings.getStore(),
@@ -499,6 +514,7 @@ export class OrdersService {
   }
 
   async create(customerId: string, dto: CreateOrderDto, lang: Lang, opts?: { idempotencyKey?: string }) {
+    await this.assertWholesaleEligible(customerId);
     const idempotencyKey = opts?.idempotencyKey?.trim() || undefined;
     if (idempotencyKey) {
       const existing = await this.prisma.order.findFirst({ where: { idempotencyKey, customerId }, select: { id: true } });
@@ -658,7 +674,7 @@ export class OrdersService {
     const d = new Date();
     const stamp = `${String(d.getUTCFullYear()).slice(2)}${String(d.getUTCMonth() + 1).padStart(2, '0')}${String(d.getUTCDate()).padStart(2, '0')}`;
     for (let i = 0; i < 5; i++) {
-      const candidate = `SHL-${stamp}-${String(randomInt(0, 100_000)).padStart(5, '0')}`;
+      const candidate = `TWD-${stamp}-${String(randomInt(0, 100_000)).padStart(5, '0')}`;
       if (!(await tx.order.findUnique({ where: { orderNumber: candidate }, select: { id: true } }))) return candidate;
     }
     throw new BadRequestException('Could not allocate an order number, please retry');

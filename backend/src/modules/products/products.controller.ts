@@ -1,9 +1,11 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
   Get,
   HttpCode,
+  Optional,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -14,14 +16,14 @@ import {
   UploadedFiles,
   UseInterceptors,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { FileInterceptor, FilesInterceptor } from '@nestjs/platform-express';
 import { ApiBody, ApiConsumes, ApiOperation } from '@nestjs/swagger';
-import { MediaRole } from '@prisma/client';
-import { BadRequestException } from '@nestjs/common';
+import { MediaRole, WholesaleQualificationStatus } from '@prisma/client';
 import { AdminApi, ApiLang, AuditAction, AuditEntity, CurrentUser, CustomerApi, Public, ReqLang, RequirePermissions, type Lang } from '../../common/decorators';
 import { ExportFormatDto } from '../../common/dto/export.dto';
 import { ReorderDto } from '../../common/dto/pagination.dto';
-import type { AdminPrincipal } from '../../common/types/principal';
+import type { AdminPrincipal, Principal } from '../../common/types/principal';
 import { MovementQueryDto } from '../inventory/dto/inventory.dto';
 import { InventoryAdminService } from '../inventory/inventory-admin.service';
 import {
@@ -210,42 +212,52 @@ export class AdminProductsController {
 @ApiLang()
 @Controller('products')
 export class ProductsController {
-  constructor(private readonly service: ProductsPublicService) {}
+  constructor(
+    private readonly service: ProductsPublicService,
+    @Optional() private readonly config?: ConfigService,
+  ) {}
+
+  private canViewPrices(user?: Principal): boolean {
+    if (user?.type === 'admin') return true;
+    if (user?.type === 'customer') return user.qualificationStatus === WholesaleQualificationStatus.ELIGIBLE;
+    const hidePublic = this.config?.get<boolean>('wholesale.hidePublicPrices') ?? true;
+    return !hidePublic;
+  }
 
   @Public()
   @Get()
-  list(@Query() q: PublicProductQueryDto, @ReqLang() lang: Lang) {
-    return this.service.list(q, lang);
+  list(@Query() q: PublicProductQueryDto, @ReqLang() lang: Lang, @CurrentUser() user?: Principal) {
+    return this.service.list(q, lang, this.canViewPrices(user));
   }
 
   @Public()
   @Get('featured')
-  featured(@Query() q: CollectionQueryDto, @ReqLang() lang: Lang) {
-    return this.service.collection('featured', q.limit, lang);
+  featured(@Query() q: CollectionQueryDto, @ReqLang() lang: Lang, @CurrentUser() user?: Principal) {
+    return this.service.collection('featured', q.limit, lang, this.canViewPrices(user));
   }
 
   @Public()
   @Get('best-sellers')
-  bestSellers(@Query() q: CollectionQueryDto, @ReqLang() lang: Lang) {
-    return this.service.collection('best-sellers', q.limit, lang);
+  bestSellers(@Query() q: CollectionQueryDto, @ReqLang() lang: Lang, @CurrentUser() user?: Principal) {
+    return this.service.collection('best-sellers', q.limit, lang, this.canViewPrices(user));
   }
 
   @Public()
   @Get('new-arrivals')
-  newArrivals(@Query() q: CollectionQueryDto, @ReqLang() lang: Lang) {
-    return this.service.collection('new-arrivals', q.limit, lang);
+  newArrivals(@Query() q: CollectionQueryDto, @ReqLang() lang: Lang, @CurrentUser() user?: Principal) {
+    return this.service.collection('new-arrivals', q.limit, lang, this.canViewPrices(user));
   }
 
   @Public()
   @Get('search')
-  search(@Query() q: SearchQueryDto, @ReqLang() lang: Lang) {
-    return this.service.list(q, lang);
+  search(@Query() q: SearchQueryDto, @ReqLang() lang: Lang, @CurrentUser() user?: Principal) {
+    return this.service.list(q, lang, this.canViewPrices(user));
   }
 
   @Public()
   @Get(':id')
   @ApiOperation({ summary: 'Product detail by id or slug (includes related products)' })
-  get(@Param('id') id: string, @ReqLang() lang: Lang) {
-    return this.service.get(id, lang);
+  get(@Param('id') id: string, @ReqLang() lang: Lang, @CurrentUser() user?: Principal) {
+    return this.service.get(id, lang, this.canViewPrices(user));
   }
 }

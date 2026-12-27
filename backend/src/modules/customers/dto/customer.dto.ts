@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger';
-import { CustomerStatus } from '@prisma/client';
+import { CustomerStatus, WholesaleQualificationStatus } from '@prisma/client';
 import { Transform } from 'class-transformer';
 import { IsBoolean, IsEmail, IsEnum, IsIn, IsOptional, IsString, IsUrl, Matches, MaxLength, MinLength, ValidateIf } from 'class-validator';
 import { EXPORT_FORMATS } from '../../../common/dto/export.dto';
@@ -11,6 +11,10 @@ const PHONE = /^\+?[0-9]{8,15}$/;
 
 export class CustomerQueryDto extends PaginationDto {
   @ApiPropertyOptional({ enum: CustomerStatus }) @IsOptional() @IsEnum(CustomerStatus) status?: CustomerStatus;
+  @ApiPropertyOptional({ enum: WholesaleQualificationStatus })
+  @IsOptional()
+  @IsEnum(WholesaleQualificationStatus)
+  qualificationStatus?: WholesaleQualificationStatus;
   @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(80) city?: string;
 }
 
@@ -33,6 +37,16 @@ export class UpdateCustomerDto {
 
 export class CustomerStatusDto {
   @ApiProperty({ enum: CustomerStatus }) @IsEnum(CustomerStatus) status: CustomerStatus;
+}
+
+export class UpdateCustomerQualificationDto {
+  @ApiProperty({ enum: WholesaleQualificationStatus })
+  @IsEnum(WholesaleQualificationStatus)
+  status: WholesaleQualificationStatus;
+
+  @ApiPropertyOptional() @IsOptional() @trim() @IsString() @MaxLength(160) businessName?: string;
+  @ApiPropertyOptional() @IsOptional() @trim() @IsString() @MaxLength(300) businessAddress?: string;
+  @ApiPropertyOptional() @IsOptional() @trim() @IsString() @MaxLength(500) notes?: string;
 }
 
 export class CustomerNoteDto {

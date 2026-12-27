@@ -28,19 +28,19 @@ export interface StoreSettings {
 }
 
 export const DEFAULT_STORE: StoreSettings = {
-  storeNameEn: 'SHELY Beauty & Cosmetics',
-  storeNameAr: 'شيلي للتجميل والعناية',
+  storeNameEn: 'Tawreed Plus',
+  storeNameAr: 'توريد بلس',
   currency: BASE_CURRENCY,
-  taxRatePercent: 15,
+  taxRatePercent: 0,
   vatNumber: null,
   commercialRegistration: null,
-  defaultShippingFee: '25.00',
-  freeShippingThreshold: '200.00',
+  defaultShippingFee: '0.00',
+  freeShippingThreshold: null,
   maxQuantityPerItem: 20,
   addressEn: null,
   addressAr: null,
   logoUrl: null,
-  yerAmountsConfirmed: false,
+  yerAmountsConfirmed: true,
 };
 
 /** Known setting keys and whether they are exposed to the mobile app. */

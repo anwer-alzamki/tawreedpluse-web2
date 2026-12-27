@@ -16,7 +16,7 @@ export class CacheService implements OnModuleDestroy {
   private readonly logger = new Logger(CacheService.name);
   private readonly redis?: Redis;
   private readonly memory = new Map<string, MemoryEntry>();
-  private readonly prefix = 'shely:cache:';
+  private readonly prefix = 'tawreed:cache:';
 
   constructor(config: ConfigService) {
     const url = config.get<string>('redisUrl');

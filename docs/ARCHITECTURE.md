@@ -16,7 +16,7 @@
 ```
 
 * **Two principal types.** Staff (`users`) and shoppers (`customers`) live in separate tables, use separate login
-  endpoints, and carry a different JWT `aud` claim (`shely-admin` / `shely-customer`). A customer token can never
+  endpoints, and carry a different JWT `aud` claim (`tawreed-admin` / `tawreed-customer`, with legacy compatibility during migration). A customer token can never
   satisfy the admin guard and vice-versa.
 * **Admin endpoints live under `/api/v1/admin`.** Every one requires an admin token plus a permission
   (`@RequirePermissions('products:update')`). `SUPER_ADMIN` holds every permission.

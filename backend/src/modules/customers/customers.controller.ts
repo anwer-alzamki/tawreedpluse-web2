@@ -15,6 +15,7 @@ import {
   CustomerStatusDto,
   UpdateAddressDto,
   UpdateCustomerDto,
+  UpdateCustomerQualificationDto,
   UpdateProfileDto,
 } from './dto/customer.dto';
 
@@ -54,6 +55,18 @@ export class AdminCustomersController {
   @Patch(':id/status')
   status(@Param('id', ParseUUIDPipe) id: string, @Body() dto: CustomerStatusDto) {
     return this.service.setStatus(id, dto.status);
+  }
+
+  @RequirePermissions('customers:update')
+  @AuditAction('STATUS_CHANGE')
+  @Patch(':id/qualification')
+  @ApiOperation({ summary: 'Approve, reject, suspend, or update customer wholesale qualification status' })
+  qualification(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateCustomerQualificationDto,
+    @CurrentUser() user: AdminPrincipal,
+  ) {
+    return this.service.setQualification(id, dto, user.id);
   }
 
   @RequirePermissions('customers:delete')

@@ -47,7 +47,7 @@ cp backend/.env.example backend/.env
 Edit `backend/.env`:
 
 - `DATABASE_URL`: point it at your Postgres user. With Homebrew Postgres this is usually your macOS username and no password:
-  `postgresql://<your-user>@localhost:5432/shely_db?schema=public`
+  `postgresql://<your-user>@localhost:5432/tawreed_db?schema=public`
 - `JWT_ACCESS_SECRET`: set a long random value (`openssl rand -base64 48`).
 - `CORS_ORIGIN`: must include `http://localhost:3001`.
 
@@ -61,7 +61,7 @@ API_PROXY_TARGET="http://127.0.0.1:4000"
 ### 3. Create and seed the database
 
 ```bash
-createdb shely_db                                  # once
+createdb tawreed_db                               # once
 npm --prefix backend exec prisma migrate deploy    # apply migrations
 npm run prisma:generate                            # generate Prisma client
 npm run prisma:seed                                # roles, permissions, super admin
@@ -86,7 +86,7 @@ Use two terminals:
 npm run dev:backend
 ```
 
-Wait for `SHELY API listening on http://localhost:4000/api/v1`.
+Wait for `tawreedpluse.ye API listening on http://localhost:4000/api/v1`.
 
 ```bash
 # Terminal 2: frontend
@@ -166,7 +166,7 @@ The sidebar hides tabs the user can't open, and each page shows a "restricted" s
 ## Troubleshooting
 
 - **`Can't reach database server at localhost:5432`**: Postgres isn't running. Start it with `brew services start postgresql@14` and check with `pg_isready -h localhost`.
-- **`database "shely_db" does not exist`**: run `createdb shely_db`, then migrate and seed (step 3).
+- **`database "tawreed_db" does not exist`**: run `createdb tawreed_db`, then migrate and seed (step 3).
 - **Port already in use (4000 / 3001)**: find the process with `lsof -nP -iTCP:4000 -sTCP:LISTEN` and stop it.
 - **Frontend loads but API calls fail**: make sure the backend is running and `API_PROXY_TARGET` points to it. Restart `dev:frontend` after changing `.env.local`.
 - **Login returns 400 when calling the API directly**: the admin login body is `{"identifier": "...", "password": "..."}` (not `email`).

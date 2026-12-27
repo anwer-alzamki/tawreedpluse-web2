@@ -24,9 +24,11 @@ import { PrismaService } from '../../database/prisma.service';
 import { DeliveryService } from '../delivery/delivery.service';
 import { PaymentMethodsService } from '../payment-methods/payment-methods.service';
 import { GeminiCommerceService, detectMessageLanguage } from './gemini-commerce.service';
+import { InvoicePdfService } from './invoice-pdf.service';
 import { WhatsAppClient } from './whatsapp.client';
 import { WhatsAppCommerceToolsService, type ToolExecutionContext } from './whatsapp-commerce.tools';
 import { WhatsAppCustomerService } from './whatsapp-customer.service';
+import { WholesaleQualificationService } from './wholesale-qualification.service';
 import {
   parseWebhookEvents,
   verifyMetaSignature,
@@ -54,6 +56,8 @@ export class WhatsAppService implements OnModuleInit {
     private readonly tools: WhatsAppCommerceToolsService,
     private readonly delivery: DeliveryService,
     private readonly paymentMethods: PaymentMethodsService,
+    private readonly qualification: WholesaleQualificationService,
+    private readonly invoicePdf: InvoicePdfService,
   ) {}
 
   onModuleInit() {
@@ -211,6 +215,25 @@ export class WhatsAppService implements OnModuleInit {
 
       const draft = (conversation.draftCheckout as WhatsAppDraftCheckout | null) ?? {};
 
+      // Authoritative backend wholesale qualification gate — must pass before Gemini/catalog/prices.
+      const qualGate = await this.qualification.handleInboundGate({
+        conversationId: conversation.id,
+        customerId: waCustomer.customerId,
+        draftCheckout: draft,
+        messageText: ev.textBody,
+        interactiveId: ev.interactiveId,
+        lang,
+      });
+      if (qualGate.handled && qualGate.replyText) {
+        if (qualGate.buttons?.length) {
+          await this.sendAndLogButtons(conversation.id, ev.waId, qualGate.replyText, qualGate.buttons);
+        } else {
+          await this.sendAndLogText(conversation.id, ev.waId, qualGate.replyText);
+        }
+        await this.markEventProcessed(eventId);
+        return {};
+      }
+
       // Deterministic interactive quick-action handling (Cancel / Confirm Order button).
       if (ev.interactiveId === 'CANCEL_CHECKOUT') {
         await this.waCustomers.updateConversationDraft(conversation.id, null, {
@@ -245,6 +268,9 @@ export class WhatsAppService implements OnModuleInit {
                 ? `تم تأكيد طلبك بنجاح!\nرقم الطلب: *${result.orderNumber}*\nالإجمالي: ${result.totalAmount} ${result.currency}\nشكراً لتسوقك من توريد بلس (tawreedpluse.ye).`
                 : `Your order has been confirmed!\nOrder Number: *${result.orderNumber}*\nTotal: ${result.totalAmount} ${result.currency}\nThank you for shopping with Tawreed Plus (tawreedpluse.ye).`;
             await this.sendAndLogText(conversation.id, ev.waId, msg);
+            if (typeof result.orderId === 'string') {
+              await this.deliverInvoiceSafely(result.orderId, ev.waId);
+            }
             await this.markEventProcessed(eventId);
             return { orderNumber: result.orderNumber };
           }
@@ -290,6 +316,10 @@ export class WhatsAppService implements OnModuleInit {
         await this.sendPaymentOptionsOrText(conversation.id, ev.waId, reply.replyText, lang);
       } else {
         await this.sendAndLogText(conversation.id, ev.waId, reply.replyText);
+      }
+
+      if (reply.createdOrderId) {
+        await this.deliverInvoiceSafely(reply.createdOrderId, ev.waId);
       }
 
       await this.markEventProcessed(eventId);
@@ -348,6 +378,35 @@ export class WhatsAppService implements OnModuleInit {
       textBody: caption,
       mediaUrl: card.imageUrl ?? undefined,
       payload: { productId: card.productId, priceYER: card.priceYER },
+      errorCode: res.errorCode,
+      errorMessage: res.errorMessage,
+    });
+  }
+
+  private async deliverInvoiceSafely(orderId: string, customerWaId: string) {
+    try {
+      await this.invoicePdf.generateAndDeliver(orderId, customerWaId);
+    } catch (err) {
+      this.logger.warn(`PDF invoice delivery failed for order ${orderId}: ${(err as Error).message}`);
+    }
+  }
+
+  private async sendAndLogButtons(
+    conversationId: string,
+    toWaId: string,
+    bodyText: string,
+    buttons: Array<{ id: string; title: string }>,
+  ) {
+    const res = await this.waClient.sendInteractiveButtons(toWaId, bodyText, buttons, {
+      footerText: 'tawreedpluse.ye',
+    });
+    await this.waCustomers.recordOutboundMessage({
+      conversationId,
+      externalMessageId: res.externalMessageId,
+      type: WhatsAppMessageType.INTERACTIVE,
+      status: res.status === 'SENT' ? WhatsAppMessageStatus.SENT : WhatsAppMessageStatus.FAILED,
+      textBody: bodyText,
+      payload: { buttons },
       errorCode: res.errorCode,
       errorMessage: res.errorMessage,
     });

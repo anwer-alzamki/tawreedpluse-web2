@@ -19,6 +19,7 @@ import { PaymentMethodsService } from '../payment-methods/payment-methods.servic
 import { PRICED, unitPrice } from '../products/pricing';
 import { ProductsPublicService, VISIBLE } from '../products/products-public.service';
 import { WhatsAppCustomerService } from './whatsapp-customer.service';
+import { WholesaleQualificationService } from './wholesale-qualification.service';
 import type { WhatsAppDraftCheckout, WhatsAppProductCard } from './whatsapp.types';
 
 export interface ToolExecutionContext {
@@ -29,6 +30,7 @@ export interface ToolExecutionContext {
   allowOrderConfirmation: boolean;
   discoveredProducts: Map<string, WhatsAppProductCard>;
   draftCheckout: WhatsAppDraftCheckout;
+  createdOrderId?: string;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -156,7 +158,7 @@ export const WHATSAPP_TOOL_DEFINITIONS: AiToolDefinition[] = [
     parameters: {
       type: 'OBJECT',
       properties: {
-        orderNumber: { type: 'STRING', description: 'Optional order number such as SHL-261227-12345.' },
+        orderNumber: { type: 'STRING', description: 'Optional order number such as TWD-261227-12345.' },
       },
     },
   },
@@ -175,6 +177,7 @@ export class WhatsAppCommerceToolsService {
     private readonly settings: SettingsService,
     private readonly orders: OrdersService,
     private readonly waCustomers: WhatsAppCustomerService,
+    private readonly qualification: WholesaleQualificationService,
   ) {}
 
   async executeTool(name: string, args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<Record<string, unknown>> {
@@ -225,6 +228,9 @@ export class WhatsAppCommerceToolsService {
     args: Record<string, unknown>,
     ctx: ToolExecutionContext,
   ): Promise<Record<string, unknown>> {
+    // Defense-in-depth: never allow wholesale prices, catalog searches, cart actions, or order creation before ELIGIBLE status.
+    await this.qualification.assertEligible(ctx.customerId);
+
     switch (name) {
       case 'search_products':
         return this.searchProducts(args, ctx);
@@ -752,6 +758,7 @@ export class WhatsAppCommerceToolsService {
   }
 
   private async confirmOrder(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<Record<string, unknown>> {
+    await this.qualification.assertEligible(ctx.customerId);
     if (args.confirmed !== true) {
       return { ok: false, errorCode: 'CONFIRMATION_REQUIRED', message: 'confirmed must be true after customer confirmation.' };
     }
@@ -810,6 +817,7 @@ export class WhatsAppCommerceToolsService {
       { idempotencyKey: previousIdempotencyKey },
     );
 
+    ctx.createdOrderId = created.id;
     ctx.draftCheckout = {};
     await this.waCustomers.updateConversationDraft(ctx.conversationId, null, {
       status: WhatsAppConversationStatus.COMPLETED,

@@ -1,15 +1,15 @@
-import { Body, Controller, Get, Header, Headers, HttpCode, Param, ParseIntPipe, Post, Query, Req } from '@nestjs/common';
+import { Body, Controller, Get, Header, Headers, HttpCode, Param, ParseIntPipe, Post, Query, Req, Res, StreamableFile } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { SkipThrottle } from '@nestjs/throttler';
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
 import { AdminApi, Public, RawResponse, RequirePermissions } from '../../common/decorators';
+import { InvoicePdfService } from './invoice-pdf.service';
 import { WhatsAppService } from './whatsapp.service';
 import type { MetaWebhookPayload } from './whatsapp.types';
 
 type RawBodyRequest = Request & { rawBody?: Buffer };
 
 @ApiTags('WhatsApp Webhook')
-@SkipThrottle()
 @Public()
 @Controller('whatsapp/webhook')
 export class WhatsAppWebhookController {
@@ -28,6 +28,7 @@ export class WhatsAppWebhookController {
   }
 
   @Post()
+  @SkipThrottle()
   @HttpCode(200)
   @ApiOperation({ summary: 'Meta WhatsApp Cloud API inbound message and status webhook' })
   handle(
@@ -42,7 +43,10 @@ export class WhatsAppWebhookController {
 @AdminApi('WhatsApp')
 @Controller('admin/whatsapp')
 export class AdminWhatsAppController {
-  constructor(private readonly whatsapp: WhatsAppService) {}
+  constructor(
+    private readonly whatsapp: WhatsAppService,
+    private readonly invoicePdf: InvoicePdfService,
+  ) {}
 
   @Get('conversations')
   @RequirePermissions('whatsapp:view')
@@ -69,5 +73,23 @@ export class AdminWhatsAppController {
     @Query('limit', new ParseIntPipe({ optional: true })) limit = 20,
   ) {
     return this.whatsapp.listWebhookEvents(page, Math.min(100, Math.max(1, limit)));
+  }
+
+  @Get('invoices/:orderId/pdf')
+  @RequirePermissions('orders:view')
+  @RawResponse()
+  @ApiOperation({ summary: 'Download generated PDF wholesale invoice for an order' })
+  async downloadInvoicePdf(@Param('orderId') orderId: string, @Res({ passthrough: true }) res: Response) {
+    const { filename, buffer } = await this.invoicePdf.generatePdfBuffer(orderId);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+    return new StreamableFile(buffer);
+  }
+
+  @Post('invoices/:orderId/retry')
+  @RequirePermissions('orders:view')
+  @ApiOperation({ summary: 'Retry WhatsApp PDF invoice delivery to customer and configured admin WhatsApp number' })
+  retryInvoiceDelivery(@Param('orderId') orderId: string) {
+    return this.invoicePdf.generateAndDeliver(orderId);
   }
 }

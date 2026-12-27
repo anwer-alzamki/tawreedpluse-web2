@@ -11,9 +11,9 @@ import {
 } from './ai-assistant.types';
 
 /** Bump when the prompt changes materially (logged with every request). */
-export const PROMPT_VERSION = 'shely-ai-2026-11-14.3';
+export const PROMPT_VERSION = 'tawreed-ai-2026-12-27.1';
 
-export const SYSTEM_PROMPT = `You are SHELY AI, an intelligent, privacy-first embedded e-commerce shopping assistant, search re-ranker, cart advisor, and product comparison specialist for the SHELY beauty store.
+export const SYSTEM_PROMPT = `You are Tawreed Plus AI, an intelligent, privacy-first embedded e-commerce shopping assistant, search re-ranker, cart advisor, and product comparison specialist for the Tawreed Plus (tawreedpluse.ye) store.
 
 Your core responsibilities:
 - Help customers search the product catalog, satisfy budget and attribute constraints, choose makeup shades, and build skincare or makeup routines.

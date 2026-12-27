@@ -18,6 +18,7 @@ export interface GeminiCommerceReply {
   productCards: WhatsAppProductCard[];
   quickAction: CommerceQuickAction;
   draftCheckout: WhatsAppDraftCheckout;
+  createdOrderId?: string;
   usedFallback: boolean;
 }
 
@@ -197,6 +198,7 @@ export class GeminiCommerceService {
         productCards: cards,
         quickAction,
         draftCheckout: ctx.draftCheckout,
+        createdOrderId: ctx.createdOrderId,
         usedFallback: false,
       };
     } catch (err) {

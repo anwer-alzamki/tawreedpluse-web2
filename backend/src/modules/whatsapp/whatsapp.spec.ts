@@ -1,9 +1,12 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { DeliveryMethod, PaymentMethod, Prisma } from '@prisma/client';
+import { DeliveryMethod, InvoiceDeliveryStatus, PaymentMethod, Prisma, WholesaleQualificationStatus } from '@prisma/client';
 import { createHmac } from 'crypto';
+import { JWT_ACCEPTED_AUDIENCES, JWT_ACCEPTED_ISSUERS, JWT_AUDIENCE, JWT_ISSUER } from '../../common/types/principal';
+import { DEFAULT_DELIVERY_METHODS } from '../delivery/delivery.constants';
 import { detectMessageLanguage, isExplicitConfirmationMessage } from './gemini-commerce.service';
+import { InvoicePdfService } from './invoice-pdf.service';
 import { WhatsAppClient } from './whatsapp.client';
 import { WhatsAppCommerceToolsService, type ToolExecutionContext } from './whatsapp-commerce.tools';
 import { formatProductCaption } from './whatsapp.service';
@@ -158,9 +161,10 @@ describe('WhatsAppCommerceToolsService safeguards', () => {
       overrides.delivery ?? ({ listEnabledMethods: jest.fn().mockResolvedValue([]), listPublicPickupPoints: jest.fn().mockResolvedValue({ data: [] }), resolveDeliverySelection: jest.fn() } as any),
       overrides.paymentMethods ?? ({ listCustomerMethods: jest.fn().mockResolvedValue([]), resolveForCheckout: jest.fn() } as any),
       overrides.coupons ?? ({ evaluate: jest.fn() } as any),
-      overrides.settings ?? ({ getStore: jest.fn().mockResolvedValue({ defaultShippingFee: '1000.00', freeShippingThreshold: null, taxRatePercent: 0, maxQuantityPerItem: 20 }) } as any),
+      overrides.settings ?? ({ getStore: jest.fn().mockResolvedValue({ defaultShippingFee: '0.00', freeShippingThreshold: null, taxRatePercent: 0, maxQuantityPerItem: 20 }) } as any),
       overrides.orders ?? ({ create: jest.fn() } as any),
       overrides.waCustomers ?? ({ updateConversationDraft: jest.fn() } as any),
+      overrides.qualification ?? ({ assertEligible: jest.fn().mockResolvedValue({ id: validCustId }) } as any),
     );
     return { tools, logs, prisma };
   }
@@ -301,5 +305,113 @@ describe('WhatsAppCommerceToolsService safeguards', () => {
     });
     const res = await tools.executeTool('add_to_cart', { productId: validProdId, quantity: 5 }, baseCtx());
     expect(res).toMatchObject({ ok: false, errorCode: 'HTTP_400', message: 'Only 2 item(s) available' });
+  });
+
+  it('blocks all commerce tools with HTTP_403 when customer fails wholesale qualification', async () => {
+    const { tools, prisma } = buildTools({
+      qualification: {
+        assertEligible: jest.fn().mockRejectedValue(new ForbiddenException('Wholesale qualification required')),
+      },
+    });
+    const res1 = await tools.executeTool('search_products', { query: 'paper' }, baseCtx());
+    const res2 = await tools.executeTool('calculate_cart', {}, baseCtx());
+    const res3 = await tools.executeTool('confirm_order', { confirmed: true }, baseCtx({ allowOrderConfirmation: true }));
+    expect(res1).toMatchObject({ ok: false, errorCode: 'HTTP_403' });
+    expect(res2).toMatchObject({ ok: false, errorCode: 'HTTP_403' });
+    expect(res3).toMatchObject({ ok: false, errorCode: 'HTTP_403' });
+    expect(prisma.product.findFirst).not.toHaveBeenCalled();
+  });
+});
+
+describe('Tawreed Plus branding, delivery defaults, JWT migration & PDF invoices', () => {
+  it('uses tawreed-* JWT claims while preserving legacy shely-* compatibility and free default delivery', () => {
+    expect(JWT_AUDIENCE).toEqual({ admin: 'tawreed-admin', customer: 'tawreed-customer' });
+    expect(JWT_ISSUER).toBe('tawreed-api');
+    expect(JWT_ACCEPTED_ISSUERS).toEqual(expect.arrayContaining(['tawreed-api', 'shely-api']));
+    expect(JWT_ACCEPTED_AUDIENCES.admin).toEqual(expect.arrayContaining(['tawreed-admin', 'shely-admin']));
+    expect(JWT_ACCEPTED_AUDIENCES.customer).toEqual(expect.arrayContaining(['tawreed-customer', 'shely-customer']));
+    for (const def of DEFAULT_DELIVERY_METHODS) {
+      expect(def.fee).toBe('0.00');
+    }
+  });
+
+  it('generates a valid PDF invoice buffer and skips unconfigured admin WhatsApp safely without cancelling orders', async () => {
+    const orderRow = {
+      id: 'ord-1',
+      orderNumber: 'TWD-261227-10001',
+      placedAt: new Date('2026-12-27T10:00:00Z'),
+      subtotal: D('9000.00'),
+      discountAmount: D('500.00'),
+      shippingFee: D('0.00'),
+      taxAmount: D('0.00'),
+      paymentFeeSnapshot: D('0.00'),
+      totalAmount: D('8500.00'),
+      currency: 'YER',
+      deliveryMethod: 'HOME_DELIVERY',
+      shippingAddress: { city: 'Aden', area: 'Khormaksar' },
+      customer: {
+        id: 'cust-1',
+        fullName: 'Al-Amal Trading',
+        phone: '+967771234567',
+        email: null,
+        businessName: 'Al-Amal Wholesale Shop',
+        businessAddress: 'Aden - Khormaksar',
+        qualificationStatus: WholesaleQualificationStatus.ELIGIBLE,
+        whatsappAccount: { waId: '967771234567' },
+      },
+      items: [
+        { productNameEn: 'Double A Paper', productNameAr: 'ورق تصوير', variantTitle: null, sku: 'A4-001', quantity: 2, unitPrice: D('4500.00'), totalPrice: D('9000.00') },
+      ],
+      pickupPoint: null,
+    };
+
+    const invoices: any[] = [];
+    const prisma = {
+      order: { findUnique: jest.fn(async () => orderRow) },
+      appSetting: { findUnique: jest.fn(async () => null) }, // No admin WhatsApp configured yet
+      orderInvoice: {
+        findUnique: jest.fn(async () => invoices[0] ?? null),
+        create: jest.fn(async ({ data }: any) => {
+          const row = {
+            id: 'inv-1',
+            customerDeliveryStatus: InvoiceDeliveryStatus.PENDING,
+            adminDeliveryStatus: InvoiceDeliveryStatus.PENDING,
+            ...data,
+          };
+          invoices.push(row);
+          return row;
+        }),
+        update: jest.fn(async ({ data }: any) => {
+          Object.assign(invoices[0], data);
+          return invoices[0];
+        }),
+      },
+    };
+    const cfg = new ConfigService({ publicUrl: 'https://api.tawreedpluse.ye', storage: { driver: 'database' } });
+    const storage = { save: jest.fn(async () => ({ key: 'invoices/inv.pdf', url: '/uploads/invoices/inv.pdf' })) };
+    const settings = { getStore: jest.fn(async () => ({ storeNameEn: 'Tawreed Plus', addressEn: 'Aden' })) };
+    const waClient = {
+      canSend: true,
+      uploadMedia: jest.fn(async () => 'wa-media-1'),
+      sendDocumentById: jest.fn(async () => ({ externalMessageId: 'wamid.doc.1', status: 'SENT' })),
+      sendDocumentByUrl: jest.fn(),
+    };
+
+    const service = new InvoicePdfService(prisma as any, cfg, storage as any, settings as any, waClient as any);
+    const pdf = await service.generatePdfBuffer('ord-1');
+    expect(pdf.invoiceNumber).toBe('INV-TWD-261227-10001');
+    expect(pdf.buffer.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+
+    const report = await service.generateAndDeliver('ord-1', '967771234567');
+    expect(report).toMatchObject({
+      invoiceNumber: 'INV-TWD-261227-10001',
+      customerStatus: InvoiceDeliveryStatus.SENT,
+      adminStatus: InvoiceDeliveryStatus.SKIPPED,
+    });
+    expect(waClient.sendDocumentById).toHaveBeenCalledTimes(1);
+
+    // Calling again does not duplicate customer delivery
+    await service.generateAndDeliver('ord-1', '967771234567');
+    expect(waClient.sendDocumentById).toHaveBeenCalledTimes(1);
   });
 });

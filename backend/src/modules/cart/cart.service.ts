@@ -1,5 +1,5 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { Prisma, WholesaleQualificationStatus } from '@prisma/client';
 import { pick, type Lang } from '../../common/decorators';
 import { money } from '../../common/utils/money';
 import { PrismaService } from '../../database/prisma.service';
@@ -37,7 +37,22 @@ export class CartService {
     return { available, maxQuantity: Math.min(available, maxPerItem), issue, price: unitPrice(p, row.variant) };
   }
 
+  private async assertWholesaleEligible(customerId: string) {
+    const c = await this.prisma.customer?.findUnique?.({
+      where: { id: customerId },
+      select: { status: true, deletedAt: true, qualificationStatus: true },
+    });
+    if (!c) return;
+    if (c.deletedAt || c.status !== 'ACTIVE') {
+      throw new ForbiddenException('Customer account is suspended or inactive');
+    }
+    if (c.qualificationStatus && c.qualificationStatus !== WholesaleQualificationStatus.ELIGIBLE) {
+      throw new ForbiddenException('Wholesale qualification is required before using the cart');
+    }
+  }
+
   async get(customerId: string, lang: Lang) {
+    await this.assertWholesaleEligible(customerId);
     const store = await this.settings.getStore();
     // Items of products without a YER price (SAR product before any rate exists) are kept but not shown or sold.
     const rows = await this.prisma.cartItem.findMany({ where: { customerId, product: PRICED }, include: CART_INCLUDE, orderBy: { createdAt: 'asc' } });
@@ -79,6 +94,7 @@ export class CartService {
   }
 
   async add(customerId: string, productId: string, variantId: string | undefined, quantity: number, lang: Lang) {
+    await this.assertWholesaleEligible(customerId);
     const store = await this.settings.getStore();
     const product = await this.prisma.product.findFirst({
       where: { id: productId, deletedAt: null, status: 'ACTIVE', category: { isActive: true }, ...PRICED },
@@ -98,6 +114,7 @@ export class CartService {
   }
 
   async update(customerId: string, itemId: string, quantity: number, lang: Lang) {
+    await this.assertWholesaleEligible(customerId);
     const item = await this.prisma.cartItem.findFirst({ where: { id: itemId, customerId } });
     if (!item) throw new NotFoundException('Cart item not found');
     const store = await this.settings.getStore();
@@ -107,6 +124,7 @@ export class CartService {
   }
 
   async remove(customerId: string, itemId: string, lang: Lang) {
+    await this.assertWholesaleEligible(customerId);
     const res = await this.prisma.cartItem.deleteMany({ where: { id: itemId, customerId } });
     if (!res.count) throw new NotFoundException('Cart item not found');
     return this.get(customerId, lang);

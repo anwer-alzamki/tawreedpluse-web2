@@ -4,7 +4,7 @@ export default defineConfig({
   // Declare your Neon services here
   auth: false,
   buckets: {
-    "shely-media": { access: "public_read" },
+    "tawreed-media": { access: "public_read" },
   },
   // Branch policy: per-branch tuning
   branch: (branch) => {

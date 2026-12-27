@@ -93,8 +93,8 @@ export class ProductsPublicService {
     return BASE_CURRENCY;
   }
 
-  /** Customer product card. Prices and `currency` are always the base currency (YER). */
-  toCard(p: PublicCardRow, lang: Lang) {
+  /** Customer product card. Prices and `currency` are always the base currency (YER), or redacted when `includePrices` is false. */
+  toCard(p: PublicCardRow, lang: Lang, includePrices = true) {
     const hasVariants = p.variants.length > 0;
     const available = hasVariants
       ? p.variants.reduce((n, v) => n + Math.max(0, v.stockQuantity - v.reservedQuantity), 0)
@@ -107,10 +107,11 @@ export class ProductsPublicService {
       nameEn: p.nameEn,
       nameAr: p.nameAr,
       shortDescription: pick(lang, p.shortDescEn, p.shortDescAr),
-      price: money(listPrice(p)),
-      discountPrice: p.discountPriceYER ? money(p.discountPriceYER) : null,
-      finalPrice: money(unitPrice(p)),
-      discountPercent: discountPercent(p),
+      price: includePrices ? money(listPrice(p)) : null,
+      discountPrice: includePrices && p.discountPriceYER ? money(p.discountPriceYER) : null,
+      finalPrice: includePrices ? money(unitPrice(p)) : null,
+      discountPercent: includePrices ? discountPercent(p) : 0,
+      priceHidden: !includePrices,
       currency: BASE_CURRENCY,
       inStock: available > 0,
       availableQuantity: available,
@@ -134,8 +135,8 @@ export class ProductsPublicService {
         title: pick(lang, v.titleEn, v.titleAr),
         type: v.type,
         value: v.value,
-        price: money(listPrice(p, v)),
-        finalPrice: money(unitPrice(p, v)),
+        price: includePrices ? money(listPrice(p, v)) : null,
+        finalPrice: includePrices ? money(unitPrice(p, v)) : null,
         inStock: v.stockQuantity - v.reservedQuantity > 0,
         availableQuantity: Math.max(0, v.stockQuantity - v.reservedQuantity),
         shadeName: shadeNameOf(v, lang),
@@ -147,12 +148,12 @@ export class ProductsPublicService {
     };
   }
 
-  private toDetail(p: PublicDetailRow, lang: Lang) {
+  private toDetail(p: PublicDetailRow, lang: Lang, includePrices = true) {
     // Media of inactive variants is hidden together with the variant.
     const active = new Set(p.variants.map((v) => v.id));
     const media = p.images.filter((m) => m.variantId === null || active.has(m.variantId));
     const gallery = media.filter((m) => isGalleryRole(m.role));
-    const card = this.toCard({ ...p, images: gallery.map((i) => ({ url: i.url })) }, lang);
+    const card = this.toCard({ ...p, images: gallery.map((i) => ({ url: i.url })) }, lang, includePrices);
     return {
       ...card,
       description: pick(lang, p.descriptionEn, p.descriptionAr),
@@ -183,21 +184,23 @@ export class ProductsPublicService {
     return { OR: [{ categoryId: { in: ids } }, { subcategoryId: { in: ids } }] };
   }
 
-  async list(q: PublicProductQueryDto, lang: Lang) {
+  async list(q: PublicProductQueryDto, lang: Lang, includePrices = true) {
     const and: Prisma.ProductWhereInput[] = [VISIBLE];
     if (q.categoryId) and.push(await this.categoryScope(q.categoryId));
     if (q.brandId) and.push({ brandId: q.brandId });
     if (q.featured) and.push({ isFeatured: true });
     if (q.bestSeller) and.push({ isBestSeller: true });
     if (q.newArrival) and.push({ isNewArrival: true });
-    if (q.onSale) and.push({ discountPriceYER: { not: null } });
+    if (includePrices && q.onSale) and.push({ discountPriceYER: { not: null } });
     if (q.productType) and.push({ productType: q.productType });
     if (q.virtualTryOnType) and.push({ virtualTryOnType: q.virtualTryOnType });
     if (q.tryOn) and.push({ isVirtualTryOnEnabled: true });
     if (q.inStock) and.push({ stockQuantity: { gt: this.prisma.product.fields.reservedQuantity } });
-    // Price filters (YER) apply to the customer price: discountPriceYER when set, else sellingPriceYER.
-    const range = { ...(q.minPrice ? { gte: q.minPrice } : {}), ...(q.maxPrice ? { lte: q.maxPrice } : {}) };
-    if (q.minPrice || q.maxPrice) and.push({ OR: [{ discountPriceYER: range }, { discountPriceYER: null, sellingPriceYER: range }] });
+    // Price filters (YER) only apply when the caller is eligible to view wholesale prices (prevents binary-search probing).
+    if (includePrices && (q.minPrice || q.maxPrice)) {
+      const range = { ...(q.minPrice ? { gte: q.minPrice } : {}), ...(q.maxPrice ? { lte: q.maxPrice } : {}) };
+      and.push({ OR: [{ discountPriceYER: range }, { discountPriceYER: null, sellingPriceYER: range }] });
+    }
     if (q.q) {
       and.push({
         OR: [
@@ -213,9 +216,9 @@ export class ProductsPublicService {
       });
     }
     const orderBy: Prisma.ProductOrderByWithRelationInput[] =
-      q.sort === 'price_asc'
+      includePrices && q.sort === 'price_asc'
         ? [{ sellingPriceYER: 'asc' }]
-        : q.sort === 'price_desc'
+        : includePrices && q.sort === 'price_desc'
           ? [{ sellingPriceYER: 'desc' }]
           : q.sort === 'best_selling'
             ? [{ soldCount: 'desc' }, { createdAt: 'desc' }]
@@ -227,10 +230,10 @@ export class ProductsPublicService {
       this.prisma.product.findMany({ where, select: PUBLIC_CARD_SELECT, orderBy, ...pageArgs(q.page, q.limit) }),
       this.prisma.product.count({ where }),
     ]);
-    return paginated(rows.map((r) => this.toCard(r, lang)), total, q.page, Math.min(q.limit, 50));
+    return paginated(rows.map((r) => this.toCard(r, lang, includePrices)), total, q.page, Math.min(q.limit, 50));
   }
 
-  async get(idOrSlug: string, lang: Lang) {
+  async get(idOrSlug: string, lang: Lang, includePrices = true) {
     const isUuid = /^[0-9a-f-]{36}$/i.test(idOrSlug);
     const p = await this.prisma.product.findFirst({
       where: { ...VISIBLE, ...(isUuid ? { id: idOrSlug } : { slug: idOrSlug }) },
@@ -243,12 +246,12 @@ export class ProductsPublicService {
       orderBy: { soldCount: 'desc' },
       take: 8,
     });
-    return { ...this.toDetail(p, lang), related: related.map((r) => this.toCard(r, lang)) };
+    return { ...this.toDetail(p, lang, includePrices), related: related.map((r) => this.toCard(r, lang, includePrices)) };
   }
 
   /** Curated collections (cached briefly; stock badges may lag by ≤60s). */
-  collection(kind: 'featured' | 'best-sellers' | 'new-arrivals', limit: number, lang: Lang) {
-    return this.cache.wrap(`${CacheKeys.catalog}collection:${kind}:${limit}:${lang}`, 60, async () => {
+  collection(kind: 'featured' | 'best-sellers' | 'new-arrivals', limit: number, lang: Lang, includePrices = true) {
+    return this.cache.wrap(`${CacheKeys.catalog}collection:${kind}:${limit}:${lang}:${includePrices ? 'p' : 'r'}`, 60, async () => {
       const flag: Prisma.ProductWhereInput =
         kind === 'featured' ? { isFeatured: true } : kind === 'new-arrivals' ? { isNewArrival: true } : { isBestSeller: true };
       const orderBy: Prisma.ProductOrderByWithRelationInput[] =
@@ -273,14 +276,14 @@ export class ProductsPublicService {
         });
         rows = [...rows, ...extra];
       }
-      return rows.map((r) => this.toCard(r, lang));
+      return rows.map((r) => this.toCard(r, lang, includePrices));
     });
   }
 
-  async byIds(ids: string[], lang: Lang) {
+  async byIds(ids: string[], lang: Lang, includePrices = true) {
     if (!ids.length) return [];
     const rows = await this.prisma.product.findMany({ where: { AND: [VISIBLE, { id: { in: ids } }] }, select: PUBLIC_CARD_SELECT });
     const map = new Map(rows.map((r) => [r.id, r]));
-    return ids.map((id) => map.get(id)).filter((r): r is PublicCardRow => !!r).map((r) => this.toCard(r, lang));
+    return ids.map((id) => map.get(id)).filter((r): r is PublicCardRow => !!r).map((r) => this.toCard(r, lang, includePrices));
   }
 }

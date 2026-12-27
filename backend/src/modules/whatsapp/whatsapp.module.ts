@@ -8,11 +8,13 @@ import { OrdersModule } from '../orders/orders.module';
 import { PaymentMethodsModule } from '../payment-methods/payment-methods.module';
 import { ProductsModule } from '../products/products.module';
 import { GeminiCommerceService } from './gemini-commerce.service';
+import { InvoicePdfService } from './invoice-pdf.service';
 import { WhatsAppClient } from './whatsapp.client';
 import { WhatsAppCommerceToolsService } from './whatsapp-commerce.tools';
 import { AdminWhatsAppController, WhatsAppWebhookController } from './whatsapp.controller';
 import { WhatsAppCustomerService } from './whatsapp-customer.service';
 import { WhatsAppService } from './whatsapp.service';
+import { WholesaleQualificationService } from './wholesale-qualification.service';
 
 @Module({
   imports: [
@@ -29,10 +31,12 @@ import { WhatsAppService } from './whatsapp.service';
   providers: [
     WhatsAppClient,
     WhatsAppCustomerService,
+    WholesaleQualificationService,
+    InvoicePdfService,
     WhatsAppCommerceToolsService,
     GeminiCommerceService,
     WhatsAppService,
   ],
-  exports: [WhatsAppService],
+  exports: [WhatsAppService, WholesaleQualificationService, InvoicePdfService],
 })
 export class WhatsAppModule {}

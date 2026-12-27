@@ -6,7 +6,7 @@ if (dns && typeof dns.setDefaultResultOrder === 'function') {
   dns.setDefaultResultOrder('ipv4first');
 }
 
-const apiTarget = process.env.API_PROXY_TARGET || 'https://shely-backend-74mb.vercel.app';
+const apiTarget = process.env.API_PROXY_TARGET || 'http://127.0.0.1:4000';
 
 /** @type {(phase: string) => import('next').NextConfig} */
 export default function createNextConfig(phase) {

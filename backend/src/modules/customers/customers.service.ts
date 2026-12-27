@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
-import { Customer, CustomerStatus, Prisma } from '@prisma/client';
+import { Customer, CustomerStatus, Prisma, WholesaleQualificationStatus } from '@prisma/client';
 import { D, money } from '../../common/utils/money';
 import { orderByFrom, pageArgs, paginated } from '../../common/utils/pagination';
 import { buildExport, type ExportFormat } from '../../common/utils/tabular';
@@ -8,7 +8,14 @@ import { AccessControlService } from '../auth/access-control.service';
 import { CUSTOMER_PUBLIC_SELECT } from '../auth/selects';
 import { TokenService } from '../auth/token.service';
 import { ORDER_LIST_INCLUDE, shapeOrderRow } from '../orders/order-selects';
-import type { AddressDto, CustomerQueryDto, UpdateAddressDto, UpdateCustomerDto, UpdateProfileDto } from './dto/customer.dto';
+import type {
+  AddressDto,
+  CustomerQueryDto,
+  UpdateAddressDto,
+  UpdateCustomerDto,
+  UpdateCustomerQualificationDto,
+  UpdateProfileDto,
+} from './dto/customer.dto';
 
 /** Everything staff may see about a customer. Never includes passwordHash. */
 export const CUSTOMER_ADMIN_SELECT = {
@@ -50,6 +57,7 @@ export class CustomersService {
     return {
       deletedAt: null,
       ...(q.status ? { status: q.status } : {}),
+      ...(q.qualificationStatus ? { qualificationStatus: q.qualificationStatus } : {}),
       ...(q.city ? { city: { equals: q.city, mode: 'insensitive' } } : {}),
       ...(q.search
         ? {
@@ -57,6 +65,7 @@ export class CustomersService {
               { fullName: { contains: q.search, mode: 'insensitive' } },
               { email: { contains: q.search, mode: 'insensitive' } },
               { phone: { contains: q.search } },
+              { businessName: { contains: q.search, mode: 'insensitive' } },
             ],
           }
         : {}),
@@ -117,9 +126,47 @@ export class CustomersService {
   }
 
   async setStatus(id: string, status: CustomerStatus) {
-    await this.find(id);
-    await this.prisma.customer.update({ where: { id }, data: { status } });
+    const current = await this.find(id);
+    const nextQualification =
+      status === CustomerStatus.SUSPENDED
+        ? WholesaleQualificationStatus.SUSPENDED
+        : current.qualificationStatus === WholesaleQualificationStatus.SUSPENDED
+          ? current.qualifiedAt
+            ? WholesaleQualificationStatus.ELIGIBLE
+            : WholesaleQualificationStatus.NEW
+          : current.qualificationStatus;
+
+    await this.prisma.customer.update({
+      where: { id },
+      data: { status, qualificationStatus: nextQualification },
+    });
     if (status === 'SUSPENDED') await this.tokens.revokeAllFor('customer', id);
+    await this.access.invalidateCustomer(id);
+    return this.get(id);
+  }
+
+  async setQualification(id: string, dto: UpdateCustomerQualificationDto, adminId: string) {
+    await this.find(id);
+    const nextStatus =
+      dto.status === WholesaleQualificationStatus.SUSPENDED ? CustomerStatus.SUSPENDED : CustomerStatus.ACTIVE;
+
+    await this.prisma.customer.update({
+      where: { id },
+      data: {
+        qualificationStatus: dto.status,
+        status: nextStatus,
+        ...(dto.status === WholesaleQualificationStatus.ELIGIBLE
+          ? { isWholesaleBuyer: true, qualifiedAt: new Date(), qualifiedById: adminId }
+          : {}),
+        ...(dto.status === WholesaleQualificationStatus.NOT_ELIGIBLE ? { isWholesaleBuyer: false, qualifiedAt: null } : {}),
+        ...(dto.businessName !== undefined ? { businessName: dto.businessName } : {}),
+        ...(dto.businessAddress !== undefined ? { businessAddress: dto.businessAddress } : {}),
+        ...(dto.notes !== undefined ? { qualificationNotes: dto.notes } : {}),
+      },
+    });
+    if (nextStatus === CustomerStatus.SUSPENDED) {
+      await this.tokens.revokeAllFor('customer', id);
+    }
     await this.access.invalidateCustomer(id);
     return this.get(id);
   }

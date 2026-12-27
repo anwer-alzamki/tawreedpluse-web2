@@ -32,7 +32,7 @@ export async function seedRbac(prisma: PrismaClient) {
     }
   }
 
-  const email = (process.env.SEED_ADMIN_EMAIL ?? 'admin@shely.com').toLowerCase();
+  const email = (process.env.SEED_ADMIN_EMAIL ?? 'admin@tawreedpluse.ye').toLowerCase();
   const password = process.env.SEED_ADMIN_PASSWORD;
   if (!password) throw new Error('SEED_ADMIN_PASSWORD must be set');
   const superRole = await prisma.role.findUniqueOrThrow({ where: { name: 'SUPER_ADMIN' } });
@@ -41,8 +41,8 @@ export async function seedRbac(prisma: PrismaClient) {
     update: {},
     create: {
       email,
-      fullName: 'SHELY Super Admin',
-      phone: '+966500000001',
+      fullName: 'Tawreed Plus Super Admin',
+      phone: '+967700000001',
       passwordHash: await bcrypt.hash(password, Number(process.env.BCRYPT_ROUNDS ?? 12)),
     },
   });

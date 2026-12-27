@@ -8,7 +8,9 @@ import { JwtModule, JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
 import {
   Currency,
+  CustomerStatus,
   DeliveryMethod,
+  InvoiceDeliveryStatus,
   OrderStatus,
   PaymentMethod,
   PaymentMethodType,
@@ -17,6 +19,7 @@ import {
   Prisma,
   ProductStatus,
   StockState,
+  WholesaleQualificationStatus,
   WhatsAppConversationStatus,
   WhatsAppMessageDirection,
   WhatsAppMessageStatus,
@@ -31,27 +34,34 @@ import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { TransformInterceptor } from '../../common/interceptors/transform.interceptor';
 import { createValidationPipe } from '../../common/pipes/validation.pipe';
 import { QueueService } from '../../common/queue/queue.service';
-import { JWT_AUDIENCE } from '../../common/types/principal';
+import { StorageService } from '../../common/storage/storage.service';
+import { JWT_ACCEPTED_ISSUERS, JWT_AUDIENCE, JWT_ISSUER } from '../../common/types/principal';
 import configuration from '../../config/configuration';
 import { PrismaService } from '../../database/prisma.service';
 import { GeminiAiClient } from '../ai-assistant/gemini-ai.client';
 import { SettingsService, type StoreSettings } from '../app-content/settings.service';
 import { AccessControlService } from '../auth/access-control.service';
+import { TokenService } from '../auth/token.service';
 import { CartService } from '../cart/cart.service';
 import { CouponsService } from '../coupons/coupons.service';
 import { ExchangeRateService } from '../currency/exchange-rate.service';
+import { AdminCustomersController } from '../customers/customers.controller';
+import { CustomersService } from '../customers/customers.service';
 import { DeliveryService } from '../delivery/delivery.service';
 import { InventoryService } from '../inventory/inventory.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { OrdersService } from '../orders/orders.service';
 import { PaymentMethodsService } from '../payment-methods/payment-methods.service';
+import { ProductsController } from '../products/products.controller';
 import { ProductsPublicService } from '../products/products-public.service';
 import { GeminiCommerceService } from './gemini-commerce.service';
+import { InvoicePdfService } from './invoice-pdf.service';
 import { WhatsAppClient } from './whatsapp.client';
 import { WhatsAppCommerceToolsService } from './whatsapp-commerce.tools';
 import { AdminWhatsAppController, WhatsAppWebhookController } from './whatsapp.controller';
 import { WhatsAppCustomerService } from './whatsapp-customer.service';
 import { WhatsAppService } from './whatsapp.service';
+import { WholesaleQualificationService } from './wholesale-qualification.service';
 
 const D = (v: string | number) => new Prisma.Decimal(v);
 const JWT_SECRET = 'whatsapp-integration-secret';
@@ -78,20 +88,26 @@ function signMeta(body: unknown, secret = WA_APP_SECRET) {
 
 function createStatefulMockDb() {
   const store: StoreSettings = {
-    storeNameEn: 'tawreedpluse.ye',
+    storeNameEn: 'Tawreed Plus',
     storeNameAr: 'توريد بلس',
     currency: 'YER',
-    taxRatePercent: 5,
+    taxRatePercent: 0,
     vatNumber: null,
     commercialRegistration: null,
-    defaultShippingFee: '1000.00',
+    defaultShippingFee: '0.00',
     freeShippingThreshold: null,
     maxQuantityPerItem: 20,
-    addressEn: null,
-    addressAr: null,
+    addressEn: 'Aden - Khormaksar',
+    addressAr: 'عدن - خور مكسر',
     logoUrl: null,
     yerAmountsConfirmed: true,
   };
+
+  const appSettings: Array<{ key: string; value: any }> = [
+    { key: 'CONTACT_INFO', value: { whatsapp: '+967770000111', phone: '02238214', email: 'sales@tawreedpluse.ye' } },
+  ];
+  const orderInvoices: any[] = [];
+  const storedUploads: any[] = [];
 
   const categories = [{ id: IDS.cat, nameEn: 'Paper', nameAr: 'ورقيات', slug: 'paper', isActive: true, deletedAt: null }];
   const products: any[] = [
@@ -206,8 +222,19 @@ function createStatefulMockDb() {
       phone: '+967733333333',
       email: null,
       passwordHash: 'hash',
-      status: 'ACTIVE',
+      status: CustomerStatus.ACTIVE,
+      qualificationStatus: WholesaleQualificationStatus.ELIGIBLE,
+      isWholesaleBuyer: true,
+      businessName: 'Al-Noor Wholesale',
+      businessAddress: 'Aden - Crater',
+      qualificationNotes: null,
+      qualifiedAt: new Date(),
+      qualificationReviewedAt: new Date(),
+      qualificationReviewedBy: IDS.admin,
       orderCount: 1,
+      totalSpend: D('0.00'),
+      lastOrderAt: null,
+      lastLoginAt: null,
       deletedAt: null,
       createdAt: new Date(),
       updatedAt: new Date(),
@@ -223,26 +250,26 @@ function createStatefulMockDb() {
   const orders: any[] = [
     {
       id: 'ord-b-1',
-      orderNumber: 'SHL-261227-90001',
+      orderNumber: 'TWD-261227-90001',
       customerId: IDS.customerB,
       status: OrderStatus.CONFIRMED,
       stockState: StockState.DEDUCTED,
       deliveryMethod: DeliveryMethod.HOME_DELIVERY,
       subtotal: D('4500.00'),
       discountAmount: D('0.00'),
-      shippingFee: D('1000.00'),
-      deliveryFeeSnapshot: D('1000.00'),
-      taxAmount: D('275.00'),
-      totalAmount: D('5775.00'),
+      shippingFee: D('0.00'),
+      deliveryFeeSnapshot: D('0.00'),
+      taxAmount: D('0.00'),
+      paymentFeeSnapshot: D('0.00'),
+      totalAmount: D('4500.00'),
       paidAmount: D('0.00'),
       refundedAmount: D('0.00'),
       currency: 'YER',
       paymentMethod: PaymentMethod.CASH_ON_DELIVERY,
       paymentMethodId: IDS.pmCod,
-      paymentFeeSnapshot: D('0.00'),
       paymentStatus: PaymentStatus.UNPAID,
       shippingAddress: { city: 'Aden' },
-      items: [{ productNameEn: 'Secret B Item', productNameAr: 'منتج ب', variantTitle: null, quantity: 1, unitPrice: D('4500.00'), totalPrice: D('4500.00') }],
+      items: [{ productNameEn: 'Secret B Item', productNameAr: 'منتج ب', variantTitle: null, sku: 'SEC-B', quantity: 1, unitPrice: D('4500.00'), totalPrice: D('4500.00') }],
       placedAt: new Date(),
     },
   ];
@@ -254,7 +281,7 @@ function createStatefulMockDb() {
       nameAr: 'توصيل للمنزل',
       descriptionEn: 'Home delivery',
       descriptionAr: 'توصيل للمنزل',
-      fee: D('1000.00'),
+      fee: D('0.00'),
       isEnabled: true,
       sortOrder: 0,
       createdAt: new Date(),
@@ -427,21 +454,53 @@ function createStatefulMockDb() {
     },
     customer: {
       findFirst: jest.fn(async ({ where }: any) => {
-        return customers.find((c) => (where?.phone?.in ? where.phone.in.includes(c.phone) : true) && c.deletedAt === null) ?? null;
+        return (
+          customers.find((c) => {
+            if (where?.id && c.id !== where.id) return false;
+            if (where?.phone?.in && !where.phone.in.includes(c.phone)) return false;
+            if (where?.deletedAt === null && c.deletedAt !== null) return false;
+            return true;
+          }) ?? null
+        );
       }),
       findUnique: jest.fn(async ({ where }: any) => customers.find((c) => c.id === where.id) ?? null),
       create: jest.fn(async ({ data }: any) => {
-        const row = { id: randomUUID(), orderCount: 0, deletedAt: null, ...data, createdAt: new Date(), updatedAt: new Date() };
+        const row = {
+          id: randomUUID(),
+          orderCount: 0,
+          totalSpend: D('0.00'),
+          lastOrderAt: null,
+          lastLoginAt: null,
+          qualificationStatus: WholesaleQualificationStatus.NEW,
+          isWholesaleBuyer: null,
+          businessName: null,
+          businessAddress: null,
+          qualificationNotes: null,
+          qualifiedAt: null,
+          qualificationReviewedAt: null,
+          qualificationReviewedBy: null,
+          deletedAt: null,
+          ...data,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        };
         customers.push(row);
         return row;
       }),
       update: jest.fn(async ({ where, data }: any) => {
         const c = customers.find((x) => x.id === where.id);
-        if (c && data.orderCount?.increment) c.orderCount += data.orderCount.increment;
+        if (!c) return null;
+        if (data.orderCount?.increment) c.orderCount += data.orderCount.increment;
+        const copy = { ...data };
+        delete copy.orderCount;
+        Object.assign(c, copy, { updatedAt: new Date() });
         return c;
       }),
     },
-    customerAddress: { findFirst: jest.fn(async () => null) },
+    customerAddress: {
+      findFirst: jest.fn(async () => null),
+      findMany: jest.fn(async () => []),
+    },
     deliverySettings: {
       findUnique: jest.fn(async ({ where }: any) => deliverySettings.find((d) => d.method === where.method) ?? null),
       findMany: jest.fn(async () => deliverySettings),
@@ -513,8 +572,19 @@ function createStatefulMockDb() {
           }) ?? null
         );
       }),
-      findUnique: jest.fn(async ({ where }: any) => orders.find((o) => o.id === where.id) ?? null),
+      findUnique: jest.fn(async ({ where }: any) => {
+        const row = orders.find((o) => o.id === where.id);
+        if (!row) return null;
+        const customer = customers.find((c) => c.id === row.customerId);
+        const wc = waCustomers.find((w) => w.customerId === row.customerId) ?? null;
+        return {
+          ...row,
+          customer: customer ? { ...customer, whatsappAccount: wc } : null,
+        };
+      }),
       findMany: jest.fn(async ({ where }: any) => orders.filter((o) => !where?.customerId || o.customerId === where.customerId)),
+      groupBy: jest.fn(async () => []),
+      aggregate: jest.fn(async () => ({ _sum: { totalAmount: D('0.00') }, _count: 0 })),
       create: jest.fn(async ({ data }: any) => {
         if (data.idempotencyKey && orders.some((o) => o.idempotencyKey === data.idempotencyKey)) {
           throw new Prisma.PrismaClientKnownRequestError('Unique constraint failed', { code: 'P2002', clientVersion: '5.22.0' });
@@ -660,6 +730,50 @@ function createStatefulMockDb() {
         return row;
       }),
     },
+    adminNote: { create: jest.fn(async ({ data }: any) => ({ id: randomUUID(), ...data })) },
+    appSetting: {
+      findUnique: jest.fn(async ({ where }: any) => appSettings.find((s) => s.key === where.key) ?? null),
+    },
+    orderInvoice: {
+      findUnique: jest.fn(async ({ where }: any) => orderInvoices.find((i) => i.orderId === where.orderId || i.id === where.id) ?? null),
+      create: jest.fn(async ({ data }: any) => {
+        if (orderInvoices.some((i) => i.orderId === data.orderId)) {
+          throw new Prisma.PrismaClientKnownRequestError('Duplicate invoice', { code: 'P2002', clientVersion: '5.22.0' });
+        }
+        const row = {
+          id: randomUUID(),
+          customerDeliveryStatus: InvoiceDeliveryStatus.PENDING,
+          adminDeliveryStatus: InvoiceDeliveryStatus.PENDING,
+          customerAttempts: 0,
+          adminAttempts: 0,
+          ...data,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        };
+        orderInvoices.push(row);
+        return row;
+      }),
+      update: jest.fn(async ({ where, data }: any) => {
+        const inv = orderInvoices.find((i) => i.id === where.id);
+        if (!inv) return null;
+        if (data.customerAttempts?.increment) inv.customerAttempts += data.customerAttempts.increment;
+        if (data.adminAttempts?.increment) inv.adminAttempts += data.adminAttempts.increment;
+        const rest = { ...data };
+        delete rest.customerAttempts;
+        delete rest.adminAttempts;
+        Object.assign(inv, rest, { updatedAt: new Date() });
+        return inv;
+      }),
+    },
+    storedUpload: {
+      findUnique: jest.fn(async ({ where }: any) => storedUploads.find((u) => u.key === where.key) ?? null),
+      create: jest.fn(async ({ data }: any) => {
+        const row = { id: randomUUID(), ...data, createdAt: new Date() };
+        storedUploads.push(row);
+        return row;
+      }),
+      deleteMany: jest.fn(async () => ({ count: 0 })),
+    },
     $transaction: async (arg: any) => {
       if (Array.isArray(arg)) return Promise.all(arg);
       const run = txChain.then(() => arg(txClient));
@@ -668,7 +782,7 @@ function createStatefulMockDb() {
     },
   };
 
-  return { db: txClient, state: { store, products, customers, waCustomers, conversations, messages, webhookEvents, toolLogs, auditLogs, cartItems, orders } };
+  return { db: txClient, state: { store, appSettings, orderInvoices, storedUploads, products, customers, waCustomers, conversations, messages, webhookEvents, toolLogs, auditLogs, cartItems, orders, deliverySettings } };
 }
 
 describe('WhatsApp AI Commerce Integration', () => {
@@ -679,8 +793,11 @@ describe('WhatsApp AI Commerce Integration', () => {
   let toolsService: WhatsAppCommerceToolsService;
   let fetchCalls: Array<{ url: string; body: any }> = [];
   let geminiHandler: (payload: any) => { status?: number; body: any };
+  let waDocumentShouldFail = false;
   let fetchSpy: jest.SpyInstance;
   let savedEnv: Record<string, string | undefined>;
+  let qualificationService: WholesaleQualificationService;
+  let customersService: CustomersService;
 
   beforeAll(() => {
     jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
@@ -708,11 +825,21 @@ describe('WhatsApp AI Commerce Integration', () => {
 
     mock = createStatefulMockDb();
     fetchCalls = [];
+    waDocumentShouldFail = false;
     geminiHandler = () => ({ body: { candidates: [{ content: { parts: [{ text: JSON.stringify({ replyText: 'أهلاً بك!' }) }] }, finishReason: 'STOP' }] } });
 
     fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(async (input: any, init?: RequestInit) => {
       const url = String(input);
-      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      let body: any = null;
+      if (typeof init?.body === 'string') {
+        try {
+          body = JSON.parse(init.body);
+        } catch {
+          body = init.body;
+        }
+      } else if (init?.body) {
+        body = { multipart: true };
+      }
       fetchCalls.push({ url, body });
 
       if (url.includes('generativelanguage.googleapis.com')) {
@@ -721,7 +848,20 @@ describe('WhatsApp AI Commerce Integration', () => {
         return new Response(JSON.stringify(res.body), { status, headers: { 'Content-Type': 'application/json' } });
       }
 
+      if (url.includes('graph.facebook.com') && url.endsWith('/media')) {
+        return new Response(JSON.stringify({ id: 'wa-media-pdf-1' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
       if (url.includes('graph.facebook.com')) {
+        if (waDocumentShouldFail && body?.type === 'document') {
+          return new Response(JSON.stringify({ error: { message: 'Temporary WA media send outage' } }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
         return new Response(
           JSON.stringify({ messages: [{ id: `wamid.out.${fetchCalls.length}` }] }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -737,14 +877,15 @@ describe('WhatsApp AI Commerce Integration', () => {
         JwtModule.register({
           global: true,
           secret: JWT_SECRET,
-          signOptions: { issuer: 'shely-api', algorithm: 'HS256' },
-          verifyOptions: { issuer: 'shely-api', algorithms: ['HS256'] },
+          signOptions: { issuer: JWT_ISSUER, algorithm: 'HS256' },
+          verifyOptions: { issuer: [...JWT_ACCEPTED_ISSUERS], algorithms: ['HS256'] },
         }),
       ],
-      controllers: [WhatsAppWebhookController, AdminWhatsAppController],
+      controllers: [WhatsAppWebhookController, AdminWhatsAppController, AdminCustomersController, ProductsController],
       providers: [
         CacheService,
         { provide: QueueService, useValue: { driver: 'inline', register: jest.fn(), add: jest.fn() } },
+        StorageService,
         GeminiAiClient,
         ProductsPublicService,
         InventoryService,
@@ -753,8 +894,12 @@ describe('WhatsApp AI Commerce Integration', () => {
         PaymentMethodsService,
         CouponsService,
         OrdersService,
+        CustomersService,
+        { provide: TokenService, useValue: { revokeAllFor: jest.fn(async () => undefined) } },
         WhatsAppClient,
         WhatsAppCustomerService,
+        WholesaleQualificationService,
+        InvoicePdfService,
         WhatsAppCommerceToolsService,
         GeminiCommerceService,
         WhatsAppService,
@@ -765,10 +910,28 @@ describe('WhatsApp AI Commerce Integration', () => {
         {
           provide: AccessControlService,
           useValue: {
-            loadCustomer: async (id: string) => ({ type: 'customer', id, email: null, fullName: 'Customer' }),
+            invalidateCustomer: jest.fn(async () => undefined),
+            loadCustomer: async (id: string) => {
+              const c = mock.state.customers.find((cu) => cu.id === id);
+              if (!c || c.deletedAt || c.status !== CustomerStatus.ACTIVE) return null;
+              return {
+                type: 'customer',
+                id,
+                email: c.email ?? null,
+                fullName: c.fullName,
+                qualificationStatus: c.qualificationStatus,
+              };
+            },
             loadAdmin: async (id: string) =>
               id === IDS.admin
-                ? { type: 'admin', id, email: 'admin@tawreedpluse.ye', fullName: 'Admin', roles: ['ADMIN'], permissions: ['whatsapp:view'] }
+                ? {
+                    type: 'admin',
+                    id,
+                    email: 'admin@tawreedpluse.ye',
+                    fullName: 'Admin',
+                    roles: ['ADMIN'],
+                    permissions: ['whatsapp:view', 'orders:view', 'customers:view', 'customers:update'],
+                  }
                 : { type: 'admin', id, email: 'noperm@tawreedpluse.ye', fullName: 'NoPerm', roles: ['VIEWER'], permissions: [] },
           },
         },
@@ -793,6 +956,8 @@ describe('WhatsApp AI Commerce Integration', () => {
     jwt = moduleRef.get(JwtService);
     ordersService = moduleRef.get(OrdersService);
     toolsService = moduleRef.get(WhatsAppCommerceToolsService);
+    qualificationService = moduleRef.get(WholesaleQualificationService);
+    customersService = moduleRef.get(CustomersService);
   });
 
   afterEach(async () => {
@@ -826,7 +991,38 @@ describe('WhatsApp AI Commerce Integration', () => {
     expect(badSig.status).toBe(401);
   });
 
-  it('runs the full Arabic WhatsApp shopping flow (search + image, add to cart, quote, explicit confirm, status) and deduplicates retries', async () => {
+  it('runs the full Arabic qualification + WhatsApp shopping flow, generates PDF invoices for customer & admin, and deduplicates retries', async () => {
+    const sendSignedWebhook = async (id: string, body: Record<string, any>) => {
+      const payload = {
+        object: 'whatsapp_business_account',
+        entry: [{ changes: [{ value: { contacts: [{ wa_id: '967771918046', profile: { name: 'أنور' } }], messages: [{ id, from: '967771918046', ...body }] } }] }],
+      };
+      const signed = signMeta(payload);
+      return request(app.getHttpServer())
+        .post('/api/v1/whatsapp/webhook')
+        .set('x-hub-signature-256', signed.sig)
+        .set('Content-Type', 'application/json')
+        .send(signed.raw);
+    };
+
+    // Step 0: Mandatory 3-question wholesale qualification before Gemini or wholesale prices run
+    const q1 = await sendSignedWebhook('wamid.qual.1', { type: 'text', text: { body: 'مرحباً' } });
+    expect(q1.status).toBe(200);
+    expect(fetchCalls.some((c) => c.url.includes('generativelanguage.googleapis.com'))).toBe(false);
+
+    const q2 = await sendSignedWebhook('wamid.qual.2', {
+      type: 'interactive',
+      interactive: { type: 'button_reply', button_reply: { id: 'QUAL_YES', title: 'نعم، صاحب محل/جملة' } },
+    });
+    expect(q2.status).toBe(200);
+    expect(mock.state.customers[1].qualificationStatus).toBe(WholesaleQualificationStatus.QUALIFICATION_PENDING);
+
+    await sendSignedWebhook('wamid.qual.3', { type: 'text', text: { body: 'مكتبة النور التجارية' } });
+    await sendSignedWebhook('wamid.qual.4', { type: 'text', text: { body: 'عدن - خور مكسر - شارع المطار' } });
+    expect(mock.state.customers[1].qualificationStatus).toBe(WholesaleQualificationStatus.ELIGIBLE);
+    expect(mock.state.customers[1].businessName).toBe('مكتبة النور التجارية');
+    expect(fetchCalls.some((c) => c.url.includes('generativelanguage.googleapis.com'))).toBe(false);
+
     let turn = 0;
     geminiHandler = (reqBody) => {
       turn++;
@@ -926,7 +1122,7 @@ describe('WhatsApp AI Commerce Integration', () => {
                 parts: [
                   {
                     text: JSON.stringify({
-                      replyText: 'ملخص طلبك:\n2 × ورق دبل ايه A4\nالتوصيل: 1000 ر.ي\nالإجمالي النهائي مع الضريبة: 10500.00 ر.ي\nاضغط تأكيد لإتمام الطلب.',
+                      replyText: 'ملخص طلبك:\n2 × ورق دبل ايه A4\nالتوصيل: 0.00 ر.ي (مجاني)\nالإجمالي النهائي: 9000.00 ر.ي\nاضغط تأكيد لإتمام الطلب.',
                       quickAction: 'CONFIRM_ORDER',
                     }),
                   },
@@ -1015,7 +1211,9 @@ describe('WhatsApp AI Commerce Integration', () => {
     expect(hash).toBeTruthy();
 
     // Verify interactive Confirm/Cancel buttons were sent
-    const confirmBtnMsg = fetchCalls.find((c) => c.url.includes('graph.facebook.com') && c.body?.type === 'interactive');
+    const confirmBtnMsg = fetchCalls.find(
+      (c) => c.url.includes('graph.facebook.com') && c.body?.type === 'interactive' && c.body?.interactive?.action?.buttons?.[0]?.reply?.id === `CONFIRM_ORDER:${hash}`,
+    );
     expect(confirmBtnMsg).toBeDefined();
     expect(confirmBtnMsg!.body.interactive.action.buttons[0].reply.id).toBe(`CONFIRM_ORDER:${hash}`);
 
@@ -1049,14 +1247,24 @@ describe('WhatsApp AI Commerce Integration', () => {
       .send(signed3.raw);
     expect(res3.status).toBe(200);
 
-    // Order created, stock reserved (2), cart cleared, audit + tool logs recorded
+    // Order created with TWD- prefix, free delivery default total (9000.00), stock reserved (2), cart cleared, PDF sent to customer + Dashboard admin WhatsApp
     expect(mock.state.orders).toHaveLength(2); // 1 seeded B order + 1 new WA order
     const createdOrder = mock.state.orders[1];
-    expect(createdOrder.totalAmount.toFixed(2)).toBe('10500.00'); // (9000 + 1000) * 1.05
+    expect(createdOrder.orderNumber).toMatch(/^TWD-/);
+    expect(createdOrder.totalAmount.toFixed(2)).toBe('9000.00');
     expect(mock.state.products[0].reservedQuantity).toBe(2);
     expect(mock.state.cartItems).toHaveLength(0);
     expect(mock.state.auditLogs.some((a) => a.entityType === 'WhatsAppOrder')).toBe(true);
     expect(mock.state.toolLogs.some((t) => t.toolName === 'confirm_order' && t.success)).toBe(true);
+    expect(mock.state.orderInvoices).toHaveLength(1);
+    expect(mock.state.orderInvoices[0]).toMatchObject({
+      invoiceNumber: `INV-${createdOrder.orderNumber}`,
+      customerDeliveryStatus: InvoiceDeliveryStatus.SENT,
+      adminDeliveryStatus: InvoiceDeliveryStatus.SENT,
+      adminPhone: '967770000111',
+    });
+    const docSends = fetchCalls.filter((c) => c.url.includes('graph.facebook.com') && c.body?.type === 'document');
+    expect(docSends.map((d) => d.body.to)).toEqual(expect.arrayContaining(['967771918046', '967770000111']));
 
     // Step D: Duplicate confirmation attempt (new wamid clicking same old hash) must NOT create a second order
     const msg4 = {
@@ -1121,7 +1329,7 @@ describe('WhatsApp AI Commerce Integration', () => {
     // Step F: Customer isolation check - Customer A cannot retrieve Customer B's order
     const isolated = await toolsService.executeTool(
       'get_order_status',
-      { orderNumber: 'SHL-261227-90001' },
+      { orderNumber: 'TWD-261227-90001' },
       {
         conversationId: conv.id,
         customerId: createdOrder.customerId,
@@ -1152,6 +1360,22 @@ describe('WhatsApp AI Commerce Integration', () => {
   });
 
   it('handles Gemini failures gracefully in English without crashing or fabricating orders', async () => {
+    // Seed an already-ELIGIBLE customer so the qualification gate does not intercept and Gemini fallback runs.
+    const eligCust = await mock.db.customer.create({
+      data: {
+        fullName: 'Eligible EN Buyer',
+        phone: '+967771918047',
+        passwordHash: 'hash',
+        status: CustomerStatus.ACTIVE,
+        qualificationStatus: WholesaleQualificationStatus.ELIGIBLE,
+        isWholesaleBuyer: true,
+        businessName: 'Aden Mart',
+        businessAddress: 'Aden',
+        qualifiedAt: new Date(),
+      },
+    });
+    expect(eligCust.id).toBeTruthy();
+
     geminiHandler = () => ({ status: 503, body: { error: { code: 503, message: 'Service Unavailable' } } });
 
     const payload = {
@@ -1212,8 +1436,9 @@ describe('WhatsApp AI Commerce Integration', () => {
     expect(mock.state.products[0].reservedQuantity).toBe(6);
   });
 
-  it('enforces admin RBAC on /admin/whatsapp/* endpoints', async () => {
+  it('enforces admin RBAC on /admin/whatsapp/* endpoints and supports legacy shely-* tokens alongside tawreed-*', async () => {
     const custToken = await jwt.signAsync({ sub: IDS.customerB, typ: 'customer', email: null }, { audience: JWT_AUDIENCE.customer });
+    const legacyCustToken = await jwt.signAsync({ sub: IDS.customerB, typ: 'customer', email: null }, { audience: 'shely-customer', issuer: 'shely-api' });
     const noPermToken = await jwt.signAsync({ sub: IDS.noPermAdmin, typ: 'admin', email: 'noperm@tawreedpluse.ye' }, { audience: JWT_AUDIENCE.admin });
     const adminToken = await jwt.signAsync({ sub: IDS.admin, typ: 'admin', email: 'admin@tawreedpluse.ye' }, { audience: JWT_AUDIENCE.admin });
 
@@ -1228,5 +1453,129 @@ describe('WhatsApp AI Commerce Integration', () => {
 
     const ok = await request(app.getHttpServer()).get('/api/v1/admin/whatsapp/conversations').set('Authorization', `Bearer ${adminToken}`);
     expect(ok.status).toBe(200);
+
+    // Legacy customer token still works to view wholesale prices for an ELIGIBLE customer
+    const legacyProducts = await request(app.getHttpServer()).get('/api/v1/products').set('Authorization', `Bearer ${legacyCustToken}`);
+    expect(legacyProducts.status).toBe(200);
+    expect(legacyProducts.body.data[0].price).toBe('4500.00');
+  });
+
+  it('prevents wholesale price disclosure, blocks non-eligible retail shoppers, and supports admin approval/suspension sync', async () => {
+    // 1. Unauthenticated /products redacts wholesale YER prices
+    const anonProducts = await request(app.getHttpServer()).get('/api/v1/products');
+    expect(anonProducts.status).toBe(200);
+    expect(anonProducts.body.data[0].price).toBeNull();
+    expect(anonProducts.body.data[0].priceHidden).toBe(true);
+
+    const anonDetail = await request(app.getHttpServer()).get(`/api/v1/products/${IDS.prodA}`);
+    expect(anonDetail.status).toBe(200);
+    expect(anonDetail.body.data.price).toBeNull();
+    expect(anonDetail.body.data.priceHidden).toBe(true);
+
+    // 2. Retail WhatsApp user answers NO -> NOT_ELIGIBLE, Gemini is never called, prices stay hidden
+    const sendNoMsg = async (id: string, text: string) => {
+      const signed = signMeta({
+        object: 'whatsapp_business_account',
+        entry: [{ changes: [{ value: { messages: [{ id, from: '967779990001', type: 'text', text: { body: text } }] } }] }],
+      });
+      return request(app.getHttpServer())
+        .post('/api/v1/whatsapp/webhook')
+        .set('x-hub-signature-256', signed.sig)
+        .set('Content-Type', 'application/json')
+        .send(signed.raw);
+    };
+
+    await sendNoMsg('wamid.retail.1', 'hi');
+    await sendNoMsg('wamid.retail.2', 'no');
+    const retailCust = mock.state.customers.find((c) => c.phone === '+967779990001');
+    expect(retailCust.qualificationStatus).toBe(WholesaleQualificationStatus.NOT_ELIGIBLE);
+    expect(fetchCalls.some((c) => c.url.includes('generativelanguage.googleapis.com'))).toBe(false);
+
+    // Unqualified customer token still gets redacted prices & blocked cart/order endpoints
+    const retailToken = await jwt.signAsync({ sub: retailCust.id, typ: 'customer', email: null }, { audience: JWT_AUDIENCE.customer });
+    const retailProducts = await request(app.getHttpServer()).get('/api/v1/products').set('Authorization', `Bearer ${retailToken}`);
+    expect(retailProducts.status).toBe(200);
+    expect(retailProducts.body.data[0].priceHidden).toBe(true);
+    await expect(qualificationService.assertEligible(retailCust.id)).rejects.toThrow();
+
+    // 3. Admin approves -> ELIGIBLE, can view prices; Admin suspends -> syncs CustomerStatus.SUSPENDED and blocks WA
+    const adminToken = await jwt.signAsync({ sub: IDS.admin, typ: 'admin', email: 'admin@tawreedpluse.ye' }, { audience: JWT_AUDIENCE.admin });
+    const approveRes = await request(app.getHttpServer())
+      .patch(`/api/v1/admin/customers/${retailCust.id}/qualification`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ status: 'ELIGIBLE', businessName: 'Approved Mart', businessAddress: 'Sanaa' });
+    expect(approveRes.status).toBe(200);
+    expect(retailCust.qualificationStatus).toBe(WholesaleQualificationStatus.ELIGIBLE);
+
+    const eligibleProducts = await request(app.getHttpServer()).get('/api/v1/products').set('Authorization', `Bearer ${retailToken}`);
+    expect(eligibleProducts.body.data[0].price).toBe('4500.00');
+    expect(eligibleProducts.body.data[0].priceHidden).toBe(false);
+
+    await customersService.setQualification(
+      retailCust.id,
+      { status: WholesaleQualificationStatus.SUSPENDED, notes: 'Policy violation' },
+      IDS.admin,
+    );
+    expect(retailCust.status).toBe(CustomerStatus.SUSPENDED);
+
+    await sendNoMsg('wamid.retail.3', 'أريد طلب');
+    expect(fetchCalls.some((c) => c.url.includes('generativelanguage.googleapis.com'))).toBe(false);
+    const blockedReply = mock.state.messages.filter((m) => m.direction === WhatsAppMessageDirection.OUTBOUND).pop();
+    expect(blockedReply.textBody).toContain('إيقاف');
+  });
+
+  it('keeps created orders intact when PDF WhatsApp delivery fails and supports idempotent retry + PDF download', async () => {
+    // Configure non-zero admin delivery fee in settings & simulate temporary WA document send outage
+    mock.state.deliverySettings[0].fee = D('1000.00');
+    waDocumentShouldFail = true;
+
+    const order = await ordersService.create(
+      IDS.customerB,
+      {
+        deliveryMethod: DeliveryMethod.HOME_DELIVERY,
+        deliveryDetails: { city: 'Aden', area: 'Crater', street: 'Market', buildingDetails: 'Shop 2', contactPhone: '733333333', instructions: 'Call before arrival' },
+        paymentMethodId: IDS.pmCod,
+        items: [{ productId: IDS.prodA, quantity: 2 }],
+      },
+      'en',
+      { idempotencyKey: 'idem-pdf-fail-1' },
+    );
+    expect(order.orderNumber).toMatch(/^TWD-/);
+    expect(order.totalAmount.toFixed(2)).toBe('10000.00'); // 9000 + 1000 delivery - 0 discount
+
+    // Trigger PDF delivery while WA fails -> order remains intact, failure recorded for retry
+    const adminToken = await jwt.signAsync({ sub: IDS.admin, typ: 'admin', email: 'admin@tawreedpluse.ye' }, { audience: JWT_AUDIENCE.admin });
+    const firstTry = await request(app.getHttpServer())
+      .post(`/api/v1/admin/whatsapp/invoices/${order.id}/retry`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(firstTry.status).toBe(201);
+    expect(firstTry.body.data.customerStatus).toBe(InvoiceDeliveryStatus.FAILED);
+    expect(firstTry.body.data.adminStatus).toBe(InvoiceDeliveryStatus.FAILED);
+    expect(mock.state.orders.find((o) => o.id === order.id)?.status).toBe(OrderStatus.PENDING);
+
+    // Recovery: retry delivers PDF both to customer & Dashboard admin WhatsApp
+    waDocumentShouldFail = false;
+    const retryRes = await request(app.getHttpServer())
+      .post(`/api/v1/admin/whatsapp/invoices/${order.id}/retry`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(retryRes.status).toBe(201);
+    expect(retryRes.body.data.customerStatus).toBe(InvoiceDeliveryStatus.SENT);
+    expect(retryRes.body.data.adminStatus).toBe(InvoiceDeliveryStatus.SENT);
+
+    // Calling retry again must not duplicate already-SENT deliveries
+    const beforeDocCount = fetchCalls.filter((c) => c.body?.type === 'document').length;
+    await request(app.getHttpServer())
+      .post(`/api/v1/admin/whatsapp/invoices/${order.id}/retry`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    const afterDocCount = fetchCalls.filter((c) => c.body?.type === 'document').length;
+    expect(afterDocCount).toBe(beforeDocCount);
+
+    // Download generated PDF via admin endpoint
+    const pdfRes = await request(app.getHttpServer())
+      .get(`/api/v1/admin/whatsapp/invoices/${order.id}/pdf`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(pdfRes.status).toBe(200);
+    expect(pdfRes.headers['content-type']).toContain('application/pdf');
+    expect(pdfRes.body.subarray(0, 5).toString('ascii')).toBe('%PDF-');
   });
 });

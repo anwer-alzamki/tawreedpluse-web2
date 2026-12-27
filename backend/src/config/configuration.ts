@@ -45,6 +45,12 @@ export interface AppConfig {
   swaggerEnabled: boolean;
   ai: AiConfig;
   whatsapp: WhatsAppConfig;
+  wholesale: WholesaleConfig;
+}
+
+export interface WholesaleConfig {
+  hidePublicPrices: boolean;
+  autoQualify: boolean;
 }
 
 /** WhatsApp Business Cloud API & Gemini Commerce integration. Server-side only. */
@@ -303,8 +309,8 @@ export default (): AppConfig => {
       secure: bool(e.SMTP_SECURE, false),
       user: e.SMTP_USER,
       pass: e.SMTP_PASS,
-      from: e.MAIL_FROM ?? 'SHELY <no-reply@shely.com>',
-      resetUrl: e.PASSWORD_RESET_URL ?? 'shely://reset-password',
+      from: e.MAIL_FROM ?? 'Tawreed Plus <no-reply@tawreedpluse.ye>',
+      resetUrl: e.PASSWORD_RESET_URL ?? 'tawreed://reset-password',
     },
     firebase: {
       serviceAccount: e.FIREBASE_SERVICE_ACCOUNT || undefined,
@@ -354,6 +360,10 @@ export default (): AppConfig => {
       maxProductCards: int(e.WHATSAPP_MAX_PRODUCT_CARDS, 4),
       rateLimitPerMinute: int(e.WHATSAPP_RATE_LIMIT_PER_MINUTE, 12),
       rateLimitPerDay: int(e.WHATSAPP_RATE_LIMIT_PER_DAY, 150),
+    },
+    wholesale: {
+      hidePublicPrices: bool(e.WHOLESALE_HIDE_PUBLIC_PRICES, true),
+      autoQualify: bool(e.WHOLESALE_AUTO_QUALIFY, true),
     },
   };
 };
