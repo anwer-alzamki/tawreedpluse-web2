@@ -38,6 +38,7 @@ import { AiAssistantModule } from './modules/ai-assistant/ai-assistant.module';
 import { CurrencyModule } from './modules/currency/currency.module';
 import { DeliveryModule } from './modules/delivery/delivery.module';
 import { PaymentMethodsModule } from './modules/payment-methods/payment-methods.module';
+import { WhatsAppModule } from './modules/whatsapp/whatsapp.module';
 // <feature-modules-imports>
 
 @Module({
@@ -73,6 +74,7 @@ import { PaymentMethodsModule } from './modules/payment-methods/payment-methods.
     AiAssistantModule,
     DeliveryModule,
     PaymentMethodsModule,
+    WhatsAppModule,
     // <feature-modules>
   ],
   providers: [

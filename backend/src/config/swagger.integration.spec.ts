@@ -68,7 +68,7 @@ describe('Swagger HTTP docs (integration)', () => {
 
     const json = await request(server).get('/api/docs-json').expect(200);
     expect(json.body.openapi).toBe('3.0.0');
-    expect(json.body.info.title).toBe('SHELY API');
+    expect(json.body.info.title).toBe('tawreedpluse.ye API');
     expect(json.body.paths).toHaveProperty('/api/v1/health');
   });
 });

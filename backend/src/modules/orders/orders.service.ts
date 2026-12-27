@@ -498,7 +498,12 @@ export class OrdersService {
     };
   }
 
-  async create(customerId: string, dto: CreateOrderDto, lang: Lang) {
+  async create(customerId: string, dto: CreateOrderDto, lang: Lang, opts?: { idempotencyKey?: string }) {
+    const idempotencyKey = opts?.idempotencyKey?.trim() || undefined;
+    if (idempotencyKey) {
+      const existing = await this.prisma.order.findFirst({ where: { idempotencyKey, customerId }, select: { id: true } });
+      if (existing) return this.customerOrder(customerId, existing.id);
+    }
     const store = await this.settings.getStore();
     const fromCart = !dto.items?.length;
     const requested = fromCart
@@ -506,79 +511,93 @@ export class OrdersService {
       : dto.items!.map((i) => ({ productId: i.productId, variantId: i.variantId ?? null, quantity: i.quantity }));
     if (!requested.length) throw new BadRequestException('Your cart is empty');
 
-    const order = await this.inventory.transaction(async (tx) => {
-      const resolved = await this.delivery.resolveDeliverySelection(customerId, dto, tx, lang);
-      // Prices are read after the shared rate lock: a concurrent rate change either committed before
-      // (we read its prices) or waits for this order. Every amount below comes from the database YER
-      // columns; nothing price-related is taken from the request.
-      const sarRate = await this.rates.lockedRate(tx);
-      const lines = await this.resolveCheckoutLines(tx, requested, store, lang);
+    let order: Order;
+    try {
+      order = await this.inventory.transaction(async (tx) => {
+        if (idempotencyKey) {
+          const existingInTx = await tx.order.findFirst({ where: { idempotencyKey, customerId } });
+          if (existingInTx) return existingInTx;
+        }
+        const resolved = await this.delivery.resolveDeliverySelection(customerId, dto, tx, lang);
+        // Prices are read after the shared rate lock: a concurrent rate change either committed before
+        // (we read its prices) or waits for this order. Every amount below comes from the database YER
+        // columns; nothing price-related is taken from the request.
+        const sarRate = await this.rates.lockedRate(tx);
+        const lines = await this.resolveCheckoutLines(tx, requested, store, lang);
 
-      await this.inventory.reserve(tx, lines);
+        await this.inventory.reserve(tx, lines);
 
-      const subtotal = round2(lines.reduce((s, l) => s.plus(l.totalPrice), D(0)));
-      const applied = dto.couponCode ? await this.coupons.evaluate(dto.couponCode, customerId, subtotal, tx) : null;
-      const baseAfterDiscount = round2(subtotal.minus(applied?.discount ?? D(0)));
-      const deliveryCity = typeof resolved.deliveryDetails.city === 'string' ? resolved.deliveryDetails.city : null;
-      const resolvedPayment = await this.paymentMethods.resolveForCheckout(
-        {
-          paymentMethodId: dto.paymentMethodId,
-          legacyPaymentMethod: dto.paymentMethod,
-          city: deliveryCity,
-          deliveryMethod: resolved.deliveryMethod,
-          orderAmount: baseAfterDiscount,
-        },
-        tx,
-      );
-      const totals = this.computeOrderTotalsForDelivery(
-        lines,
-        store,
-        applied?.coupon ?? null,
-        resolved,
-        resolvedPayment.paymentFee,
-      );
+        const subtotal = round2(lines.reduce((s, l) => s.plus(l.totalPrice), D(0)));
+        const applied = dto.couponCode ? await this.coupons.evaluate(dto.couponCode, customerId, subtotal, tx) : null;
+        const baseAfterDiscount = round2(subtotal.minus(applied?.discount ?? D(0)));
+        const deliveryCity = typeof resolved.deliveryDetails.city === 'string' ? resolved.deliveryDetails.city : null;
+        const resolvedPayment = await this.paymentMethods.resolveForCheckout(
+          {
+            paymentMethodId: dto.paymentMethodId,
+            legacyPaymentMethod: dto.paymentMethod,
+            city: deliveryCity,
+            deliveryMethod: resolved.deliveryMethod,
+            orderAmount: baseAfterDiscount,
+          },
+          tx,
+        );
+        const totals = this.computeOrderTotalsForDelivery(
+          lines,
+          store,
+          applied?.coupon ?? null,
+          resolved,
+          resolvedPayment.paymentFee,
+        );
 
-      const created = await tx.order.create({
-        data: {
-          orderNumber: await this.nextOrderNumber(tx),
-          customerId,
-          status: 'PENDING',
-          stockState: 'RESERVED',
-          deliveryMethod: resolved.deliveryMethod,
-          pickupPointId: resolved.pickupPointId,
-          ...totals,
-          deliveryFeeSnapshot: totals.shippingFee,
-          paymentFeeSnapshot: resolvedPayment.paymentFee,
-          currency: BASE_CURRENCY,
-          exchangeRate: sarRate,
-          couponCode: applied?.coupon.code,
-          paymentMethod: resolvedPayment.legacyMethod,
-          paymentMethodId: resolvedPayment.paymentMethodId,
-          paymentMethodSnapshot: resolvedPayment.snapshot as unknown as Prisma.InputJsonValue,
-          paymentStatus: 'UNPAID',
-          customerNotes: dto.notes ?? undefined,
-          shippingAddress: resolved.shippingAddressSnapshot,
-          deliveryMethodSnapshot: resolved.deliveryMethodSnapshot,
-          items: { create: lines },
-          statusHistory: { create: { toStatus: 'PENDING', actorType: 'CUSTOMER', note: 'Order placed' } },
-        },
+        const created = await tx.order.create({
+          data: {
+            orderNumber: await this.nextOrderNumber(tx),
+            customerId,
+            status: 'PENDING',
+            stockState: 'RESERVED',
+            deliveryMethod: resolved.deliveryMethod,
+            pickupPointId: resolved.pickupPointId,
+            ...totals,
+            deliveryFeeSnapshot: totals.shippingFee,
+            paymentFeeSnapshot: resolvedPayment.paymentFee,
+            currency: BASE_CURRENCY,
+            exchangeRate: sarRate,
+            couponCode: applied?.coupon.code,
+            paymentMethod: resolvedPayment.legacyMethod,
+            paymentMethodId: resolvedPayment.paymentMethodId,
+            paymentMethodSnapshot: resolvedPayment.snapshot as unknown as Prisma.InputJsonValue,
+            paymentStatus: 'UNPAID',
+            idempotencyKey,
+            customerNotes: dto.notes ?? undefined,
+            shippingAddress: resolved.shippingAddressSnapshot,
+            deliveryMethodSnapshot: resolved.deliveryMethodSnapshot,
+            items: { create: lines },
+            statusHistory: { create: { toStatus: 'PENDING', actorType: 'CUSTOMER', note: 'Order placed' } },
+          },
+        });
+        if (applied) await this.coupons.redeem(tx, applied.coupon.id, customerId, created.id, totals.discountAmount);
+        await tx.customer.update({ where: { id: customerId }, data: { orderCount: { increment: 1 }, lastOrderAt: new Date() } });
+        if (fromCart) await tx.cartItem.deleteMany({ where: { customerId } });
+        await this.notifications.notifyAdmins(
+          {
+            type: 'NEW_ORDER',
+            titleEn: `New order ${created.orderNumber}`,
+            titleAr: `طلب جديد ${created.orderNumber}`,
+            bodyEn: `${lines.length} item(s), total ${money(created.totalAmount)} ${created.currency}.`,
+            bodyAr: `${lines.length} منتج، الإجمالي ${money(created.totalAmount)} ${created.currency}.`,
+            data: { orderId: created.id, orderNumber: created.orderNumber },
+          },
+          tx,
+        );
+        return created;
       });
-      if (applied) await this.coupons.redeem(tx, applied.coupon.id, customerId, created.id, totals.discountAmount);
-      await tx.customer.update({ where: { id: customerId }, data: { orderCount: { increment: 1 }, lastOrderAt: new Date() } });
-      if (fromCart) await tx.cartItem.deleteMany({ where: { customerId } });
-      await this.notifications.notifyAdmins(
-        {
-          type: 'NEW_ORDER',
-          titleEn: `New order ${created.orderNumber}`,
-          titleAr: `طلب جديد ${created.orderNumber}`,
-          bodyEn: `${lines.length} item(s), total ${money(created.totalAmount)} ${created.currency}.`,
-          bodyAr: `${lines.length} منتج، الإجمالي ${money(created.totalAmount)} ${created.currency}.`,
-          data: { orderId: created.id, orderNumber: created.orderNumber },
-        },
-        tx,
-      );
-      return created;
-    });
+    } catch (err) {
+      if (idempotencyKey && err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        const existing = await this.prisma.order.findFirst({ where: { idempotencyKey, customerId }, select: { id: true } });
+        if (existing) return this.customerOrder(customerId, existing.id);
+      }
+      throw err;
+    }
     await this.notifyStatus(order, 'PENDING');
     return this.customerOrder(customerId, order.id);
   }

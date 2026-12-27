@@ -21,6 +21,8 @@ export interface AiToolDefinition {
 export type AiToolExecutor = (name: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
 
 export interface GeminiChatOptions {
+  model?: string;
+  timeoutMs?: number;
   maxTokens?: number;
   temperature?: number;
   tools?: AiToolDefinition[];
@@ -36,6 +38,7 @@ interface GeminiFunctionCall {
 
 interface GeminiPart {
   text?: string;
+  inlineData?: { mimeType: string; data: string };
   thought?: boolean;
   thoughtSignature?: string;
   functionCall?: GeminiFunctionCall;
@@ -81,15 +84,24 @@ export class GeminiAiClient {
 
   async chat(messages: ChatCompletionMessage[], opts: GeminiChatOptions = {}): Promise<ChatCompletionResult> {
     if (!this.enabled) throw new AiProviderError('unavailable');
-    const budget = this.settings.timeoutMs;
+    const budget = opts.timeoutMs ?? this.settings.timeoutMs;
+    const modelOverride = opts.model?.trim().replace(/^models\//, '');
     const started = Date.now();
     const systemTexts = messages.filter((m) => m.role === 'system').map((m) => m.content).filter(Boolean);
     const contents: GeminiContent[] = messages
       .filter((m) => m.role !== 'system')
-      .map((m) => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.content }],
-      }));
+      .map((m) => {
+        const parts: GeminiPart[] = [{ text: m.content }];
+        if (m.inlineParts?.length) {
+          for (const part of m.inlineParts) {
+            parts.push({ inlineData: { mimeType: part.mimeType, data: part.data } });
+          }
+        }
+        return {
+          role: m.role === 'assistant' ? 'model' : 'user',
+          parts,
+        };
+      });
 
     const maxRounds = opts.tools?.length && opts.executeTool ? (opts.maxToolRounds ?? DEFAULT_MAX_TOOL_ROUNDS) : 0;
     let totalPromptTokens = 0;
@@ -109,7 +121,7 @@ export class GeminiAiClient {
         },
       };
 
-      const { body, status } = await this.invokeWithRetry(payload, budget, started);
+      const { body, status } = await this.invokeWithRetry(payload, budget, started, modelOverride);
       if (body.usageMetadata?.promptTokenCount !== undefined || body.usageMetadata?.candidatesTokenCount !== undefined) {
         sawUsage = true;
         totalPromptTokens += body.usageMetadata?.promptTokenCount ?? 0;
@@ -158,21 +170,31 @@ export class GeminiAiClient {
     throw new AiProviderError('bad_response');
   }
 
-  private async invokeWithRetry(payload: Record<string, unknown>, budget: number, chatStarted: number): Promise<{ body: GeminiBody; status: number }> {
+  private async invokeWithRetry(
+    payload: Record<string, unknown>,
+    budget: number,
+    chatStarted: number,
+    modelOverride?: string,
+  ): Promise<{ body: GeminiBody; status: number }> {
     try {
-      return await this.requestOnce(payload, Math.max(1, budget - (Date.now() - chatStarted)));
+      return await this.requestOnce(payload, Math.max(1, budget - (Date.now() - chatStarted)), modelOverride);
     } catch (e) {
       const elapsed = Date.now() - chatStarted;
       if (!(e instanceof AiProviderError) || !RETRYABLE.has(e.kind) || elapsed > budget / 2) throw e;
       this.logger.warn(`retrying once after ${e.kind}`);
       await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
-      return this.requestOnce(payload, Math.max(1, budget - (Date.now() - chatStarted)));
+      return this.requestOnce(payload, Math.max(1, budget - (Date.now() - chatStarted)), modelOverride);
     }
   }
 
-  private async requestOnce(payload: Record<string, unknown>, timeoutMs: number): Promise<{ body: GeminiBody; status: number }> {
+  private async requestOnce(
+    payload: Record<string, unknown>,
+    timeoutMs: number,
+    modelOverride?: string,
+  ): Promise<{ body: GeminiBody; status: number }> {
     const s = this.settings;
-    const modelSlug = encodeURIComponent(s.model.replace(/^models\//, ''));
+    const activeModel = (modelOverride || s.model).replace(/^models\//, '');
+    const modelSlug = encodeURIComponent(activeModel);
     const pathPrefix = s.baseUrl.includes('aiplatform.googleapis.com') ? '/publishers/google/models' : '/models';
     const url = `${s.baseUrl}${pathPrefix}/${modelSlug}:generateContent`;
 

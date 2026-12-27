@@ -129,7 +129,10 @@ npm --prefix frontend run start       # next start -p 3001
 | `npm run test:backend` | Backend unit tests (pricing, order lifecycle, payment status, segments) |
 | `npm --prefix backend run lint` | Lint the API |
 | `npm --prefix backend run typecheck` | Typecheck the API |
+| `npm --prefix backend run start:worker` | Run BullMQ background worker (`REDIS_URL`) |
 | `npm --prefix frontend run lint` | Lint the dashboard |
+
+> **WhatsApp AI Commerce:** Setup, webhook, Gemini, worker, and rollback documentation is in [`backend/docs/whatsapp-ai-commerce.md`](backend/docs/whatsapp-ai-commerce.md).
 
 > **Node 25:** `npm test` goes through `backend/scripts/run-jest.cjs`, which adds `--no-experimental-webstorage`. That works around a Jest 29 crash on Node ≥ 25 ("Cannot initialize local storage…").
 

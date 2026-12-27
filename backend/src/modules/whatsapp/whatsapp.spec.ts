@@ -1,0 +1,305 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { DeliveryMethod, PaymentMethod, Prisma } from '@prisma/client';
+import { createHmac } from 'crypto';
+import { detectMessageLanguage, isExplicitConfirmationMessage } from './gemini-commerce.service';
+import { WhatsAppClient } from './whatsapp.client';
+import { WhatsAppCommerceToolsService, type ToolExecutionContext } from './whatsapp-commerce.tools';
+import { formatProductCaption } from './whatsapp.service';
+import { normalizeWaId, parseWebhookEvents, verifyMetaSignature, waPhoneCandidates } from './whatsapp.types';
+
+const D = (v: string | number) => new Prisma.Decimal(v);
+
+describe('WhatsApp helpers & signature verification', () => {
+  it('verifies Meta HMAC-SHA256 webhook signatures strictly against rawBody', () => {
+    const secret = 'test-app-secret-123';
+    const raw = Buffer.from(JSON.stringify({ object: 'whatsapp_business_account', entry: [] }));
+    const validSig = `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}`;
+
+    expect(verifyMetaSignature(raw, validSig, secret)).toBe(true);
+    expect(verifyMetaSignature(raw, 'sha256=' + '0'.repeat(64), secret)).toBe(false);
+    expect(verifyMetaSignature(raw, undefined, secret)).toBe(false);
+    expect(verifyMetaSignature(Buffer.from('tampered'), validSig, secret)).toBe(false);
+    expect(verifyMetaSignature(raw, validSig, '')).toBe(false);
+  });
+
+  it('parses inbound text, image, interactive replies, and status updates with dedup keys', () => {
+    const events = parseWebhookEvents({
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                metadata: { phone_number_id: '123456' },
+                contacts: [{ wa_id: '+967 771 918 046', profile: { name: 'Anwer' } }],
+                messages: [
+                  { id: 'wamid.1', from: '967771918046', type: 'text', text: { body: 'أريد ورق A4' } },
+                  {
+                    id: 'wamid.2',
+                    from: '967771918046',
+                    type: 'interactive',
+                    interactive: { type: 'button_reply', button_reply: { id: 'CONFIRM_ORDER:abc', title: 'تأكيد الطلب' } },
+                  },
+                  {
+                    id: 'wamid.3',
+                    from: '967771918046',
+                    type: 'image',
+                    image: { id: 'media-9', mime_type: 'image/jpeg', caption: 'هل يوجد مثله؟' },
+                  },
+                ],
+                statuses: [
+                  { id: 'wamid.out1', status: 'delivered', timestamp: '1700000100', recipient_id: '967771918046' },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(events).toHaveLength(4);
+    expect(events[0]).toMatchObject({ kind: 'message', dedupKey: 'msg:wamid.1', profileName: 'Anwer', messageType: 'TEXT' });
+    expect(events[1]).toMatchObject({ kind: 'message', interactiveId: 'CONFIRM_ORDER:abc', messageType: 'INTERACTIVE' });
+    expect(events[2]).toMatchObject({ kind: 'message', mediaId: 'media-9', messageType: 'IMAGE' });
+    expect(events[3]).toMatchObject({ kind: 'status', dedupKey: 'status:wamid.out1:DELIVERED:1700000100', status: 'DELIVERED' });
+  });
+
+  it('normalizes phone candidates and detects Arabic/English confirmation intent', () => {
+    expect(normalizeWaId('+967-771-918-046')).toBe('967771918046');
+    expect(waPhoneCandidates('967771918046')).toEqual(expect.arrayContaining(['967771918046', '+967771918046', '771918046', '0771918046']));
+    expect(detectMessageLanguage('مرحبا أريد طلب')).toBe('ar');
+    expect(detectMessageLanguage('Hello I want paper')).toBe('en');
+    expect(isExplicitConfirmationMessage('نعم أؤكد الطلب')).toBe(true);
+    expect(isExplicitConfirmationMessage('Confirm')).toBe(true);
+    expect(isExplicitConfirmationMessage('كم سعر التوصيل؟')).toBe(false);
+    expect(isExplicitConfirmationMessage('clicked', 'CONFIRM_ORDER:hash')).toBe(true);
+  });
+
+  it('formats Arabic and English product captions cleanly without exceeding WhatsApp limits', () => {
+    const caption = formatProductCaption(
+      {
+        productId: 'p1',
+        slug: 'a4-paper',
+        nameEn: 'Double A Paper',
+        nameAr: 'ورق تصوير A4',
+        shortDescEn: '80gsm 500 sheets',
+        shortDescAr: '80 جرام 500 ورقة',
+        priceYER: '4500.00',
+        originalPriceYER: '5000.00',
+        discountPercent: 10,
+        currency: 'YER',
+        inStock: true,
+        availableQuantity: 25,
+        imageUrl: 'https://cdn.example.com/a4.png',
+        variants: [],
+      },
+      'ar',
+    );
+    expect(caption).toContain('ورق تصوير A4');
+    expect(caption).toContain('4500.00 ر.ي');
+    expect(caption).toContain('25');
+  });
+});
+
+describe('WhatsAppClient media safety', () => {
+  it('skips non-HTTPS image URLs and sends caption as text instead', async () => {
+    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ messages: [{ id: 'wamid.text1' }] }),
+    } as Response);
+
+    const cfg = new ConfigService({
+      whatsapp: {
+        enabled: true,
+        accessToken: 'token',
+        phoneNumberId: '123456',
+        apiVersion: 'v21.0',
+        graphBaseUrl: 'https://graph.facebook.com',
+      },
+    });
+    const client = new WhatsAppClient(cfg);
+    const res = await client.sendImage('967771918046', 'http://localhost:4000/images/a.png', 'Product A - 1000 YER');
+
+    expect(res.status).toBe('SENT');
+    const body = JSON.parse(String((fetchSpy.mock.calls[0][1] as RequestInit).body));
+    expect(body.type).toBe('text');
+    expect(body.text.body).toBe('Product A - 1000 YER');
+    fetchSpy.mockRestore();
+  });
+});
+
+describe('WhatsAppCommerceToolsService safeguards', () => {
+  const validProdId = '11111111-1111-4111-8111-111111111111';
+  const validCustId = '22222222-2222-4222-8222-222222222222';
+  const convId = '33333333-3333-4333-8333-333333333333';
+
+  function buildTools(overrides: Record<string, any> = {}) {
+    const logs: any[] = [];
+    const prisma = {
+      product: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        findUnique: jest.fn().mockResolvedValue(null),
+      },
+      category: { findFirst: jest.fn().mockResolvedValue(null) },
+      cartItem: { findMany: jest.fn().mockResolvedValue([]) },
+      order: { findFirst: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]) },
+      aiToolLog: { create: jest.fn(async ({ data }) => { logs.push(data); return data; }) },
+      auditLog: { create: jest.fn(async ({ data }) => data) },
+      ...(overrides.prisma ?? {}),
+    };
+    const tools = new WhatsAppCommerceToolsService(
+      prisma as any,
+      new ConfigService({ publicUrl: 'https://api.tawreedpluse.ye', storage: { driver: 'database' } }),
+      overrides.productsPublic ?? ({ list: jest.fn(), get: jest.fn() } as any),
+      overrides.cart ?? ({ get: jest.fn(), add: jest.fn(), update: jest.fn(), remove: jest.fn(), clear: jest.fn() } as any),
+      overrides.delivery ?? ({ listEnabledMethods: jest.fn().mockResolvedValue([]), listPublicPickupPoints: jest.fn().mockResolvedValue({ data: [] }), resolveDeliverySelection: jest.fn() } as any),
+      overrides.paymentMethods ?? ({ listCustomerMethods: jest.fn().mockResolvedValue([]), resolveForCheckout: jest.fn() } as any),
+      overrides.coupons ?? ({ evaluate: jest.fn() } as any),
+      overrides.settings ?? ({ getStore: jest.fn().mockResolvedValue({ defaultShippingFee: '1000.00', freeShippingThreshold: null, taxRatePercent: 0, maxQuantityPerItem: 20 }) } as any),
+      overrides.orders ?? ({ create: jest.fn() } as any),
+      overrides.waCustomers ?? ({ updateConversationDraft: jest.fn() } as any),
+    );
+    return { tools, logs, prisma };
+  }
+
+  function baseCtx(partial: Partial<ToolExecutionContext> = {}): ToolExecutionContext {
+    return {
+      conversationId: convId,
+      customerId: validCustId,
+      lang: 'ar',
+      model: 'gemini-flash-lite-latest',
+      allowOrderConfirmation: false,
+      discoveredProducts: new Map(),
+      draftCheckout: {},
+      ...partial,
+    };
+  }
+
+  it('rejects invalid product IDs and unavailable products, and logs tool failures', async () => {
+    const { tools, logs } = buildTools({
+      cart: {
+        add: jest.fn().mockRejectedValue(new NotFoundException('Product is not available')),
+      },
+    });
+
+    const bad = await tools.executeTool('add_to_cart', { productId: 'not-a-uuid', quantity: 1 }, baseCtx());
+    expect(bad).toMatchObject({ ok: false, errorCode: 'INVALID_PRODUCT_ID' });
+
+    const unavailable = await tools.executeTool('check_inventory', { productId: validProdId }, baseCtx());
+    expect(unavailable).toMatchObject({ ok: false, errorCode: 'PRODUCT_UNAVAILABLE' });
+
+    const addUnavailable = await tools.executeTool('add_to_cart', { productId: validProdId, quantity: 1 }, baseCtx());
+    expect(addUnavailable).toMatchObject({ ok: false, errorCode: 'HTTP_404' });
+
+    expect(logs).toHaveLength(3);
+    expect(logs.every((l) => l.success === false)).toBe(true);
+  });
+
+  it('rejects confirm_order without explicit confirmation and when prices/totals change since quote', async () => {
+    const cartRow = {
+      id: 'ci-1',
+      customerId: validCustId,
+      productId: validProdId,
+      variantId: null,
+      quantity: 2,
+      product: {
+        id: validProdId,
+        sellingPriceYER: D('1500.00'),
+        discountPriceYER: null,
+        stockQuantity: 10,
+        reservedQuantity: 0,
+      },
+      variant: null,
+    };
+
+    const { tools, prisma } = buildTools({
+      prisma: {
+        cartItem: { findMany: jest.fn().mockResolvedValue([cartRow]) },
+      },
+      cart: {
+        get: jest.fn().mockResolvedValue({
+          items: [
+            {
+              id: 'ci-1',
+              quantity: 2,
+              unitPrice: '1500.00',
+              lineTotal: '3000.00',
+              available: 10,
+              issue: null,
+              product: { id: validProdId, name: 'Product' },
+              variant: null,
+            },
+          ],
+          summary: { itemCount: 2, subtotal: '3000.00', shippingFee: '500.00', taxAmount: '0.00', total: '3500.00', currency: 'YER', freeShippingThreshold: null, hasIssues: false },
+        }),
+      },
+      delivery: {
+        listEnabledMethods: jest.fn().mockResolvedValue([]),
+        listPublicPickupPoints: jest.fn().mockResolvedValue({ data: [] }),
+        resolveDeliverySelection: jest.fn().mockResolvedValue({
+          deliveryMethod: DeliveryMethod.HOME_DELIVERY,
+          pickupPointId: null,
+          deliveryFee: D('500.00'),
+          legacyAddressMode: false,
+          deliveryDetails: { city: 'Aden', area: 'Khormaksar', street: 'Airport Rd', buildingDetails: '1', contactPhone: '771918046' },
+          pickupPoint: null,
+          shippingAddressSnapshot: {},
+          deliveryMethodSnapshot: {},
+        }),
+      },
+      paymentMethods: {
+        listCustomerMethods: jest.fn().mockResolvedValue([]),
+        resolveForCheckout: jest.fn().mockResolvedValue({
+          paymentMethodId: '50000000-0000-4000-8000-000000000001',
+          legacyMethod: PaymentMethod.CASH_ON_DELIVERY,
+          paymentFee: D('0.00'),
+          snapshot: { code: 'cod', nameEn: 'Cash', nameAr: 'كاش', instructionsEn: null, instructionsAr: null },
+        }),
+      },
+    });
+
+    // 1. Cannot confirm when allowOrderConfirmation is false
+    const denied = await tools.executeTool('confirm_order', { confirmed: true }, baseCtx({ allowOrderConfirmation: false }));
+    expect(denied).toMatchObject({ ok: false, errorCode: 'EXPLICIT_CONFIRMATION_REQUIRED' });
+
+    // 2. Calculate cart to produce a quote hash
+    const ctx = baseCtx({ allowOrderConfirmation: true });
+    const quoted = await tools.executeTool(
+      'calculate_cart',
+      { deliveryMethod: 'HOME_DELIVERY', city: 'Aden', area: 'Khormaksar', street: 'Airport Rd', buildingDetails: '1', contactPhone: '771918046', paymentMethodId: '50000000-0000-4000-8000-000000000001' },
+      ctx,
+    );
+    expect(quoted.readyToConfirm).toBe(true);
+    expect(ctx.draftCheckout.confirmationHash).toBeDefined();
+
+    // 3. Price changes in DB before customer confirms!
+    cartRow.product.sellingPriceYER = D('2000.00');
+    const changed = await tools.executeTool('confirm_order', { confirmed: true }, ctx);
+    expect(changed).toMatchObject({ ok: false, errorCode: 'QUOTE_CHANGED' });
+    expect(prisma.order.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('scopes get_order_status strictly to customerId (customer isolation)', async () => {
+    const { tools, prisma } = buildTools();
+    const res = await tools.executeTool('get_order_status', { orderNumber: 'SHL-261227-99999' }, baseCtx());
+    expect(res).toMatchObject({ ok: false, errorCode: 'ORDER_NOT_FOUND' });
+    expect(prisma.order.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { orderNumber: 'SHL-261227-99999', customerId: validCustId },
+      }),
+    );
+  });
+
+  it('surfaces insufficient stock errors cleanly when cart.add throws BadRequestException', async () => {
+    const { tools } = buildTools({
+      cart: {
+        add: jest.fn().mockRejectedValue(new BadRequestException('Only 2 item(s) available')),
+      },
+    });
+    const res = await tools.executeTool('add_to_cart', { productId: validProdId, quantity: 5 }, baseCtx());
+    expect(res).toMatchObject({ ok: false, errorCode: 'HTTP_400', message: 'Only 2 item(s) available' });
+  });
+});

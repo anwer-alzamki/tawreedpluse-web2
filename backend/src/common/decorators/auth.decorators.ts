@@ -4,11 +4,15 @@ import { ApiBearerAuth, ApiForbiddenResponse, ApiTags, ApiUnauthorizedResponse }
 export const IS_PUBLIC_KEY = 'shely:isPublic';
 export const AUDIENCE_KEY = 'shely:audience';
 export const PERMISSIONS_KEY = 'shely:permissions';
+export const RAW_RESPONSE_KEY = 'shely:rawResponse';
 
 export type Audience = 'admin' | 'customer';
 
 /** Route does not require authentication. */
 export const Public = () => SetMetadata(IS_PUBLIC_KEY, true);
+
+/** Bypass the JSON envelope TransformInterceptor (e.g. plain-text webhook verification). */
+export const RawResponse = () => SetMetadata(RAW_RESPONSE_KEY, true);
 
 /** Staff-only controller: requires an admin access token. Combine with @RequirePermissions. */
 export const AdminApi = (tag: string) =>

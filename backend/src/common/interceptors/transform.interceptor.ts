@@ -1,7 +1,9 @@
 import { CallHandler, ExecutionContext, Injectable, NestInterceptor, Optional, StreamableFile } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Reflector } from '@nestjs/core';
 import type { Request, Response } from 'express';
 import { Observable, map } from 'rxjs';
+import { RAW_RESPONSE_KEY } from '../decorators/auth.decorators';
 import { normalizeMediaTree } from '../utils/media-url';
 import { ApiResult } from '../utils/pagination';
 
@@ -16,7 +18,10 @@ export interface SuccessEnvelope<T> {
 /** Wraps every JSON response as { success, statusCode, message, data, meta? }. */
 @Injectable()
 export class TransformInterceptor implements NestInterceptor {
-  constructor(@Optional() private readonly config?: ConfigService) {}
+  constructor(
+    @Optional() private readonly config?: ConfigService,
+    @Optional() private readonly reflector?: Reflector,
+  ) {}
 
   private normalize(context: ExecutionContext, payload: unknown): unknown {
     const req = context.switchToHttp().getRequest<Request | undefined>();
@@ -30,9 +35,11 @@ export class TransformInterceptor implements NestInterceptor {
 
   intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
     const res = context.switchToHttp().getResponse<Response>();
+    const raw =
+      this.reflector?.getAllAndOverride<boolean>(RAW_RESPONSE_KEY, [context.getHandler(), context.getClass()]) ?? false;
     return next.handle().pipe(
       map((body: unknown) => {
-        if (body instanceof StreamableFile || Buffer.isBuffer(body) || res.headersSent) return body;
+        if (raw || body instanceof StreamableFile || Buffer.isBuffer(body) || res.headersSent) return body;
         if (body instanceof ApiResult) {
           const out: SuccessEnvelope<unknown> = {
             success: true,

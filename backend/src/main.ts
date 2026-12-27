@@ -4,6 +4,7 @@ import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
+import type { IncomingMessage } from 'http';
 import { resolve } from 'path';
 import { AppModule } from './app.module';
 import { createValidationPipe } from './common/pipes/validation.pipe';
@@ -37,7 +38,12 @@ export async function configureApp(app: NestExpressApplication) {
     exclude: [{ path: 'uploads/:folder/:period/:filename', method: RequestMethod.GET }],
   });
   app.useGlobalPipes(createValidationPipe());
-  app.useBodyParser('json', { limit: '1mb' });
+  app.useBodyParser('json', {
+    limit: '1mb',
+    verify: (req: IncomingMessage & { rawBody?: Buffer }, _res: unknown, buf: Buffer) => {
+      req.rawBody = buf;
+    },
+  });
   // Bundled catalog artwork (backend/public/images), e.g. /images/products/lipstick/lipstick-01.svg
   app.useStaticAssets(resolve(__dirname, '..', 'public', 'images'), {
     prefix: '/images/',
@@ -58,7 +64,7 @@ export async function configureApp(app: NestExpressApplication) {
 }
 
 async function bootstrap() {
-  const app = await NestFactory.create<NestExpressApplication>(AppModule, { bufferLogs: false });
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, { bufferLogs: false, rawBody: true });
   await configureApp(app);
   const config = app.get(ConfigService);
   if (config.get<boolean>('swaggerEnabled')) setupSwagger(app);

@@ -2,9 +2,15 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { AiConfig } from '../../config/configuration';
 
+export interface ChatCompletionInlinePart {
+  mimeType: string;
+  data: string;
+}
+
 export interface ChatCompletionMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
+  inlineParts?: ChatCompletionInlinePart[];
 }
 
 export interface ChatCompletionResult {

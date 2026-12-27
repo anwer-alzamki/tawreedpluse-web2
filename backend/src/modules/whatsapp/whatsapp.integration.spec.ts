@@ -1,0 +1,1232 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import '../../database/decimal-json';
+import { Logger } from '@nestjs/common';
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import { ConfigModule } from '@nestjs/config';
+import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
+import { JwtModule, JwtService } from '@nestjs/jwt';
+import { Test } from '@nestjs/testing';
+import {
+  Currency,
+  DeliveryMethod,
+  OrderStatus,
+  PaymentMethod,
+  PaymentMethodType,
+  PaymentFeeType,
+  PaymentStatus,
+  Prisma,
+  ProductStatus,
+  StockState,
+  WhatsAppConversationStatus,
+  WhatsAppMessageDirection,
+  WhatsAppMessageStatus,
+} from '@prisma/client';
+import { createHmac, randomUUID } from 'crypto';
+import type { IncomingMessage } from 'http';
+import request from 'supertest';
+import { CacheService } from '../../common/cache/cache.service';
+import { AllExceptionsFilter } from '../../common/filters/http-exception.filter';
+import { AuthGuard } from '../../common/guards/auth.guard';
+import { PermissionsGuard } from '../../common/guards/permissions.guard';
+import { TransformInterceptor } from '../../common/interceptors/transform.interceptor';
+import { createValidationPipe } from '../../common/pipes/validation.pipe';
+import { QueueService } from '../../common/queue/queue.service';
+import { JWT_AUDIENCE } from '../../common/types/principal';
+import configuration from '../../config/configuration';
+import { PrismaService } from '../../database/prisma.service';
+import { GeminiAiClient } from '../ai-assistant/gemini-ai.client';
+import { SettingsService, type StoreSettings } from '../app-content/settings.service';
+import { AccessControlService } from '../auth/access-control.service';
+import { CartService } from '../cart/cart.service';
+import { CouponsService } from '../coupons/coupons.service';
+import { ExchangeRateService } from '../currency/exchange-rate.service';
+import { DeliveryService } from '../delivery/delivery.service';
+import { InventoryService } from '../inventory/inventory.service';
+import { NotificationsService } from '../notifications/notifications.service';
+import { OrdersService } from '../orders/orders.service';
+import { PaymentMethodsService } from '../payment-methods/payment-methods.service';
+import { ProductsPublicService } from '../products/products-public.service';
+import { GeminiCommerceService } from './gemini-commerce.service';
+import { WhatsAppClient } from './whatsapp.client';
+import { WhatsAppCommerceToolsService } from './whatsapp-commerce.tools';
+import { AdminWhatsAppController, WhatsAppWebhookController } from './whatsapp.controller';
+import { WhatsAppCustomerService } from './whatsapp-customer.service';
+import { WhatsAppService } from './whatsapp.service';
+
+const D = (v: string | number) => new Prisma.Decimal(v);
+const JWT_SECRET = 'whatsapp-integration-secret';
+const WA_APP_SECRET = 'wa-integration-app-secret';
+const WA_VERIFY_TOKEN = 'wa-integration-verify-token';
+
+const IDS = {
+  admin: '10000000-0000-4000-8000-000000000001',
+  noPermAdmin: '10000000-0000-4000-8000-000000000002',
+  customerA: '20000000-0000-4000-8000-000000000001',
+  customerB: '20000000-0000-4000-8000-000000000002',
+  cat: '30000000-0000-4000-8000-000000000001',
+  prodA: '40000000-0000-4000-8000-000000000001',
+  prodUnpriced: '40000000-0000-4000-8000-000000000002',
+  prodDraft: '40000000-0000-4000-8000-000000000003',
+  pmCod: '50000000-0000-4000-8000-000000000001',
+};
+
+function signMeta(body: unknown, secret = WA_APP_SECRET) {
+  const raw = JSON.stringify(body);
+  const sig = `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}`;
+  return { raw, sig };
+}
+
+function createStatefulMockDb() {
+  const store: StoreSettings = {
+    storeNameEn: 'tawreedpluse.ye',
+    storeNameAr: 'توريد بلس',
+    currency: 'YER',
+    taxRatePercent: 5,
+    vatNumber: null,
+    commercialRegistration: null,
+    defaultShippingFee: '1000.00',
+    freeShippingThreshold: null,
+    maxQuantityPerItem: 20,
+    addressEn: null,
+    addressAr: null,
+    logoUrl: null,
+    yerAmountsConfirmed: true,
+  };
+
+  const categories = [{ id: IDS.cat, nameEn: 'Paper', nameAr: 'ورقيات', slug: 'paper', isActive: true, deletedAt: null }];
+  const products: any[] = [
+    {
+      id: IDS.prodA,
+      sku: 'A4-DOUBLE-A',
+      slug: 'double-a-a4',
+      nameEn: 'Double A Copy Paper A4',
+      nameAr: 'ورق تصوير دبل ايه A4',
+      shortDescEn: '80gsm 500 sheets',
+      shortDescAr: '80 جرام 500 ورقة',
+      descriptionEn: 'Premium A4 paper',
+      descriptionAr: 'ورق تصوير ممتاز A4',
+      categoryId: IDS.cat,
+      category: categories[0],
+      subcategory: null,
+      brand: null,
+      currency: Currency.YER,
+      purchasePrice: D('3000.00'),
+      sellingPrice: D('4500.00'),
+      discountPrice: null,
+      purchasePriceYER: D('3000.00'),
+      sellingPriceYER: D('4500.00'),
+      discountPriceYER: null,
+      stockQuantity: 10,
+      reservedQuantity: 0,
+      minStockAlert: 2,
+      status: ProductStatus.ACTIVE,
+      isFeatured: true,
+      isBestSeller: false,
+      isNewArrival: true,
+      soldCount: 0,
+      deletedAt: null,
+      images: [{ id: 'img-1', url: '/images/products/paper/a4.png', altText: 'A4', sortOrder: 0, isPrimary: true, role: 'MAIN', mediaType: 'IMAGE', variantId: null }],
+      variants: [],
+      createdAt: new Date(),
+    },
+    {
+      id: IDS.prodUnpriced,
+      sku: 'UNPRICED-SAR',
+      slug: 'unpriced-sar',
+      nameEn: 'Unpriced SAR Paper',
+      nameAr: 'ورق غير مسعر',
+      shortDescEn: null,
+      shortDescAr: null,
+      descriptionEn: '',
+      descriptionAr: '',
+      categoryId: IDS.cat,
+      category: categories[0],
+      subcategory: null,
+      brand: null,
+      currency: Currency.SAR,
+      purchasePrice: D('10.00'),
+      sellingPrice: D('20.00'),
+      discountPrice: null,
+      purchasePriceYER: null,
+      sellingPriceYER: null,
+      discountPriceYER: null,
+      stockQuantity: 10,
+      reservedQuantity: 0,
+      minStockAlert: 2,
+      status: ProductStatus.ACTIVE,
+      isFeatured: false,
+      isBestSeller: false,
+      isNewArrival: false,
+      soldCount: 0,
+      deletedAt: null,
+      images: [],
+      variants: [],
+      createdAt: new Date(),
+    },
+    {
+      id: IDS.prodDraft,
+      sku: 'DRAFT-ITEM',
+      slug: 'draft-item',
+      nameEn: 'Draft Item',
+      nameAr: 'منتج مسودة',
+      shortDescEn: null,
+      shortDescAr: null,
+      descriptionEn: '',
+      descriptionAr: '',
+      categoryId: IDS.cat,
+      category: categories[0],
+      subcategory: null,
+      brand: null,
+      currency: Currency.YER,
+      purchasePrice: D('1000.00'),
+      sellingPrice: D('2000.00'),
+      discountPrice: null,
+      purchasePriceYER: D('1000.00'),
+      sellingPriceYER: D('2000.00'),
+      discountPriceYER: null,
+      stockQuantity: 10,
+      reservedQuantity: 0,
+      minStockAlert: 2,
+      status: ProductStatus.DRAFT,
+      isFeatured: false,
+      isBestSeller: false,
+      isNewArrival: false,
+      soldCount: 0,
+      deletedAt: null,
+      images: [],
+      variants: [],
+      createdAt: new Date(),
+    },
+  ];
+
+  const customers: any[] = [
+    {
+      id: IDS.customerB,
+      fullName: 'Other Customer',
+      phone: '+967733333333',
+      email: null,
+      passwordHash: 'hash',
+      status: 'ACTIVE',
+      orderCount: 1,
+      deletedAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    },
+  ];
+  const waCustomers: any[] = [];
+  const conversations: any[] = [];
+  const messages: any[] = [];
+  const webhookEvents: any[] = [];
+  const toolLogs: any[] = [];
+  const auditLogs: any[] = [];
+  const cartItems: any[] = [];
+  const orders: any[] = [
+    {
+      id: 'ord-b-1',
+      orderNumber: 'SHL-261227-90001',
+      customerId: IDS.customerB,
+      status: OrderStatus.CONFIRMED,
+      stockState: StockState.DEDUCTED,
+      deliveryMethod: DeliveryMethod.HOME_DELIVERY,
+      subtotal: D('4500.00'),
+      discountAmount: D('0.00'),
+      shippingFee: D('1000.00'),
+      deliveryFeeSnapshot: D('1000.00'),
+      taxAmount: D('275.00'),
+      totalAmount: D('5775.00'),
+      paidAmount: D('0.00'),
+      refundedAmount: D('0.00'),
+      currency: 'YER',
+      paymentMethod: PaymentMethod.CASH_ON_DELIVERY,
+      paymentMethodId: IDS.pmCod,
+      paymentFeeSnapshot: D('0.00'),
+      paymentStatus: PaymentStatus.UNPAID,
+      shippingAddress: { city: 'Aden' },
+      items: [{ productNameEn: 'Secret B Item', productNameAr: 'منتج ب', variantTitle: null, quantity: 1, unitPrice: D('4500.00'), totalPrice: D('4500.00') }],
+      placedAt: new Date(),
+    },
+  ];
+  const deliverySettings = [
+    {
+      id: 'ds-home',
+      method: DeliveryMethod.HOME_DELIVERY,
+      nameEn: 'Home Delivery',
+      nameAr: 'توصيل للمنزل',
+      descriptionEn: 'Home delivery',
+      descriptionAr: 'توصيل للمنزل',
+      fee: D('1000.00'),
+      isEnabled: true,
+      sortOrder: 0,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    },
+    {
+      id: 'ds-pickup',
+      method: DeliveryMethod.PICKUP_POINT,
+      nameEn: 'Pickup Point',
+      nameAr: 'نقطة استلام',
+      descriptionEn: 'Pickup point',
+      descriptionAr: 'نقطة استلام',
+      fee: D('0.00'),
+      isEnabled: true,
+      sortOrder: 1,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    },
+    {
+      id: 'ds-custom',
+      method: DeliveryMethod.CUSTOM_LOCATION,
+      nameEn: 'Custom Location',
+      nameAr: 'موقع مخصص',
+      descriptionEn: 'Custom location',
+      descriptionAr: 'موقع مخصص',
+      fee: D('1500.00'),
+      isEnabled: true,
+      sortOrder: 2,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    },
+  ];
+  const paymentMethods = [
+    {
+      id: IDS.pmCod,
+      code: 'cod',
+      type: PaymentMethodType.CASH,
+      legacyMethod: PaymentMethod.CASH_ON_DELIVERY,
+      nameEn: 'Cash on Delivery',
+      nameAr: 'الدفع عند الاستلام',
+      providerNameEn: null,
+      providerNameAr: null,
+      descriptionEn: 'Pay cash on delivery',
+      descriptionAr: 'ادفع نقداً عند الاستلام',
+      instructionsEn: null,
+      instructionsAr: null,
+      logoUrl: null,
+      beneficiaryName: null,
+      accountNumber: null,
+      iban: null,
+      walletNumber: null,
+      phoneNumber: null,
+      transferDetailsEn: null,
+      transferDetailsAr: null,
+      feeType: PaymentFeeType.NONE,
+      feeValue: D('0.00'),
+      availableCities: [],
+      allowedDeliveryMethods: [],
+      minOrderAmount: null,
+      maxOrderAmount: null,
+      requiresTransferProof: false,
+      autoMarkPaidOnDelivery: true,
+      isActive: true,
+      sortOrder: 0,
+      deletedAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    },
+  ];
+
+  // Serialize transaction locks for concurrent order tests.
+  let txChain = Promise.resolve();
+
+  const txClient: any = {
+    $queryRaw: jest.fn(async (query: any) => {
+      const strings = Array.isArray(query?.strings) ? query.strings : Array.isArray(query) ? query : [String(query ?? '')];
+      const sql = strings.join(' ');
+      if (sql.includes('FROM products')) {
+        return products
+          .filter((p) => p.deletedAt === null)
+          .map((p) => ({
+            id: p.id,
+            sku: p.sku,
+            nameEn: p.nameEn,
+            nameAr: p.nameAr,
+            stockQuantity: p.stockQuantity,
+            reservedQuantity: p.reservedQuantity,
+            minStockAlert: p.minStockAlert,
+            currency: p.currency,
+            purchasePrice: p.purchasePrice,
+            purchasePriceYER: p.purchasePriceYER,
+          }));
+      }
+      return [];
+    }),
+    $executeRaw: jest.fn(async (query: any, ...args: any[]) => {
+      const strings = Array.isArray(query?.strings) ? query.strings : Array.isArray(query) ? query : [String(query ?? '')];
+      const vals = Array.isArray(query?.values) ? query.values : args;
+      const sql = strings.join(' ');
+      if (sql.includes('UPDATE products SET "reservedQuantity"') && vals.length >= 2) {
+        const [delta, productId] = vals as [number, string];
+        const p = products.find((x) => x.id === productId);
+        if (p) {
+          p.reservedQuantity = Math.max(0, p.reservedQuantity + Number(delta));
+          return 1;
+        }
+      }
+      return 0;
+    }),
+    product: {
+      fields: { reservedQuantity: 'reservedQuantity' },
+      findMany: jest.fn(async ({ where }: any) => {
+        const matchNode = (p: any, node: any): boolean => {
+          if (!node) return true;
+          if (Array.isArray(node.AND)) return node.AND.every((n: any) => matchNode(p, n));
+          if (Array.isArray(node.OR)) return node.OR.some((n: any) => matchNode(p, n));
+          if (node.id?.in && !node.id.in.includes(p.id)) return false;
+          if (node.deletedAt === null && p.deletedAt !== null) return false;
+          if (node.status && p.status !== node.status) return false;
+          if (node.sellingPriceYER?.not === null && p.sellingPriceYER === null) return false;
+          if (node.category?.isActive && !p.category.isActive) return false;
+          if (node.stockQuantity?.gt && !(p.stockQuantity > p.reservedQuantity)) return false;
+          if (node.nameEn?.contains) return p.nameEn.toLowerCase().includes(String(node.nameEn.contains).toLowerCase());
+          if (node.nameAr?.contains) return p.nameAr.includes(String(node.nameAr.contains));
+          if (node.sku?.contains) return p.sku.toLowerCase().includes(String(node.sku.contains).toLowerCase());
+          if (node.shortDescEn?.contains) return (p.shortDescEn ?? '').toLowerCase().includes(String(node.shortDescEn.contains).toLowerCase());
+          if (node.shortDescAr?.contains) return (p.shortDescAr ?? '').includes(String(node.shortDescAr.contains));
+          return true;
+        };
+        return products.filter((p) => matchNode(p, where));
+      }),
+      findFirst: jest.fn(async ({ where }: any) => {
+        return (
+          products.find((p) => {
+            if (where?.id && p.id !== where.id) return false;
+            if (where?.OR) {
+              const ok = where.OR.some((c: any) => (c.id && p.id === c.id) || (c.slug && p.slug === c.slug));
+              if (!ok) return false;
+            }
+            if (where?.deletedAt === null && p.deletedAt !== null) return false;
+            if (where?.status && p.status !== where.status) return false;
+            if (where?.sellingPriceYER?.not === null && p.sellingPriceYER === null) return false;
+            return true;
+          }) ?? null
+        );
+      }),
+      findUnique: jest.fn(async ({ where }: any) => products.find((p) => p.id === where.id) ?? null),
+      findUniqueOrThrow: jest.fn(async ({ where }: any) => {
+        const p = products.find((x) => x.id === where.id);
+        if (!p) throw new Error('Product not found');
+        return p;
+      }),
+      count: jest.fn(async ({ where }: any) => {
+        return (await txClient.product.findMany({ where })).length;
+      }),
+      update: jest.fn(async ({ where, data }: any) => {
+        const p = products.find((x) => x.id === where.id);
+        if (!p) throw new Error('Product not found');
+        if (data.reservedQuantity?.increment) p.reservedQuantity += data.reservedQuantity.increment;
+        if (data.reservedQuantity?.decrement) p.reservedQuantity -= data.reservedQuantity.decrement;
+        return p;
+      }),
+    },
+    productVariant: {
+      count: jest.fn(async () => 0),
+    },
+    category: {
+      findMany: jest.fn(async () => categories),
+      findFirst: jest.fn(async () => null),
+    },
+    customer: {
+      findFirst: jest.fn(async ({ where }: any) => {
+        return customers.find((c) => (where?.phone?.in ? where.phone.in.includes(c.phone) : true) && c.deletedAt === null) ?? null;
+      }),
+      findUnique: jest.fn(async ({ where }: any) => customers.find((c) => c.id === where.id) ?? null),
+      create: jest.fn(async ({ data }: any) => {
+        const row = { id: randomUUID(), orderCount: 0, deletedAt: null, ...data, createdAt: new Date(), updatedAt: new Date() };
+        customers.push(row);
+        return row;
+      }),
+      update: jest.fn(async ({ where, data }: any) => {
+        const c = customers.find((x) => x.id === where.id);
+        if (c && data.orderCount?.increment) c.orderCount += data.orderCount.increment;
+        return c;
+      }),
+    },
+    customerAddress: { findFirst: jest.fn(async () => null) },
+    deliverySettings: {
+      findUnique: jest.fn(async ({ where }: any) => deliverySettings.find((d) => d.method === where.method) ?? null),
+      findMany: jest.fn(async () => deliverySettings),
+      upsert: jest.fn(async ({ where, create }: any) => {
+        const existing = deliverySettings.find((d) => d.method === where.method);
+        if (existing) return existing;
+        const row = { id: randomUUID(), ...create, createdAt: new Date(), updatedAt: new Date() };
+        deliverySettings.push(row);
+        return row;
+      }),
+    },
+    pickupPoint: {
+      findMany: jest.fn(async () => []),
+      count: jest.fn(async () => 0),
+    },
+    paymentMethodConfig: {
+      findMany: jest.fn(async () => paymentMethods),
+      findUnique: jest.fn(async ({ where }: any) => paymentMethods.find((p) => p.id === where.id) ?? null),
+      findFirst: jest.fn(async ({ where }: any) => paymentMethods.find((p) => !where.legacyMethod || p.legacyMethod === where.legacyMethod) ?? null),
+    },
+    cartItem: {
+      findMany: jest.fn(async ({ where }: any) => {
+        return cartItems
+          .filter((ci) => ci.customerId === where.customerId)
+          .map((ci) => ({
+            ...ci,
+            product: products.find((p) => p.id === ci.productId),
+            variant: null,
+          }));
+      }),
+      findFirst: jest.fn(async ({ where }: any) => {
+        return (
+          cartItems.find(
+            (ci) => ci.customerId === where.customerId && ci.productId === where.productId && ci.variantId === (where.variantId ?? null),
+          ) ?? null
+        );
+      }),
+      create: jest.fn(async ({ data }: any) => {
+        const row = { id: randomUUID(), ...data, createdAt: new Date(), updatedAt: new Date() };
+        cartItems.push(row);
+        return row;
+      }),
+      update: jest.fn(async ({ where, data }: any) => {
+        const row = cartItems.find((ci) => ci.id === where.id);
+        if (row) Object.assign(row, data, { updatedAt: new Date() });
+        return row;
+      }),
+      deleteMany: jest.fn(async ({ where }: any) => {
+        let count = 0;
+        for (let i = cartItems.length - 1; i >= 0; i--) {
+          const ci = cartItems[i];
+          if (ci.customerId === where.customerId && (!where.id || ci.id === where.id)) {
+            cartItems.splice(i, 1);
+            count++;
+          }
+        }
+        return { count };
+      }),
+    },
+    order: {
+      findFirst: jest.fn(async ({ where }: any) => {
+        return (
+          orders.find((o) => {
+            if (where.id && o.id !== where.id) return false;
+            if (where.customerId && o.customerId !== where.customerId) return false;
+            if (where.idempotencyKey && o.idempotencyKey !== where.idempotencyKey) return false;
+            if (where.orderNumber && o.orderNumber !== where.orderNumber) return false;
+            return true;
+          }) ?? null
+        );
+      }),
+      findUnique: jest.fn(async ({ where }: any) => orders.find((o) => o.id === where.id) ?? null),
+      findMany: jest.fn(async ({ where }: any) => orders.filter((o) => !where?.customerId || o.customerId === where.customerId)),
+      create: jest.fn(async ({ data }: any) => {
+        if (data.idempotencyKey && orders.some((o) => o.idempotencyKey === data.idempotencyKey)) {
+          throw new Prisma.PrismaClientKnownRequestError('Unique constraint failed', { code: 'P2002', clientVersion: '5.22.0' });
+        }
+        const row = {
+          id: randomUUID(),
+          ...data,
+          items: data.items?.create ?? [],
+          statusHistory: data.statusHistory?.create ? [data.statusHistory.create] : [],
+          payments: [],
+          pickupPoint: null,
+          paymentMethodConfig: paymentMethods[0],
+          customer: customers.find((c) => c.id === data.customerId),
+          placedAt: new Date(),
+          updatedAt: new Date(),
+        };
+        orders.push(row);
+        return row;
+      }),
+    },
+    whatsAppCustomer: {
+      findUnique: jest.fn(async ({ where }: any) => {
+        const w = waCustomers.find((x) => (where.waId ? x.waId === where.waId : x.id === where.id));
+        if (!w) return null;
+        return { ...w, customer: customers.find((c) => c.id === w.customerId) };
+      }),
+      create: jest.fn(async ({ data }: any) => {
+        const row = { id: randomUUID(), ...data, createdAt: new Date(), updatedAt: new Date() };
+        waCustomers.push(row);
+        return { ...row, customer: customers.find((c) => c.id === row.customerId) };
+      }),
+      update: jest.fn(async ({ where, data }: any) => {
+        const w = waCustomers.find((x) => x.id === where.id);
+        if (w) Object.assign(w, data, { updatedAt: new Date() });
+        return w;
+      }),
+    },
+    whatsAppConversation: {
+      findFirst: jest.fn(async ({ where }: any) => {
+        const matches = conversations
+          .filter((c) => c.waCustomerId === where.waCustomerId && (!where.status?.in || where.status.in.includes(c.status)))
+          .sort((a, b) => b.lastMessageAt.getTime() - a.lastMessageAt.getTime());
+        return matches[0] ?? null;
+      }),
+      findUnique: jest.fn(async ({ where }: any) => {
+        const c = conversations.find((x) => x.id === where.id);
+        if (!c) return null;
+        const wc = waCustomers.find((x) => x.id === c.waCustomerId);
+        return {
+          ...c,
+          waCustomer: wc ? { ...wc, customer: customers.find((cu) => cu.id === wc.customerId) } : null,
+          messages: messages.filter((m) => m.conversationId === c.id),
+          aiToolLogs: toolLogs.filter((t) => t.conversationId === c.id),
+        };
+      }),
+      findMany: jest.fn(async () =>
+        conversations.map((c) => ({
+          ...c,
+          waCustomer: waCustomers.find((x) => x.id === c.waCustomerId),
+          _count: {
+            messages: messages.filter((m) => m.conversationId === c.id).length,
+            aiToolLogs: toolLogs.filter((t) => t.conversationId === c.id).length,
+          },
+        })),
+      ),
+      count: jest.fn(async () => conversations.length),
+      create: jest.fn(async ({ data }: any) => {
+        const row = { id: randomUUID(), draftCheckout: null, lastOrderId: null, lastMessageAt: new Date(), ...data, createdAt: new Date(), updatedAt: new Date() };
+        conversations.push(row);
+        return row;
+      }),
+      update: jest.fn(async ({ where, data }: any) => {
+        const c = conversations.find((x) => x.id === where.id);
+        if (c) Object.assign(c, data, { updatedAt: new Date() });
+        return c;
+      }),
+    },
+    whatsAppMessage: {
+      findUnique: jest.fn(async ({ where }: any) => messages.find((m) => m.externalMessageId === where.externalMessageId) ?? null),
+      findMany: jest.fn(async ({ where, take }: any) => {
+        const list = messages.filter((m) => m.conversationId === where.conversationId && (!where.textBody?.not || m.textBody));
+        return list.slice(-(take ?? 10)).reverse();
+      }),
+      create: jest.fn(async ({ data }: any) => {
+        if (data.externalMessageId && messages.some((m) => m.externalMessageId === data.externalMessageId)) {
+          throw new Prisma.PrismaClientKnownRequestError('Duplicate wamid', { code: 'P2002', clientVersion: '5.22.0' });
+        }
+        const row = { id: randomUUID(), status: WhatsAppMessageStatus.RECEIVED, ...data, createdAt: new Date(), updatedAt: new Date() };
+        messages.push(row);
+        return row;
+      }),
+      update: jest.fn(async ({ where, data }: any) => {
+        const m = messages.find((x) => x.id === where.id);
+        if (m) Object.assign(m, data, { updatedAt: new Date() });
+        return m;
+      }),
+    },
+    whatsAppWebhookEvent: {
+      create: jest.fn(async ({ data }: any) => {
+        if (webhookEvents.some((e) => e.dedupKey === data.dedupKey)) {
+          throw new Prisma.PrismaClientKnownRequestError('Duplicate dedupKey', { code: 'P2002', clientVersion: '5.22.0' });
+        }
+        const row = { id: randomUUID(), attempts: 0, lastError: null, processedAt: null, ...data, createdAt: new Date(), updatedAt: new Date() };
+        webhookEvents.push(row);
+        return row;
+      }),
+      updateMany: jest.fn(async ({ where, data }: any) => {
+        let count = 0;
+        for (const e of webhookEvents) {
+          if (e.id === where.id && (!where.status?.in || where.status.in.includes(e.status))) {
+            if (data.status) e.status = data.status;
+            if (data.attempts?.increment) e.attempts += data.attempts.increment;
+            count++;
+          }
+        }
+        return { count };
+      }),
+      findUnique: jest.fn(async ({ where }: any) => webhookEvents.find((e) => e.id === where.id) ?? null),
+      findMany: jest.fn(async () => [...webhookEvents]),
+      count: jest.fn(async () => webhookEvents.length),
+      update: jest.fn(async ({ where, data }: any) => {
+        const e = webhookEvents.find((x) => x.id === where.id);
+        if (e) {
+          if (data.attempts?.increment) e.attempts += data.attempts.increment;
+          const rest = { ...data };
+          delete rest.attempts;
+          Object.assign(e, rest, { updatedAt: new Date() });
+        }
+        return e;
+      }),
+    },
+    aiToolLog: {
+      create: jest.fn(async ({ data }: any) => {
+        const row = { id: randomUUID(), ...data, createdAt: new Date() };
+        toolLogs.push(row);
+        return row;
+      }),
+    },
+    auditLog: {
+      create: jest.fn(async ({ data }: any) => {
+        const row = { id: randomUUID(), ...data, createdAt: new Date() };
+        auditLogs.push(row);
+        return row;
+      }),
+    },
+    $transaction: async (arg: any) => {
+      if (Array.isArray(arg)) return Promise.all(arg);
+      const run = txChain.then(() => arg(txClient));
+      txChain = run.catch(() => undefined);
+      return run;
+    },
+  };
+
+  return { db: txClient, state: { store, products, customers, waCustomers, conversations, messages, webhookEvents, toolLogs, auditLogs, cartItems, orders } };
+}
+
+describe('WhatsApp AI Commerce Integration', () => {
+  let app: NestExpressApplication;
+  let jwt: JwtService;
+  let mock: ReturnType<typeof createStatefulMockDb>;
+  let ordersService: OrdersService;
+  let toolsService: WhatsAppCommerceToolsService;
+  let fetchCalls: Array<{ url: string; body: any }> = [];
+  let geminiHandler: (payload: any) => { status?: number; body: any };
+  let fetchSpy: jest.SpyInstance;
+  let savedEnv: Record<string, string | undefined>;
+
+  beforeAll(() => {
+    jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+  });
+
+  beforeEach(async () => {
+    savedEnv = { ...process.env };
+    Object.assign(process.env, {
+      DATABASE_URL: 'postgresql://unused@localhost/unused',
+      JWT_ACCESS_SECRET: JWT_SECRET,
+      PUBLIC_URL: 'https://api.tawreedpluse.ye',
+      REDIS_URL: '',
+      GEMINI_AI_ENABLED: 'true',
+      GEMINI_API_KEY: 'test-gemini-key',
+      GEMINI_AI_MODEL: 'gemini-flash-lite-latest',
+      WHATSAPP_ENABLED: 'true',
+      WHATSAPP_VERIFY_TOKEN: WA_VERIFY_TOKEN,
+      WHATSAPP_APP_SECRET: WA_APP_SECRET,
+      WHATSAPP_ACCESS_TOKEN: 'test-wa-token',
+      WHATSAPP_PHONE_NUMBER_ID: '1234567890',
+      WHATSAPP_PROCESSING_MODE: 'inline',
+    });
+
+    mock = createStatefulMockDb();
+    fetchCalls = [];
+    geminiHandler = () => ({ body: { candidates: [{ content: { parts: [{ text: JSON.stringify({ replyText: 'أهلاً بك!' }) }] }, finishReason: 'STOP' }] } });
+
+    fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(async (input: any, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      fetchCalls.push({ url, body });
+
+      if (url.includes('generativelanguage.googleapis.com')) {
+        const res = geminiHandler(body);
+        const status = res.status ?? 200;
+        return new Response(JSON.stringify(res.body), { status, headers: { 'Content-Type': 'application/json' } });
+      }
+
+      if (url.includes('graph.facebook.com')) {
+        return new Response(
+          JSON.stringify({ messages: [{ id: `wamid.out.${fetchCalls.length}` }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+
+    const moduleRef = await Test.createTestingModule({
+      imports: [
+        ConfigModule.forRoot({ isGlobal: true, ignoreEnvFile: true, load: [configuration], cache: false }),
+        JwtModule.register({
+          global: true,
+          secret: JWT_SECRET,
+          signOptions: { issuer: 'shely-api', algorithm: 'HS256' },
+          verifyOptions: { issuer: 'shely-api', algorithms: ['HS256'] },
+        }),
+      ],
+      controllers: [WhatsAppWebhookController, AdminWhatsAppController],
+      providers: [
+        CacheService,
+        { provide: QueueService, useValue: { driver: 'inline', register: jest.fn(), add: jest.fn() } },
+        GeminiAiClient,
+        ProductsPublicService,
+        InventoryService,
+        CartService,
+        DeliveryService,
+        PaymentMethodsService,
+        CouponsService,
+        OrdersService,
+        WhatsAppClient,
+        WhatsAppCustomerService,
+        WhatsAppCommerceToolsService,
+        GeminiCommerceService,
+        WhatsAppService,
+        { provide: PrismaService, useValue: mock.db },
+        { provide: SettingsService, useValue: { getStore: jest.fn(async () => mock.state.store) } },
+        { provide: ExchangeRateService, useValue: { lockedRate: jest.fn(async () => null) } },
+        { provide: NotificationsService, useValue: { notifyAdmins: jest.fn(async () => undefined), notifyCustomer: jest.fn(async () => undefined) } },
+        {
+          provide: AccessControlService,
+          useValue: {
+            loadCustomer: async (id: string) => ({ type: 'customer', id, email: null, fullName: 'Customer' }),
+            loadAdmin: async (id: string) =>
+              id === IDS.admin
+                ? { type: 'admin', id, email: 'admin@tawreedpluse.ye', fullName: 'Admin', roles: ['ADMIN'], permissions: ['whatsapp:view'] }
+                : { type: 'admin', id, email: 'noperm@tawreedpluse.ye', fullName: 'NoPerm', roles: ['VIEWER'], permissions: [] },
+          },
+        },
+        { provide: APP_GUARD, useClass: AuthGuard },
+        { provide: APP_GUARD, useClass: PermissionsGuard },
+        { provide: APP_INTERCEPTOR, useClass: TransformInterceptor },
+        { provide: APP_FILTER, useClass: AllExceptionsFilter },
+      ],
+    }).compile();
+
+    app = moduleRef.createNestApplication<NestExpressApplication>({ rawBody: true });
+    app.setGlobalPrefix('api/v1');
+    app.useBodyParser('json', {
+      limit: '1mb',
+      verify: (req: IncomingMessage & { rawBody?: Buffer }, _res: unknown, buf: Buffer) => {
+        req.rawBody = buf;
+      },
+    });
+    app.useGlobalPipes(createValidationPipe());
+    await app.init();
+
+    jwt = moduleRef.get(JwtService);
+    ordersService = moduleRef.get(OrdersService);
+    toolsService = moduleRef.get(WhatsAppCommerceToolsService);
+  });
+
+  afterEach(async () => {
+    fetchSpy.mockRestore();
+    process.env = savedEnv;
+    await app.close();
+  });
+
+  it('verifies Meta webhook GET challenge and rejects invalid verify tokens', async () => {
+    const ok = await request(app.getHttpServer())
+      .get('/api/v1/whatsapp/webhook')
+      .query({ 'hub.mode': 'subscribe', 'hub.verify_token': WA_VERIFY_TOKEN, 'hub.challenge': 'challenge-12345' });
+    expect(ok.status).toBe(200);
+    expect(ok.text).toBe('challenge-12345');
+
+    const bad = await request(app.getHttpServer())
+      .get('/api/v1/whatsapp/webhook')
+      .query({ 'hub.mode': 'subscribe', 'hub.verify_token': 'wrong', 'hub.challenge': 'challenge-12345' });
+    expect(bad.status).toBe(403);
+  });
+
+  it('rejects missing or invalid X-Hub-Signature-256 on POST webhook', async () => {
+    const payload = { object: 'whatsapp_business_account', entry: [] };
+    const noSig = await request(app.getHttpServer()).post('/api/v1/whatsapp/webhook').send(payload);
+    expect(noSig.status).toBe(401);
+
+    const badSig = await request(app.getHttpServer())
+      .post('/api/v1/whatsapp/webhook')
+      .set('x-hub-signature-256', `sha256=${'a'.repeat(64)}`)
+      .send(payload);
+    expect(badSig.status).toBe(401);
+  });
+
+  it('runs the full Arabic WhatsApp shopping flow (search + image, add to cart, quote, explicit confirm, status) and deduplicates retries', async () => {
+    let turn = 0;
+    geminiHandler = (reqBody) => {
+      turn++;
+      const lastParts = reqBody.contents[reqBody.contents.length - 1].parts;
+      const hasToolResp = lastParts.some((p: any) => p.functionResponse);
+
+      // Turn 1: Customer asks for A4 paper -> Gemini calls search_products
+      if (turn === 1 && !hasToolResp) {
+        return {
+          body: {
+            candidates: [
+              {
+                content: {
+                  parts: [{ functionCall: { id: 'fc-1', name: 'search_products', args: { query: 'A4' } } }],
+                },
+              },
+            ],
+          },
+        };
+      }
+      if (turn === 2 && hasToolResp) {
+        const searchToolRes = lastParts[0].functionResponse.response.result;
+        // Verify unpriced and draft products are excluded from search results
+        expect(searchToolRes.products).toHaveLength(1);
+        expect(searchToolRes.products[0].productId).toBe(IDS.prodA);
+        return {
+          body: {
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        replyText: 'تفضل ورق دبل ايه A4 المتوفر لدينا بسعر 4500 ر.ي. هل ترغب بإضافة كرتون للسلة؟',
+                        productIdsToShow: [IDS.prodA],
+                        quickAction: 'NONE',
+                      }),
+                    },
+                  ],
+                },
+                finishReason: 'STOP',
+              },
+            ],
+          },
+        };
+      }
+
+      // Turn 2 of customer: wants 2 units delivered to Aden Khormaksar, Cash on Delivery -> Gemini calls add_to_cart + calculate_cart
+      if (turn === 3 && !hasToolResp) {
+        return {
+          body: {
+            candidates: [
+              {
+                content: {
+                  parts: [{ functionCall: { id: 'fc-2', name: 'add_to_cart', args: { productId: IDS.prodA, quantity: 2 } } }],
+                },
+              },
+            ],
+          },
+        };
+      }
+      if (turn === 4 && hasToolResp) {
+        return {
+          body: {
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      functionCall: {
+                        id: 'fc-3',
+                        name: 'calculate_cart',
+                        args: {
+                          deliveryMethod: 'HOME_DELIVERY',
+                          city: 'عدن',
+                          area: 'خور مكسر',
+                          street: 'شارع المطار',
+                          buildingDetails: 'مبنى 5',
+                          contactPhone: '771918046',
+                          instructions: 'بجانب البوابة الرئيسية',
+                          paymentMethodId: IDS.pmCod,
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        };
+      }
+      return {
+        body: {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      replyText: 'ملخص طلبك:\n2 × ورق دبل ايه A4\nالتوصيل: 1000 ر.ي\nالإجمالي النهائي مع الضريبة: 10500.00 ر.ي\nاضغط تأكيد لإتمام الطلب.',
+                      quickAction: 'CONFIRM_ORDER',
+                    }),
+                  },
+                ],
+              },
+              finishReason: 'STOP',
+            },
+          ],
+        },
+      };
+    };
+
+    // Step A: Search inbound message
+    const msg1 = {
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                contacts: [{ wa_id: '967771918046', profile: { name: 'أنور' } }],
+                messages: [{ id: 'wamid.in.1', from: '967771918046', type: 'text', text: { body: 'أريد ورق تصوير A4' } }],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const signed1 = signMeta(msg1);
+    const res1 = await request(app.getHttpServer())
+      .post('/api/v1/whatsapp/webhook')
+      .set('x-hub-signature-256', signed1.sig)
+      .set('Content-Type', 'application/json')
+      .send(signed1.raw);
+    expect(res1.status).toBe(200);
+    expect(res1.body.data).toMatchObject({ received: true, accepted: 1, duplicates: 0 });
+
+    // Duplicate delivery of wamid.in.1 must be deduplicated
+    const dup1 = await request(app.getHttpServer())
+      .post('/api/v1/whatsapp/webhook')
+      .set('x-hub-signature-256', signed1.sig)
+      .set('Content-Type', 'application/json')
+      .send(signed1.raw);
+    expect(dup1.status).toBe(200);
+    expect(dup1.body.data).toMatchObject({ received: true, accepted: 0, duplicates: 1 });
+
+    // Verify product image was sent over Graph API with HTTPS URL & caption
+    const waImageCall = fetchCalls.find((c) => c.url.includes('graph.facebook.com') && c.body?.type === 'image');
+    expect(waImageCall).toBeDefined();
+    expect(waImageCall!.body.image.link).toMatch(/^https:\/\//);
+    expect(waImageCall!.body.image.caption).toContain('4500.00');
+
+    // Step B: Add to cart + calculate quote
+    const msg2 = {
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                messages: [
+                  {
+                    id: 'wamid.in.2',
+                    from: '967771918046',
+                    type: 'text',
+                    text: { body: 'أضف 2 مع توصيل عدن خور مكسر شارع المطار مبنى 5 الدفع عند الاستلام' },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const signed2 = signMeta(msg2);
+    const res2 = await request(app.getHttpServer())
+      .post('/api/v1/whatsapp/webhook')
+      .set('x-hub-signature-256', signed2.sig)
+      .set('Content-Type', 'application/json')
+      .send(signed2.raw);
+    expect(res2.status).toBe(200);
+
+    const conv = mock.state.conversations[0];
+    expect(conv.status).toBe(WhatsAppConversationStatus.AWAITING_CONFIRMATION);
+    const hash = conv.draftCheckout.confirmationHash;
+    expect(hash).toBeTruthy();
+
+    // Verify interactive Confirm/Cancel buttons were sent
+    const confirmBtnMsg = fetchCalls.find((c) => c.url.includes('graph.facebook.com') && c.body?.type === 'interactive');
+    expect(confirmBtnMsg).toBeDefined();
+    expect(confirmBtnMsg!.body.interactive.action.buttons[0].reply.id).toBe(`CONFIRM_ORDER:${hash}`);
+
+    // Step C: Customer clicks Confirm Order button
+    const msg3 = {
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                messages: [
+                  {
+                    id: 'wamid.in.3',
+                    from: '967771918046',
+                    type: 'interactive',
+                    interactive: { type: 'button_reply', button_reply: { id: `CONFIRM_ORDER:${hash}`, title: 'تأكيد الطلب' } },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const signed3 = signMeta(msg3);
+    const res3 = await request(app.getHttpServer())
+      .post('/api/v1/whatsapp/webhook')
+      .set('x-hub-signature-256', signed3.sig)
+      .set('Content-Type', 'application/json')
+      .send(signed3.raw);
+    expect(res3.status).toBe(200);
+
+    // Order created, stock reserved (2), cart cleared, audit + tool logs recorded
+    expect(mock.state.orders).toHaveLength(2); // 1 seeded B order + 1 new WA order
+    const createdOrder = mock.state.orders[1];
+    expect(createdOrder.totalAmount.toFixed(2)).toBe('10500.00'); // (9000 + 1000) * 1.05
+    expect(mock.state.products[0].reservedQuantity).toBe(2);
+    expect(mock.state.cartItems).toHaveLength(0);
+    expect(mock.state.auditLogs.some((a) => a.entityType === 'WhatsAppOrder')).toBe(true);
+    expect(mock.state.toolLogs.some((t) => t.toolName === 'confirm_order' && t.success)).toBe(true);
+
+    // Step D: Duplicate confirmation attempt (new wamid clicking same old hash) must NOT create a second order
+    const msg4 = {
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                messages: [
+                  {
+                    id: 'wamid.in.4',
+                    from: '967771918046',
+                    type: 'interactive',
+                    interactive: { type: 'button_reply', button_reply: { id: `CONFIRM_ORDER:${hash}`, title: 'تأكيد الطلب' } },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const signed4 = signMeta(msg4);
+    await request(app.getHttpServer())
+      .post('/api/v1/whatsapp/webhook')
+      .set('x-hub-signature-256', signed4.sig)
+      .set('Content-Type', 'application/json')
+      .send(signed4.raw);
+    expect(mock.state.orders).toHaveLength(2);
+
+    // Step E: Delivery status webhook updates outbound message status and does not downgrade READ
+    const outWamid = mock.state.messages.find((m) => m.direction === WhatsAppMessageDirection.OUTBOUND && m.externalMessageId)?.externalMessageId;
+    const stPayload = {
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                statuses: [
+                  { id: outWamid, status: 'read', timestamp: '1700000200', recipient_id: '967771918046' },
+                  { id: outWamid, status: 'delivered', timestamp: '1700000205', recipient_id: '967771918046' },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const signedSt = signMeta(stPayload);
+    const stRes = await request(app.getHttpServer())
+      .post('/api/v1/whatsapp/webhook')
+      .set('x-hub-signature-256', signedSt.sig)
+      .set('Content-Type', 'application/json')
+      .send(signedSt.raw);
+    expect(stRes.status).toBe(200);
+    expect(stRes.body.data.statusesUpdated).toBe(2);
+    const trackedMsg = mock.state.messages.find((m) => m.externalMessageId === outWamid);
+    expect(trackedMsg.status).toBe(WhatsAppMessageStatus.READ);
+
+    // Step F: Customer isolation check - Customer A cannot retrieve Customer B's order
+    const isolated = await toolsService.executeTool(
+      'get_order_status',
+      { orderNumber: 'SHL-261227-90001' },
+      {
+        conversationId: conv.id,
+        customerId: createdOrder.customerId,
+        lang: 'en',
+        model: 'gemini-flash-lite-latest',
+        allowOrderConfirmation: false,
+        discoveredProducts: new Map(),
+        draftCheckout: {},
+      },
+    );
+    expect(isolated).toMatchObject({ ok: false, errorCode: 'ORDER_NOT_FOUND' });
+
+    const ownOrder = await toolsService.executeTool(
+      'get_order_status',
+      { orderNumber: createdOrder.orderNumber },
+      {
+        conversationId: conv.id,
+        customerId: createdOrder.customerId,
+        lang: 'en',
+        model: 'gemini-flash-lite-latest',
+        allowOrderConfirmation: false,
+        discoveredProducts: new Map(),
+        draftCheckout: {},
+      },
+    );
+    expect(ownOrder).toMatchObject({ ok: true });
+    expect((ownOrder as any).order.orderNumber).toBe(createdOrder.orderNumber);
+  });
+
+  it('handles Gemini failures gracefully in English without crashing or fabricating orders', async () => {
+    geminiHandler = () => ({ status: 503, body: { error: { code: 503, message: 'Service Unavailable' } } });
+
+    const payload = {
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                messages: [{ id: 'wamid.en.fail', from: '967771918047', type: 'text', text: { body: 'Double A' } }],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const signed = signMeta(payload);
+    const res = await request(app.getHttpServer())
+      .post('/api/v1/whatsapp/webhook')
+      .set('x-hub-signature-256', signed.sig)
+      .set('Content-Type', 'application/json')
+      .send(signed.raw);
+    expect(res.status).toBe(200);
+    expect(mock.state.orders).toHaveLength(1); // no order created
+    const outbound = mock.state.messages.filter((m) => m.direction === WhatsAppMessageDirection.OUTBOUND);
+    expect(outbound.length).toBeGreaterThanOrEqual(1);
+    expect(outbound.some((m) => m.textBody?.includes('Tawreed Plus'))).toBe(true);
+  });
+
+  it('prevents overselling on concurrent order attempts and deduplicates same idempotencyKey', async () => {
+    mock.state.products[0].stockQuantity = 6;
+    mock.state.products[0].reservedQuantity = 0;
+
+    // 1. Same idempotencyKey concurrently -> only 1 order created, 4 reserved
+    const dto = {
+      deliveryMethod: DeliveryMethod.HOME_DELIVERY,
+      deliveryDetails: { city: 'Aden', area: 'Khormaksar', street: 'Airport', buildingDetails: '1', contactPhone: '771918046', instructions: 'Main gate' },
+      paymentMethodId: IDS.pmCod,
+      items: [{ productId: IDS.prodA, quantity: 4 }],
+    };
+    const [r1, r2] = await Promise.all([
+      ordersService.create(IDS.customerB, dto, 'en', { idempotencyKey: 'idem-same-1' }),
+      ordersService.create(IDS.customerB, dto, 'en', { idempotencyKey: 'idem-same-1' }),
+    ]);
+    expect(r1.id).toBe(r2.id);
+    expect(mock.state.products[0].reservedQuantity).toBe(4);
+
+    // 2. Two concurrent distinct orders each wanting remaining 2 units -> only one can succeed
+    const dto2 = { ...dto, items: [{ productId: IDS.prodA, quantity: 2 }] };
+    const results = await Promise.allSettled([
+      ordersService.create(IDS.customerB, dto2, 'en', { idempotencyKey: 'idem-race-a' }),
+      ordersService.create(IDS.customerB, dto2, 'en', { idempotencyKey: 'idem-race-b' }),
+    ]);
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r) => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(mock.state.products[0].reservedQuantity).toBe(6);
+  });
+
+  it('enforces admin RBAC on /admin/whatsapp/* endpoints', async () => {
+    const custToken = await jwt.signAsync({ sub: IDS.customerB, typ: 'customer', email: null }, { audience: JWT_AUDIENCE.customer });
+    const noPermToken = await jwt.signAsync({ sub: IDS.noPermAdmin, typ: 'admin', email: 'noperm@tawreedpluse.ye' }, { audience: JWT_AUDIENCE.admin });
+    const adminToken = await jwt.signAsync({ sub: IDS.admin, typ: 'admin', email: 'admin@tawreedpluse.ye' }, { audience: JWT_AUDIENCE.admin });
+
+    const unauth = await request(app.getHttpServer()).get('/api/v1/admin/whatsapp/conversations');
+    expect(unauth.status).toBe(401);
+
+    const cust = await request(app.getHttpServer()).get('/api/v1/admin/whatsapp/conversations').set('Authorization', `Bearer ${custToken}`);
+    expect(cust.status).toBe(401);
+
+    const noPerm = await request(app.getHttpServer()).get('/api/v1/admin/whatsapp/conversations').set('Authorization', `Bearer ${noPermToken}`);
+    expect(noPerm.status).toBe(403);
+
+    const ok = await request(app.getHttpServer()).get('/api/v1/admin/whatsapp/conversations').set('Authorization', `Bearer ${adminToken}`);
+    expect(ok.status).toBe(200);
+  });
+});

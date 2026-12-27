@@ -14,7 +14,7 @@ let cached: Promise<Handler> | undefined;
 function init(): Promise<Handler> {
   if (!cached) {
     cached = (async () => {
-      const app = await NestFactory.create<NestExpressApplication>(AppModule, { bufferLogs: false });
+      const app = await NestFactory.create<NestExpressApplication>(AppModule, { bufferLogs: false, rawBody: true });
       await configureApp(app);
       if (app.get(ConfigService).get<boolean>('swaggerEnabled')) setupSwagger(app);
       await app.init();

@@ -17,5 +17,6 @@ import { GeminiAiClient } from './gemini-ai.client';
   imports: [ConfigModule, ProductsModule, CartModule],
   controllers: [AiAssistantController],
   providers: [GeminiAiClient, CloudflareAiClient, AiAssistantProductService, AiAssistantService, AiAssistantRateLimitGuard],
+  exports: [GeminiAiClient],
 })
 export class AiAssistantModule {}

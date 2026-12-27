@@ -26,6 +26,7 @@ export const PERMISSION_MODULES: Record<string, PermissionAction[]> = {
   delivery: ['view', 'create', 'update', 'delete'],
   currency: ['view', 'update'], // exchange-rate history / changing the SAR→YER rate (reprices SAR products)
   notifications: ['view', 'create'],
+  whatsapp: ['view'],
   users: ['view', 'create', 'update', 'delete'],
   roles: ['view', 'create', 'update', 'delete'],
   audit: ['view'],
@@ -81,6 +82,7 @@ export const SYSTEM_ROLES: { name: string; description: string; permissions: str
       ...only('inventory', 'view'),
       ...only('delivery', 'view'),
       ...only('payment_methods', 'view'),
+      ...only('whatsapp', 'view'),
     ],
   },
   {
@@ -93,6 +95,7 @@ export const SYSTEM_ROLES: { name: string; description: string; permissions: str
       ...only('coupons', 'view'),
       ...only('delivery', 'view'),
       ...only('payment_methods', 'view'),
+      ...only('whatsapp', 'view'),
     ],
   },
   {

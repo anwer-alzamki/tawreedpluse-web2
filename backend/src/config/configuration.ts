@@ -44,6 +44,27 @@ export interface AppConfig {
   };
   swaggerEnabled: boolean;
   ai: AiConfig;
+  whatsapp: WhatsAppConfig;
+}
+
+/** WhatsApp Business Cloud API & Gemini Commerce integration. Server-side only. */
+export interface WhatsAppConfig {
+  enabled: boolean;
+  verifyToken: string;
+  appSecret: string;
+  accessToken: string;
+  phoneNumberId: string;
+  businessAccountId?: string;
+  apiVersion: string;
+  graphBaseUrl: string;
+  processingMode: 'auto' | 'inline' | 'queue';
+  geminiModel: string;
+  geminiTimeoutMs: number;
+  geminiMaxTokens: number;
+  maxToolRounds: number;
+  maxProductCards: number;
+  rateLimitPerMinute: number;
+  rateLimitPerDay: number;
 }
 
 /** Google Gemini API configuration. Server-side only: never returned by any API. */
@@ -85,6 +106,12 @@ const AI_INT_RANGES: [string, number, number][] = [
   ['GEMINI_AI_TIMEOUT_MS', 1_000, 120_000],
   ['AI_ASSISTANT_RATE_LIMIT_PER_MINUTE', 1, 1_000],
   ['AI_ASSISTANT_RATE_LIMIT_PER_DAY', 1, 100_000],
+  ['WHATSAPP_GEMINI_TIMEOUT_MS', 1_000, 120_000],
+  ['WHATSAPP_GEMINI_MAX_TOKENS', 100, 8192],
+  ['WHATSAPP_MAX_TOOL_ROUNDS', 1, 10],
+  ['WHATSAPP_MAX_PRODUCT_CARDS', 1, 10],
+  ['WHATSAPP_RATE_LIMIT_PER_MINUTE', 1, 1_000],
+  ['WHATSAPP_RATE_LIMIT_PER_DAY', 1, 100_000],
 ];
 
 export function validateEnv(env: Record<string, unknown>): Record<string, unknown> {
@@ -97,7 +124,38 @@ export function validateEnv(env: Record<string, unknown>): Record<string, unknow
     throw new Error('JWT_ACCESS_SECRET must be at least 32 characters in production');
   }
   validateAiEnv(env);
+  validateWhatsAppEnv(env);
   return env;
+}
+
+/** Fails startup on a broken WhatsApp integration configuration without leaking secrets. */
+export function validateWhatsAppEnv(env: Record<string, unknown>): void {
+  const str = (k: string) => (env[k] === undefined || env[k] === null ? '' : String(env[k]).trim());
+  const rawEnabled = str('WHATSAPP_ENABLED').toLowerCase();
+  if (rawEnabled && !['1', 'true', 'yes', 'on', '0', 'false', 'no', 'off'].includes(rawEnabled)) {
+    throw new Error('WHATSAPP_ENABLED must be true or false');
+  }
+  const mode = str('WHATSAPP_PROCESSING_MODE').toLowerCase();
+  if (mode && !['auto', 'inline', 'queue'].includes(mode)) {
+    throw new Error('WHATSAPP_PROCESSING_MODE must be auto, inline, or queue');
+  }
+  const apiVer = str('WHATSAPP_API_VERSION');
+  if (apiVer && !/^v\d+\.\d+$/.test(apiVer)) {
+    throw new Error('WHATSAPP_API_VERSION must match format v21.0');
+  }
+  if (!bool(rawEnabled, false)) return;
+
+  const requiredWa = ['WHATSAPP_VERIFY_TOKEN', 'WHATSAPP_APP_SECRET', 'WHATSAPP_ACCESS_TOKEN', 'WHATSAPP_PHONE_NUMBER_ID'].filter(
+    (k) => !str(k),
+  );
+  if (requiredWa.length) {
+    throw new Error(`WHATSAPP_ENABLED=true requires ${requiredWa.join(', ')} (or set WHATSAPP_ENABLED=false)`);
+  }
+  if (/\s/.test(str('WHATSAPP_ACCESS_TOKEN'))) throw new Error('WHATSAPP_ACCESS_TOKEN must not contain whitespace');
+  if (/\s/.test(str('WHATSAPP_APP_SECRET'))) throw new Error('WHATSAPP_APP_SECRET must not contain whitespace');
+  if (!/^\d{5,32}$/.test(str('WHATSAPP_PHONE_NUMBER_ID'))) {
+    throw new Error('WHATSAPP_PHONE_NUMBER_ID must be numeric');
+  }
 }
 
 /** Fails startup on a broken AI assistant configuration. Error messages never include secret values. */
@@ -195,11 +253,13 @@ export default (): AppConfig => {
       ? 's3'
       : storageDriverRaw === 'database'
         ? 'database'
-        : hasS3Config
-          ? 's3'
-          : isServerless
-            ? 'database'
-            : 'local';
+        : storageDriverRaw === 'local' && !isServerless
+          ? 'local'
+          : hasS3Config
+            ? 's3'
+            : isServerless
+              ? 'database'
+              : 'local';
 
   const geminiProjectRaw = (e.GEMINI_PROJECT || e.GOOGLE_CLOUD_PROJECT)?.trim() || undefined;
   const geminiProjectNumber =
@@ -271,6 +331,29 @@ export default (): AppConfig => {
         timeoutMs: int(e.GEMINI_AI_TIMEOUT_MS, int(e.CLOUDFLARE_AI_TIMEOUT_MS, 30_000)),
         baseUrl: (e.GEMINI_AI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta').trim().replace(/\/$/, ''),
       },
+    },
+    whatsapp: {
+      enabled: bool(e.WHATSAPP_ENABLED, false),
+      verifyToken: (cleanEnv(e.WHATSAPP_VERIFY_TOKEN) ?? '').trim(),
+      appSecret: (cleanEnv(e.WHATSAPP_APP_SECRET) ?? '').trim(),
+      accessToken: (cleanEnv(e.WHATSAPP_ACCESS_TOKEN) ?? '').trim(),
+      phoneNumberId: (cleanEnv(e.WHATSAPP_PHONE_NUMBER_ID) ?? '').trim(),
+      businessAccountId: cleanEnv(e.WHATSAPP_BUSINESS_ACCOUNT_ID),
+      apiVersion: (cleanEnv(e.WHATSAPP_API_VERSION) || 'v21.0').trim(),
+      graphBaseUrl: (cleanEnv(e.WHATSAPP_GRAPH_BASE_URL) || 'https://graph.facebook.com').trim().replace(/\/$/, ''),
+      processingMode: (() => {
+        const m = (cleanEnv(e.WHATSAPP_PROCESSING_MODE) || 'auto').toLowerCase();
+        return m === 'inline' || m === 'queue' ? m : 'auto';
+      })(),
+      geminiModel: (cleanEnv(e.WHATSAPP_GEMINI_MODEL) || cleanEnv(e.GEMINI_AI_MODEL) || 'gemini-flash-lite-latest')
+        .trim()
+        .replace(/^models\//, ''),
+      geminiTimeoutMs: int(e.WHATSAPP_GEMINI_TIMEOUT_MS, 18_000),
+      geminiMaxTokens: int(e.WHATSAPP_GEMINI_MAX_TOKENS, 1400),
+      maxToolRounds: int(e.WHATSAPP_MAX_TOOL_ROUNDS, 5),
+      maxProductCards: int(e.WHATSAPP_MAX_PRODUCT_CARDS, 4),
+      rateLimitPerMinute: int(e.WHATSAPP_RATE_LIMIT_PER_MINUTE, 12),
+      rateLimitPerDay: int(e.WHATSAPP_RATE_LIMIT_PER_DAY, 150),
     },
   };
 };
