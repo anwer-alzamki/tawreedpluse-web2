@@ -1,0 +1,99 @@
+{
+  "name": "shely-backend",
+  "version": "1.0.0",
+  "description": "SHELY Beauty E-commerce RESTful API & Admin Backend",
+  "private": true,
+  "scripts": {
+    "build": "nest build -p tsconfig.build.json && node scripts/copy-swagger-assets.cjs",
+    "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
+    "start": "nest start",
+    "start:dev": "nest start --watch",
+    "start:debug": "nest start --debug --watch",
+    "start:prod": "node dist/main",
+    "prisma:generate": "prisma generate",
+    "prisma:migrate": "prisma migrate dev",
+    "prisma:push": "prisma db push",
+    "prisma:seed": "ts-node --transpile-only prisma/seed/index.ts",
+    "assets:products": "ts-node --transpile-only scripts/generate-product-svgs.ts",
+    "beauty:backfill": "ts-node --transpile-only scripts/beauty-studio-backfill.ts",
+    "test": "node scripts/run-jest.cjs",
+    "test:watch": "node scripts/run-jest.cjs --watch",
+    "test:cov": "node scripts/run-jest.cjs --coverage",
+    "test:e2e": "node scripts/run-jest.cjs --config ./test/jest-e2e.json --runInBand",
+    "prisma:deploy": "prisma migrate deploy",
+    "lint": "eslint \"{src,test,prisma,scripts}/**/*.ts\"",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1161.0",
+    "@nestjs/common": "^10.3.7",
+    "@nestjs/config": "^3.2.2",
+    "@nestjs/core": "^10.3.7",
+    "@nestjs/jwt": "^10.2.0",
+    "@nestjs/platform-express": "^10.3.7",
+    "@nestjs/swagger": "^7.3.1",
+    "@nestjs/throttler": "^6.7.1",
+    "@prisma/client": "^5.12.1",
+    "bcrypt": "^5.1.1",
+    "bullmq": "^5.81.5",
+    "class-transformer": "^0.5.1",
+    "class-validator": "^0.14.1",
+    "cookie-parser": "^1.4.7",
+    "csv-parse": "^5.5.5",
+    "csv-stringify": "^6.4.6",
+    "exceljs": "^4.4.0",
+    "firebase-admin": "^12.7.0",
+    "helmet": "^7.2.0",
+    "ioredis": "^5.11.1",
+    "multer": "^1.4.5-lts.1",
+    "nodemailer": "^6.10.1",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.1",
+    "swagger-ui-express": "^5.0.0"
+  },
+  "devDependencies": {
+    "@nestjs/cli": "^10.3.2",
+    "@nestjs/schematics": "^10.1.1",
+    "@nestjs/testing": "^10.3.7",
+    "@types/bcrypt": "^5.0.2",
+    "@types/cookie-parser": "^1.4.10",
+    "@types/express": "^4.17.21",
+    "@types/jest": "^29.5.12",
+    "@types/multer": "^1.4.11",
+    "@types/node": "^20.12.7",
+    "@types/nodemailer": "^8.0.2",
+    "@types/supertest": "^6.0.2",
+    "@typescript-eslint/eslint-plugin": "^7.18.0",
+    "@typescript-eslint/parser": "^7.18.0",
+    "eslint": "^8.57.1",
+    "jest": "^29.7.0",
+    "prisma": "^5.12.1",
+    "source-map-support": "^0.5.21",
+    "supertest": "^6.3.4",
+    "ts-jest": "^29.1.2",
+    "ts-loader": "^9.5.1",
+    "ts-node": "^10.9.2",
+    "tsconfig-paths": "^4.2.0",
+    "typescript": "^5.4.5"
+  },
+  "jest": {
+    "moduleFileExtensions": [
+      "js",
+      "json",
+      "ts"
+    ],
+    "rootDir": "src",
+    "testRegex": ".*\\.spec\\.ts$",
+    "transform": {
+      "^.+\\.(t|j)s$": "ts-jest"
+    },
+    "collectCoverageFrom": [
+      "**/*.(t|j)s"
+    ],
+    "coverageDirectory": "../coverage",
+    "testEnvironment": "node"
+  },
+  "prisma": {
+    "seed": "ts-node --transpile-only prisma/seed/index.ts"
+  }
+}

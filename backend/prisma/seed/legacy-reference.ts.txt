@@ -1,0 +1,835 @@
+import { PrismaClient, ProductStatus, VariantType, StockOperationType, OrderStatus, PaymentMethod, PaymentStatus, DiscountType, PurchaseOrderStatus } from '@prisma/client';
+import * as bcrypt from 'bcrypt';
+
+const prisma = new PrismaClient();
+
+async function main() {
+  console.log('🌱 Starting SHELY Database Seeding...');
+
+  // 1. ROLES
+  const rolesData = [
+    { name: 'SUPER_ADMIN', description: 'Full system and administrative access with all privileges' },
+    { name: 'ADMIN', description: 'Store administrator with operational management privileges' },
+    { name: 'PRODUCT_MANAGER', description: 'Manages catalog, categories, brands, and products' },
+    { name: 'INVENTORY_MANAGER', description: 'Oversees warehouse stock, adjustments, and receipts' },
+    { name: 'ORDER_MANAGER', description: 'Processes and fulfills orders and customer dispatch' },
+    { name: 'CUSTOMER_SUPPORT', description: 'Assists customers, views history, and tracks inquiries' },
+    { name: 'ACCOUNTANT', description: 'Manages expenses, financial statements, and supplier balance' },
+  ];
+
+  const roleMap: Record<string, string> = {};
+  for (const r of rolesData) {
+    const role = await prisma.role.upsert({
+      where: { name: r.name },
+      update: { description: r.description },
+      create: r,
+    });
+    roleMap[r.name] = role.id;
+  }
+  console.log('✅ Roles seeded:', Object.keys(roleMap).length);
+
+  // 2. PERMISSIONS
+  const permissionsData = [
+    // Catalog
+    { slug: 'products:view', module: 'products', action: 'view' },
+    { slug: 'products:create', module: 'products', action: 'create' },
+    { slug: 'products:update', module: 'products', action: 'update' },
+    { slug: 'products:delete', module: 'products', action: 'delete' },
+    { slug: 'products:export', module: 'products', action: 'export' },
+    // Categories & Brands
+    { slug: 'categories:view', module: 'categories', action: 'view' },
+    { slug: 'categories:create', module: 'categories', action: 'create' },
+    { slug: 'categories:update', module: 'categories', action: 'update' },
+    { slug: 'categories:delete', module: 'categories', action: 'delete' },
+    { slug: 'brands:view', module: 'brands', action: 'view' },
+    { slug: 'brands:create', module: 'brands', action: 'create' },
+    { slug: 'brands:update', module: 'brands', action: 'update' },
+    { slug: 'brands:delete', module: 'brands', action: 'delete' },
+    // Inventory
+    { slug: 'inventory:view', module: 'inventory', action: 'view' },
+    { slug: 'inventory:create', module: 'inventory', action: 'create' },
+    { slug: 'inventory:update', module: 'inventory', action: 'update' },
+    { slug: 'inventory:export', module: 'inventory', action: 'export' },
+    // Customers
+    { slug: 'customers:view', module: 'customers', action: 'view' },
+    { slug: 'customers:create', module: 'customers', action: 'create' },
+    { slug: 'customers:update', module: 'customers', action: 'update' },
+    { slug: 'customers:delete', module: 'customers', action: 'delete' },
+    { slug: 'customers:export', module: 'customers', action: 'export' },
+    // Orders
+    { slug: 'orders:view', module: 'orders', action: 'view' },
+    { slug: 'orders:create', module: 'orders', action: 'create' },
+    { slug: 'orders:update', module: 'orders', action: 'update' },
+    { slug: 'orders:cancel', module: 'orders', action: 'cancel' },
+    { slug: 'orders:approve', module: 'orders', action: 'approve' },
+    { slug: 'orders:export', module: 'orders', action: 'export' },
+    // Suppliers & POs
+    { slug: 'suppliers:view', module: 'suppliers', action: 'view' },
+    { slug: 'suppliers:create', module: 'suppliers', action: 'create' },
+    { slug: 'suppliers:update', module: 'suppliers', action: 'update' },
+    { slug: 'suppliers:delete', module: 'suppliers', action: 'delete' },
+    { slug: 'purchases:view', module: 'purchases', action: 'view' },
+    { slug: 'purchases:create', module: 'purchases', action: 'create' },
+    { slug: 'purchases:update', module: 'purchases', action: 'update' },
+    { slug: 'purchases:approve', module: 'purchases', action: 'approve' },
+    // Financials
+    { slug: 'expenses:view', module: 'expenses', action: 'view' },
+    { slug: 'expenses:create', module: 'expenses', action: 'create' },
+    { slug: 'expenses:update', module: 'expenses', action: 'update' },
+    { slug: 'expenses:delete', module: 'expenses', action: 'delete' },
+    { slug: 'expenses:export', module: 'expenses', action: 'export' },
+    { slug: 'reports:view', module: 'reports', action: 'view' },
+    { slug: 'reports:export', module: 'reports', action: 'export' },
+    // App & Promotions
+    { slug: 'coupons:view', module: 'coupons', action: 'view' },
+    { slug: 'coupons:create', module: 'coupons', action: 'create' },
+    { slug: 'coupons:update', module: 'coupons', action: 'update' },
+    { slug: 'coupons:delete', module: 'coupons', action: 'delete' },
+    { slug: 'banners:view', module: 'banners', action: 'view' },
+    { slug: 'banners:create', module: 'banners', action: 'create' },
+    { slug: 'banners:update', module: 'banners', action: 'update' },
+    { slug: 'banners:delete', module: 'banners', action: 'delete' },
+    { slug: 'settings:view', module: 'settings', action: 'view' },
+    { slug: 'settings:update', module: 'settings', action: 'update' },
+    { slug: 'users:view', module: 'users', action: 'view' },
+    { slug: 'users:create', module: 'users', action: 'create' },
+    { slug: 'users:update', module: 'users', action: 'update' },
+    { slug: 'users:delete', module: 'users', action: 'delete' },
+    { slug: 'audit:view', module: 'audit', action: 'view' },
+  ];
+
+  const permMap: Record<string, string> = {};
+  for (const p of permissionsData) {
+    const perm = await prisma.permission.upsert({
+      where: { slug: p.slug },
+      update: { module: p.module, action: p.action },
+      create: p,
+    });
+    permMap[p.slug] = perm.id;
+  }
+  console.log('✅ Permissions seeded:', Object.keys(permMap).length);
+
+  // Link all permissions to SUPER_ADMIN
+  for (const permId of Object.values(permMap)) {
+    await prisma.rolePermission.upsert({
+      where: {
+        roleId_permissionId: {
+          roleId: roleMap['SUPER_ADMIN'],
+          permissionId: permId,
+        },
+      },
+      update: {},
+      create: {
+        roleId: roleMap['SUPER_ADMIN'],
+        permissionId: permId,
+      },
+    });
+  }
+
+  // 3. ADMIN USER
+  const passwordHash = await bcrypt.hash('ShelyAdmin2026!', 10);
+  const superAdmin = await prisma.user.upsert({
+    where: { email: 'admin@shely.com' },
+    update: {
+      fullName: 'Shely Super Admin',
+      passwordHash,
+      isActive: true,
+    },
+    create: {
+      email: 'admin@shely.com',
+      fullName: 'Shely Super Admin',
+      phone: '+966500000001',
+      passwordHash,
+      avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=400&q=80',
+      isActive: true,
+    },
+  });
+
+  await prisma.userRole.upsert({
+    where: {
+      userId_roleId: {
+        userId: superAdmin.id,
+        roleId: roleMap['SUPER_ADMIN'],
+      },
+    },
+    update: {},
+    create: {
+      userId: superAdmin.id,
+      roleId: roleMap['SUPER_ADMIN'],
+    },
+  });
+  console.log('✅ Super Admin user seeded: admin@shely.com');
+
+  // 4. CATEGORIES
+  const categoriesData = [
+    { nameEn: 'Skincare', nameAr: 'العناية بالبشرة', slug: 'skincare', icon: 'Sparkles', sortOrder: 1 },
+    { nameEn: 'Haircare', nameAr: 'العناية بالشعر', slug: 'haircare', icon: 'Scissors', sortOrder: 2 },
+    { nameEn: 'Makeup', nameAr: 'المكياج', slug: 'makeup', icon: 'Palette', sortOrder: 3 },
+    { nameEn: 'Body Care', nameAr: 'العناية بالجسم', slug: 'body-care', icon: 'Heart', sortOrder: 4 },
+    { nameEn: 'Perfumes', nameAr: 'العطور الفاخرة', slug: 'perfumes', icon: 'Flame', sortOrder: 5 },
+    { nameEn: 'Personal Care', nameAr: 'العناية الشخصية', slug: 'personal-care', icon: 'Smile', sortOrder: 6 },
+    { nameEn: 'Beauty Tools', nameAr: 'أدوات التجميل', slug: 'beauty-tools', icon: 'Wrench', sortOrder: 7 },
+    { nameEn: 'Accessories', nameAr: 'إكسسوارات الجمال', slug: 'accessories', icon: 'Gift', sortOrder: 8 },
+  ];
+
+  const catMap: Record<string, string> = {};
+  for (const cat of categoriesData) {
+    const c = await prisma.category.upsert({
+      where: { slug: cat.slug },
+      update: cat,
+      create: cat,
+    });
+    catMap[cat.slug] = c.id;
+  }
+  console.log('✅ Categories seeded:', Object.keys(catMap).length);
+
+  // 5. BRANDS
+  const brandsData = [
+    { name: 'SHELY Luxe', countryOfOrigin: 'France', descriptionEn: 'High-end botanical skincare', descriptionAr: 'عناية نباتية فاخرة بالبشرة' },
+    { name: 'Velvet Rose', countryOfOrigin: 'Italy', descriptionEn: 'Organic rose extract beauty', descriptionAr: 'جمال مستخلصات الورد العضوي' },
+    { name: 'Lumina Skin', countryOfOrigin: 'South Korea', descriptionEn: 'Advanced glass-skin serums', descriptionAr: 'سيرومات كورية متطورة لنضارة الزجاج' },
+    { name: 'Oud & Amber', countryOfOrigin: 'Saudi Arabia', descriptionEn: 'Royal oriental fragrances', descriptionAr: 'عطور شرقية ملكية بالعود والعنبر' },
+  ];
+
+  const brandMap: Record<string, string> = {};
+  for (const b of brandsData) {
+    const brand = await prisma.brand.upsert({
+      where: { name: b.name },
+      update: b,
+      create: b,
+    });
+    brandMap[b.name] = brand.id;
+  }
+  console.log('✅ Brands seeded:', Object.keys(brandMap).length);
+
+  // 6. EXPENSE CATEGORIES
+  const expCategories = [
+    { code: 'PURCHASES', nameEn: 'Product Purchases', nameAr: 'مشتريات المنتجات' },
+    { code: 'SHIPPING', nameEn: 'Shipping & Delivery', nameAr: 'الشحن والتوصيل' },
+    { code: 'PACKAGING', nameEn: 'Packaging & Luxury Boxes', nameAr: 'التغليف والعلب الفاخرة' },
+    { code: 'MARKETING', nameEn: 'Marketing & Influencers', nameAr: 'التسويق والمشاهير' },
+    { code: 'SALARIES', nameEn: 'Salaries & Wages', nameAr: 'الرواتب والأجور' },
+    { code: 'RENT', nameEn: 'Office & Warehouse Rent', nameAr: 'إيجار المقر والمستودع' },
+    { code: 'UTILITIES', nameEn: 'Utilities & Software Subscriptions', nameAr: 'الخدمات واشتراكات الأنظمة' },
+    { code: 'OTHER', nameEn: 'General & Administrative', nameAr: 'مصاريف عمومية وإدارية' },
+  ];
+
+  const expCatMap: Record<string, string> = {};
+  for (const ec of expCategories) {
+    const item = await prisma.expenseCategory.upsert({
+      where: { code: ec.code },
+      update: ec,
+      create: ec,
+    });
+    expCatMap[ec.code] = item.id;
+  }
+  console.log('✅ Expense categories seeded');
+
+  // 7. SAMPLE PRODUCTS
+  const productsData = [
+    {
+      sku: 'SHL-GLOW-01',
+      barcode: '628100100001',
+      nameEn: 'Radiance Rose Glow Facial Serum',
+      nameAr: 'سيروم ماء الورد لإشراقة ونضارة الوجه',
+      descriptionEn: 'Formulated with Damask rose water, niacinamide, and hyaluronic acid for glowing, hydrated skin.',
+      descriptionAr: 'تركيبة غنية بماء الورد الجوري والنياسيناميد وحمض الهيالورونيك لترطيب عميق وإشراقة طبيعية خلابة.',
+      shortDescEn: '30ml Hydrating & Brightening Elixir',
+      shortDescAr: 'إكسير مرطب ومشرق للبشرة 30 مل',
+      categoryId: catMap['skincare'],
+      brandId: brandMap['SHELY Luxe'],
+      purchasePrice: '45.00',
+      sellingPrice: '149.00',
+      discountPrice: '129.00',
+      stockQuantity: 120,
+      minStockAlert: 15,
+      status: ProductStatus.ACTIVE,
+      isFeatured: true,
+      isBestSeller: true,
+      isNewArrival: false,
+      images: [
+        'https://images.unsplash.com/photo-1620916566398-39f1143ab7be?auto=format&fit=crop&w=800&q=80',
+        'https://images.unsplash.com/photo-1608248597359-0f0f5b9d33b4?auto=format&fit=crop&w=800&q=80',
+      ],
+      variants: [
+        { sku: 'SHL-GLOW-01-30ML', titleEn: '30 ml', titleAr: '30 مل', type: VariantType.VOLUME, value: '30ml', additionalPrice: '0.00', stockQuantity: 70 },
+        { sku: 'SHL-GLOW-01-50ML', titleEn: '50 ml Deluxe', titleAr: '50 مل كبير', type: VariantType.VOLUME, value: '50ml', additionalPrice: '40.00', stockQuantity: 50 },
+      ],
+    },
+    {
+      sku: 'SHL-LIP-VELVET',
+      barcode: '628100100002',
+      nameEn: 'Velvet Matte Liquid Lipstick - Petal Pink',
+      nameAr: 'أحمر شفاه سائل مخملي غير لامع - وردي بتلات',
+      descriptionEn: 'Long-lasting, weightless liquid lipstick enriched with vitamin E and jojoba oil for soft, kissable lips.',
+      descriptionAr: 'أحمر شفاه سائل يدوم طويلاً وخفيف الوزن وغني بفيتامين هـ وزيت الجوجوبا لشفاه ناعمة وجذابة.',
+      shortDescEn: 'Velvet Matte finish 12-hour wear',
+      shortDescAr: 'لمسة مخملية غير لامعة تدوم 12 ساعة',
+      categoryId: catMap['makeup'],
+      brandId: brandMap['Velvet Rose'],
+      purchasePrice: '22.00',
+      sellingPrice: '89.00',
+      discountPrice: null,
+      stockQuantity: 8, // Low stock for dashboard testing
+      minStockAlert: 10,
+      status: ProductStatus.ACTIVE,
+      isFeatured: true,
+      isBestSeller: true,
+      isNewArrival: true,
+      images: [
+        'https://images.unsplash.com/photo-1586495777744-4413f21062fa?auto=format&fit=crop&w=800&q=80',
+      ],
+      variants: [],
+    },
+    {
+      sku: 'SHL-OUD-SILK',
+      barcode: '628100100003',
+      nameEn: 'Royal Silk Oud Eau de Parfum',
+      nameAr: 'عطر عود الحرير الملكي الفاخر',
+      descriptionEn: 'A sensual blend of Cambodian oud, French vanilla, and pink pepper that leaves an unforgettable signature scent.',
+      descriptionAr: 'مزيج فاخر من العود الكمبودي والفانيليا الفرنسية والفلفل الوردي يمنحك حضوراً آسراً لا يُنسى.',
+      shortDescEn: '100ml Eau de Parfum Unisex',
+      shortDescAr: 'عطر فاخر للجنسين 100 مل',
+      categoryId: catMap['perfumes'],
+      brandId: brandMap['Oud & Amber'],
+      purchasePrice: '120.00',
+      sellingPrice: '380.00',
+      discountPrice: '340.00',
+      stockQuantity: 45,
+      minStockAlert: 8,
+      status: ProductStatus.ACTIVE,
+      isFeatured: true,
+      isBestSeller: false,
+      isNewArrival: true,
+      images: [
+        'https://images.unsplash.com/photo-1594035910387-fea47794261f?auto=format&fit=crop&w=800&q=80',
+      ],
+      variants: [],
+    },
+    {
+      sku: 'SHL-HAIR-MASK',
+      barcode: '628100100004',
+      nameEn: 'Hydra-Repair Argan Hair Mask',
+      nameAr: 'ماسك الترطيب العميق وإصلاح الشعر بالأرغان',
+      descriptionEn: 'Intensive restorative conditioning treatment for dry and damaged hair enriched with keratin and pure Moroccan argan.',
+      descriptionAr: 'علاج ترميمي مكثف للشعر الجاف والتالف غني بالكيراتين وزيت الأرغان المغربي النقي.',
+      shortDescEn: '250ml Deep Conditioning Hair Treatment',
+      shortDescAr: 'علاج ترطيب عميق 250 مل',
+      categoryId: catMap['haircare'],
+      brandId: brandMap['Lumina Skin'],
+      purchasePrice: '30.00',
+      sellingPrice: '95.00',
+      discountPrice: null,
+      stockQuantity: 3, // Very low stock
+      minStockAlert: 10,
+      status: ProductStatus.ACTIVE,
+      isFeatured: false,
+      isBestSeller: true,
+      isNewArrival: false,
+      images: [
+        'https://images.unsplash.com/photo-1522337360788-8b13dee7a37e?auto=format&fit=crop&w=800&q=80',
+      ],
+      variants: [],
+    },
+    {
+      sku: 'SHL-ROLLER-ROSE',
+      barcode: '628100100005',
+      nameEn: 'Authentic Rose Quartz Facial Roller & Gua Sha Set',
+      nameAr: 'مجموعة رولر حجر الكوارتز الوردي وجوا شا لشد الوجه',
+      descriptionEn: 'Hand-crafted 100% genuine rose quartz to stimulate lymphatic drainage and boost facial contour elasticity.',
+      descriptionAr: 'حجر كوارتز وردي طبيعي 100% ينشط الدورة الدموية ويشد ملامح الوجه ويقلل الانتفاخات.',
+      shortDescEn: '2-Piece Luxury Facial Sculpting Set',
+      shortDescAr: 'طقم نحت الوجه الفاخر قطعتين',
+      categoryId: catMap['beauty-tools'],
+      brandId: brandMap['SHELY Luxe'],
+      purchasePrice: '35.00',
+      sellingPrice: '115.00',
+      discountPrice: '99.00',
+      stockQuantity: 65,
+      minStockAlert: 10,
+      status: ProductStatus.ACTIVE,
+      isFeatured: true,
+      isBestSeller: false,
+      isNewArrival: true,
+      images: [
+        'https://images.unsplash.com/photo-1598440947619-2c35fc9aa908?auto=format&fit=crop&w=800&q=80',
+      ],
+      variants: [],
+    },
+  ];
+
+  for (const p of productsData) {
+    const product = await prisma.product.upsert({
+      where: { sku: p.sku },
+      update: {
+        barcode: p.barcode,
+        nameEn: p.nameEn,
+        nameAr: p.nameAr,
+        descriptionEn: p.descriptionEn,
+        descriptionAr: p.descriptionAr,
+        shortDescEn: p.shortDescEn,
+        shortDescAr: p.shortDescAr,
+        purchasePrice: p.purchasePrice,
+        sellingPrice: p.sellingPrice,
+        discountPrice: p.discountPrice,
+        stockQuantity: p.stockQuantity,
+        minStockAlert: p.minStockAlert,
+        status: p.status,
+        isFeatured: p.isFeatured,
+        isBestSeller: p.isBestSeller,
+        isNewArrival: p.isNewArrival,
+      },
+      create: {
+        sku: p.sku,
+        barcode: p.barcode,
+        nameEn: p.nameEn,
+        nameAr: p.nameAr,
+        descriptionEn: p.descriptionEn,
+        descriptionAr: p.descriptionAr,
+        shortDescEn: p.shortDescEn,
+        shortDescAr: p.shortDescAr,
+        categoryId: p.categoryId,
+        brandId: p.brandId,
+        purchasePrice: p.purchasePrice,
+        sellingPrice: p.sellingPrice,
+        discountPrice: p.discountPrice,
+        stockQuantity: p.stockQuantity,
+        minStockAlert: p.minStockAlert,
+        status: p.status,
+        isFeatured: p.isFeatured,
+        isBestSeller: p.isBestSeller,
+        isNewArrival: p.isNewArrival,
+      },
+    });
+
+    // Images
+    for (let i = 0; i < p.images.length; i++) {
+      await prisma.productImage.create({
+        data: {
+          productId: product.id,
+          url: p.images[i],
+          altText: `${p.nameEn} photo ${i + 1}`,
+          sortOrder: i,
+          isPrimary: i === 0,
+        },
+      });
+    }
+
+    // Variants
+    for (const v of p.variants) {
+      await prisma.productVariant.upsert({
+        where: { sku: v.sku },
+        update: {},
+        create: {
+          productId: product.id,
+          sku: v.sku,
+          titleEn: v.titleEn,
+          titleAr: v.titleAr,
+          type: v.type,
+          value: v.value,
+          additionalPrice: v.additionalPrice,
+          stockQuantity: v.stockQuantity,
+        },
+      });
+    }
+
+    // Initial stock movement
+    await prisma.stockMovement.create({
+      data: {
+        productId: product.id,
+        quantity: p.stockQuantity,
+        previousStock: 0,
+        newStock: p.stockQuantity,
+        operationType: StockOperationType.PURCHASE_RECEIPT,
+        reason: 'Initial stock intake from factory seed',
+        userId: superAdmin.id,
+      },
+    });
+  }
+  console.log('✅ Products & initial stock movements seeded');
+
+  // 8. CUSTOMERS
+  const custPassword = await bcrypt.hash('CustomerPass2026!', 10);
+  const customersData = [
+    {
+      fullName: 'Sarah Al-Otaibi',
+      phone: '+966551234567',
+      email: 'sarah.otaibi@example.com',
+      passwordHash: custPassword,
+      totalSpend: '1240.00',
+      orderCount: 4,
+      city: 'Riyadh',
+      district: 'Al-Nakheel',
+      street: 'King Fahd Branch Rd',
+    },
+    {
+      fullName: 'Noura Al-Dosari',
+      phone: '+966559876543',
+      email: 'noura.dosari@example.com',
+      passwordHash: custPassword,
+      totalSpend: '680.00',
+      orderCount: 2,
+      city: 'Jeddah',
+      district: 'Al-Zahra',
+      street: 'Prince Sultan St',
+    },
+    {
+      fullName: 'Lama Al-Ghamdi',
+      phone: '+966552233445',
+      email: 'lama.ghamdi@example.com',
+      passwordHash: custPassword,
+      totalSpend: '320.00',
+      orderCount: 1,
+      city: 'Dammam',
+      district: 'Al-Faisaliyah',
+      street: 'Abu Hurairah St',
+    },
+  ];
+
+  const customerList = [];
+  for (const c of customersData) {
+    const cust = await prisma.customer.upsert({
+      where: { phone: c.phone },
+      update: {
+        fullName: c.fullName,
+        email: c.email,
+        totalSpend: c.totalSpend,
+        orderCount: c.orderCount,
+      },
+      create: {
+        fullName: c.fullName,
+        phone: c.phone,
+        email: c.email,
+        passwordHash: c.passwordHash,
+        totalSpend: c.totalSpend,
+        orderCount: c.orderCount,
+        avatar: 'https://images.unsplash.com/photo-1494790108377-be9c29b29330?auto=format&fit=crop&w=400&q=80',
+      },
+    });
+
+    await prisma.customerAddress.create({
+      data: {
+        customerId: cust.id,
+        title: 'Home',
+        recipientName: c.fullName,
+        phone: c.phone,
+        city: c.city,
+        district: c.district,
+        street: c.street,
+        isDefault: true,
+      },
+    });
+    customerList.push(cust);
+  }
+  console.log('✅ Customers and addresses seeded');
+
+  // 9. SUPPLIERS & PURCHASE ORDERS
+  const supplier = await prisma.supplier.create({
+    data: {
+      name: 'Parisian Cosmetics Laboratoire',
+      contactPerson: 'Jean-Luc Moreau',
+      phone: '+33140506070',
+      email: 'orders@parisiancosmetics.fr',
+      address: '15 Rue de la Paix, Paris, France',
+      taxNumber: 'FR34892019482',
+    },
+  });
+
+  const allProducts = await prisma.product.findMany();
+  await prisma.purchaseOrder.create({
+    data: {
+      poNumber: 'PO-2026-001',
+      supplierId: supplier.id,
+      status: PurchaseOrderStatus.RECEIVED,
+      totalAmount: '4500.00',
+      notes: 'Initial restock of summer Rose Glow line',
+      expectedDelivery: new Date(),
+      receivedAt: new Date(),
+      items: {
+        create: [
+          {
+            productId: allProducts[0].id,
+            quantityOrdered: 100,
+            quantityReceived: 100,
+            unitCost: '45.00',
+            totalCost: '4500.00',
+          },
+        ],
+      },
+    },
+  });
+  console.log('✅ Suppliers & Purchase Orders seeded');
+
+  // 10. ORDERS & ITEMS
+  const order1 = await prisma.order.create({
+    data: {
+      orderNumber: 'SHL-2026-1001',
+      customerId: customerList[0].id,
+      status: OrderStatus.DELIVERED,
+      subtotal: '258.00',
+      discountAmount: '20.00',
+      shippingFee: '25.00',
+      taxAmount: '39.45',
+      totalAmount: '302.45',
+      paymentMethod: PaymentMethod.APPLE_PAY,
+      paymentStatus: PaymentStatus.PAID,
+      shippingAddress: {
+        city: 'Riyadh',
+        district: 'Al-Nakheel',
+        street: 'King Fahd Branch Rd',
+        recipient: 'Sarah Al-Otaibi',
+        phone: '+966551234567',
+      },
+      customerNotes: 'Please pack in luxury gift box',
+      placedAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000),
+      items: {
+        create: [
+          {
+            productId: allProducts[0].id,
+            productNameEn: allProducts[0].nameEn,
+            productNameAr: allProducts[0].nameAr,
+            sku: allProducts[0].sku,
+            unitPrice: '129.00',
+            costPrice: '45.00',
+            quantity: 2,
+            totalPrice: '258.00',
+          },
+        ],
+      },
+      payments: {
+        create: {
+          transactionRef: 'TXN-APPLEPAY-9921',
+          gateway: 'APPLE_PAY',
+          amount: '302.45',
+          currency: 'SAR',
+          status: PaymentStatus.PAID,
+        },
+      },
+    },
+  });
+
+  const order2 = await prisma.order.create({
+    data: {
+      orderNumber: 'SHL-2026-1002',
+      customerId: customerList[1].id,
+      status: OrderStatus.PROCESSING,
+      subtotal: '380.00',
+      discountAmount: '0.00',
+      shippingFee: '25.00',
+      taxAmount: '60.75',
+      totalAmount: '465.75',
+      paymentMethod: PaymentMethod.CREDIT_CARD,
+      paymentStatus: PaymentStatus.PAID,
+      shippingAddress: {
+        city: 'Jeddah',
+        district: 'Al-Zahra',
+        street: 'Prince Sultan St',
+        recipient: 'Noura Al-Dosari',
+        phone: '+966559876543',
+      },
+      customerNotes: 'Ring bell upon arrival',
+      placedAt: new Date(Date.now() - 6 * 60 * 60 * 1000),
+      items: {
+        create: [
+          {
+            productId: allProducts[2].id,
+            productNameEn: allProducts[2].nameEn,
+            productNameAr: allProducts[2].nameAr,
+            sku: allProducts[2].sku,
+            unitPrice: '380.00',
+            costPrice: '120.00',
+            quantity: 1,
+            totalPrice: '380.00',
+          },
+        ],
+      },
+      payments: {
+        create: {
+          transactionRef: 'TXN-VISA-44812',
+          gateway: 'CREDIT_CARD',
+          amount: '465.75',
+          currency: 'SAR',
+          status: PaymentStatus.PAID,
+        },
+      },
+    },
+  });
+
+  const order3 = await prisma.order.create({
+    data: {
+      orderNumber: 'SHL-2026-1003',
+      customerId: customerList[2].id,
+      status: OrderStatus.PENDING,
+      subtotal: '89.00',
+      discountAmount: '0.00',
+      shippingFee: '25.00',
+      taxAmount: '17.10',
+      totalAmount: '131.10',
+      paymentMethod: PaymentMethod.CASH_ON_DELIVERY,
+      paymentStatus: PaymentStatus.UNPAID,
+      shippingAddress: {
+        city: 'Dammam',
+        district: 'Al-Faisaliyah',
+        street: 'Abu Hurairah St',
+        recipient: 'Lama Al-Ghamdi',
+        phone: '+966552233445',
+      },
+      placedAt: new Date(),
+      items: {
+        create: [
+          {
+            productId: allProducts[1].id,
+            productNameEn: allProducts[1].nameEn,
+            productNameAr: allProducts[1].nameAr,
+            sku: allProducts[1].sku,
+            unitPrice: '89.00',
+            costPrice: '22.00',
+            quantity: 1,
+            totalPrice: '89.00',
+          },
+        ],
+      },
+    },
+  });
+  console.log('✅ Sample Orders seeded:', [order1.orderNumber, order2.orderNumber, order3.orderNumber].join(', '));
+
+  // 11. EXPENSES
+  await prisma.expense.createMany({
+    data: [
+      {
+        categoryId: expCatMap['MARKETING'],
+        title: 'Instagram Beauty Influencer Campaign - May',
+        description: 'Sponsored unboxing reel with luxury skincare creator',
+        amount: '3500.00',
+        paymentMethod: 'BANK_TRANSFER',
+        expenseDate: new Date(Date.now() - 5 * 24 * 60 * 60 * 1000),
+        recordedById: superAdmin.id,
+      },
+      {
+        categoryId: expCatMap['PACKAGING'],
+        title: 'Custom Velvet Pouches & Pink Rigid Boxes',
+        description: 'Batch of 1,000 branded velvet boxes with foil stamping',
+        amount: '1850.00',
+        paymentMethod: 'BANK_TRANSFER',
+        expenseDate: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
+        recordedById: superAdmin.id,
+      },
+      {
+        categoryId: expCatMap['SHIPPING'],
+        title: 'Courier Express Dispatch Invoices - April',
+        description: 'Domestic courier dispatch settlement for 350 parcels',
+        amount: '2400.00',
+        paymentMethod: 'BANK_TRANSFER',
+        expenseDate: new Date(Date.now() - 12 * 24 * 60 * 60 * 1000),
+        recordedById: superAdmin.id,
+      },
+    ],
+  });
+  console.log('✅ Expenses seeded');
+
+  // 12. COUPONS
+  await prisma.coupon.upsert({
+    where: { code: 'SHELY20' },
+    update: {},
+    create: {
+      code: 'SHELY20',
+      discountType: DiscountType.PERCENTAGE,
+      discountValue: '20.00',
+      minOrderAmount: '150.00',
+      maxDiscount: '50.00',
+      usageLimit: 500,
+      perCustomerLimit: 1,
+      startDate: new Date(),
+      endDate: new Date(Date.now() + 60 * 24 * 60 * 60 * 1000),
+      isActive: true,
+    },
+  });
+
+  await prisma.coupon.upsert({
+    where: { code: 'WELCOME50' },
+    update: {},
+    create: {
+      code: 'WELCOME50',
+      discountType: DiscountType.FIXED,
+      discountValue: '50.00',
+      minOrderAmount: '250.00',
+      usageLimit: 200,
+      perCustomerLimit: 1,
+      startDate: new Date(),
+      endDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+      isActive: true,
+    },
+  });
+  console.log('✅ Coupons seeded');
+
+  // 13. BANNERS (For Flutter App & Web)
+  await prisma.banner.createMany({
+    data: [
+      {
+        titleEn: 'Discover Radiance – Pure Damask Rose Care',
+        titleAr: 'اكتشفي الإشراقة الفاتنة مع خلاصة الورد الجوري',
+        imageUrl: 'https://images.unsplash.com/photo-1522335789203-aabd1fc54bc9?auto=format&fit=crop&w=1200&q=80',
+        actionType: 'CATEGORY',
+        actionValue: catMap['skincare'],
+        sortOrder: 1,
+        isActive: true,
+      },
+      {
+        titleEn: 'Royal Oud & Amber Collection 2026',
+        titleAr: 'مجموعة العود الملكي والعنبر الفاخر 2026',
+        imageUrl: 'https://images.unsplash.com/photo-1592945403244-b3fbafd7f539?auto=format&fit=crop&w=1200&q=80',
+        actionType: 'CATEGORY',
+        actionValue: catMap['perfumes'],
+        sortOrder: 2,
+        isActive: true,
+      },
+    ],
+  });
+  console.log('✅ App Banners seeded');
+
+  // 14. APP SETTINGS
+  await prisma.appSetting.upsert({
+    where: { key: 'STORE_SETTINGS' },
+    update: {},
+    create: {
+      key: 'STORE_SETTINGS',
+      value: {
+        storeNameEn: 'SHELY Beauty & Cosmetics',
+        storeNameAr: 'شيلي لمستحضرات التجميل والعناية الفاخرة',
+        supportEmail: 'care@shely.com',
+        supportPhone: '+9668001234567',
+        whatsapp: '+966550000001',
+        currency: 'SAR',
+        taxRatePercent: 15,
+        freeShippingThreshold: 200,
+        defaultShippingFee: 25,
+      },
+      description: 'Global store contact info, currency and financial settings',
+    },
+  });
+  console.log('✅ App Settings seeded');
+
+  // 15. NOTIFICATIONS
+  await prisma.notification.create({
+    data: {
+      titleEn: 'Low Stock Alert: Velvet Matte Lipstick',
+      titleAr: 'تنبيه مخزون منخفض: أحمر شفاه سائل مخملي',
+      bodyEn: 'Product SHL-LIP-VELVET has reached 8 units remaining (threshold is 10).',
+      bodyAr: 'المنتج أحمر الشفاه المخملي وصل إلى 8 قطع متبقية (الحد الأدنى 10).',
+      type: 'STOCK',
+      metadata: { sku: 'SHL-LIP-VELVET', currentStock: 8 },
+    },
+  });
+
+  console.log('🎉 Seeding successfully completed for SHELY!');
+}
+
+main()
+  .catch((e) => {
+    console.error('❌ Seeding error:', e);
+    process.exit(1);
+  })
+  .finally(async () => {
+    await prisma.$disconnect();
+  });
+

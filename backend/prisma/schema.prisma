@@ -1,0 +1,1355 @@
+// SHELY - Beauty & Cosmetics E-Commerce Platform
+// Conventions:
+//  * Table names are snake_case (@@map); column names keep the Prisma field names (camelCase).
+//  * Every monetary value is Decimal(12,2). Never use Float for money.
+//  * Base currency is YER. Orders, payments, coupons, shipping, purchases, expenses and reports are YER.
+//    Product prices may be entered in YER or SAR (Product.currency); the original amount is kept and
+//    its YER value is stored next to it in a `…YER` column. Customer APIs read only the `…YER` columns.
+//  * Exchange rates are Decimal(14,4) (YER per 1 unit of foreign currency), not money.
+//  * Soft deletion uses `deletedAt` (null = live row).
+
+// Neon: the API uses the pooled connection (DATABASE_URL, "-pooler" host) through Prisma's
+// built-in TCP engine; Prisma CLI commands (migrate, db push) use the direct connection.
+// Locally both variables can point at the same Postgres URL.
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DATABASE_URL_UNPOOLED")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// =============================================================
+// 1. STAFF USERS, RBAC, SESSIONS, AUDIT
+// =============================================================
+
+model User {
+  id                  String                @id @default(uuid())
+  email               String                @unique
+  passwordHash        String
+  fullName            String
+  phone               String?
+  avatar              String?
+  isActive            Boolean               @default(true)
+  lastLoginAt         DateTime?
+  deletedAt           DateTime?
+  createdAt           DateTime              @default(now())
+  updatedAt           DateTime              @updatedAt
+  userRoles           UserRole[]
+  auditLogs           AuditLog[]
+  stockMovements      StockMovement[]
+  expenses            Expense[]
+  refreshTokens       RefreshToken[]
+  passwordResetTokens PasswordResetToken[]
+  customerNotes       CustomerNote[]
+  orderStatusChanges  OrderStatusHistory[]
+  priceChanges        ProductPriceHistory[]
+  supplierPayments    SupplierPayment[]
+  paymentsRecorded    Payment[]
+  purchaseOrders      PurchaseOrder[]
+  exchangeRateChanges ExchangeRate[]
+
+  @@index([deletedAt])
+  @@map("users")
+}
+
+model Role {
+  id              String           @id @default(uuid())
+  name            String           @unique // SUPER_ADMIN, ADMIN, PRODUCT_MANAGER, ...
+  description     String?
+  isSystem        Boolean          @default(false) // system roles cannot be deleted/renamed
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+  userRoles       UserRole[]
+  rolePermissions RolePermission[]
+
+  @@map("roles")
+}
+
+model Permission {
+  id              String           @id @default(uuid())
+  slug            String           @unique // "<module>:<action>" e.g. "products:create"
+  module          String
+  action          String // view | create | update | delete | approve | export
+  description     String?
+  rolePermissions RolePermission[]
+
+  @@index([module])
+  @@map("permissions")
+}
+
+model UserRole {
+  id        String   @id @default(uuid())
+  userId    String
+  roleId    String
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role      Role     @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, roleId])
+  @@index([roleId])
+  @@map("user_roles")
+}
+
+model RolePermission {
+  id           String     @id @default(uuid())
+  roleId       String
+  permissionId String
+  createdAt    DateTime   @default(now())
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@unique([roleId, permissionId])
+  @@index([permissionId])
+  @@map("role_permissions")
+}
+
+enum PrincipalType {
+  ADMIN
+  CUSTOMER
+}
+
+/// Opaque refresh tokens (only the SHA-256 hash is stored). Rotated on every
+/// refresh; re-use of a rotated token revokes the whole token family.
+model RefreshToken {
+  id            String        @id @default(uuid())
+  tokenHash     String        @unique
+  familyId      String
+  principalType PrincipalType
+  userId        String?
+  customerId    String?
+  expiresAt     DateTime
+  revokedAt     DateTime?
+  replacedById  String?
+  userAgent     String?
+  ipAddress     String?
+  createdAt     DateTime      @default(now())
+  user          User?         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  customer      Customer?     @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([familyId])
+  @@index([userId])
+  @@index([customerId])
+  @@map("refresh_tokens")
+}
+
+model PasswordResetToken {
+  id            String        @id @default(uuid())
+  tokenHash     String        @unique
+  principalType PrincipalType
+  userId        String?
+  customerId    String?
+  expiresAt     DateTime
+  usedAt        DateTime?
+  createdAt     DateTime      @default(now())
+  user          User?         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  customer      Customer?     @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([customerId])
+  @@map("password_reset_tokens")
+}
+
+model AuditLog {
+  id         String   @id @default(uuid())
+  userId     String?
+  userEmail  String?
+  action     String // CREATE | UPDATE | DELETE | STATUS_CHANGE | LOGIN | LOGIN_FAILED | EXPORT | IMPORT ...
+  entityType String
+  entityId   String?
+  method     String?
+  path       String?
+  oldValues  Json?
+  newValues  Json?
+  ipAddress  String?
+  userAgent  String?
+  createdAt  DateTime @default(now())
+  user       User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([entityType, entityId])
+  @@index([userId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// =============================================================
+// 2. CATALOG: CATEGORIES, BRANDS, PRODUCTS
+// =============================================================
+
+model Category {
+  id            String     @id @default(uuid())
+  nameEn        String
+  nameAr        String
+  slug          String     @unique
+  descriptionEn String?
+  descriptionAr String?
+  image         String?
+  icon          String?
+  parentId      String?
+  sortOrder     Int        @default(0)
+  isActive      Boolean    @default(true)
+  deletedAt     DateTime?
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+  parent        Category?  @relation("CategoryHierarchy", fields: [parentId], references: [id], onDelete: SetNull)
+  children      Category[] @relation("CategoryHierarchy")
+  products      Product[]  @relation("ProductCategory")
+  subProducts   Product[]  @relation("ProductSubcategory")
+
+  @@index([parentId])
+  @@index([isActive, sortOrder])
+  @@map("categories")
+}
+
+model Brand {
+  id              String    @id @default(uuid())
+  name            String    @unique
+  slug            String    @unique
+  logo            String?
+  descriptionEn   String?
+  descriptionAr   String?
+  countryOfOrigin String?
+  website         String?
+  isActive        Boolean   @default(true)
+  deletedAt       DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  products        Product[]
+
+  @@map("brands")
+}
+
+enum ProductStatus {
+  ACTIVE
+  DRAFT
+  ARCHIVED
+}
+
+/// Stock rule: when a product has variants, stock is held per variant and
+/// `stockQuantity`/`reservedQuantity` on the product are the maintained sum of
+/// its variants. Otherwise stock is held on the product itself.
+/// Available-to-sell = stockQuantity - reservedQuantity.
+model Product {
+  id                        String                @id @default(uuid())
+  sku                       String                @unique
+  slug                      String                @unique
+  barcode                   String?               @unique
+  nameEn                    String
+  nameAr                    String
+  descriptionEn             String                @default("")
+  descriptionAr             String                @default("")
+  shortDescEn               String?
+  shortDescAr               String?
+  categoryId                String
+  subcategoryId             String?
+  brandId                   String?
+  // ---- Pricing. purchase/selling/discount (and variant additionalPrice) are in `currency`, exactly as entered.
+  // The `…YER` columns hold their YER value: equal to the original for YER products; original × current
+  // SAR rate (half-up, 2 dp) for SAR products, recalculated when the rate changes. They are NULL only for
+  // SAR products while no exchange rate exists; such products are hidden from customers.
+  currency                  Currency              @default(YER)
+  purchasePrice             Decimal               @db.Decimal(12, 2) // weighted-average unit cost
+  sellingPrice              Decimal               @db.Decimal(12, 2)
+  discountPrice             Decimal?              @db.Decimal(12, 2)
+  purchasePriceYER          Decimal?              @db.Decimal(12, 2)
+  sellingPriceYER           Decimal?              @db.Decimal(12, 2)
+  discountPriceYER          Decimal?              @db.Decimal(12, 2)
+  stockQuantity             Int                   @default(0)
+  reservedQuantity          Int                   @default(0)
+  minStockAlert             Int                   @default(5)
+  status                    ProductStatus         @default(DRAFT)
+  isFeatured                Boolean               @default(false)
+  isBestSeller              Boolean               @default(false)
+  isNewArrival              Boolean               @default(false)
+  soldCount                 Int                   @default(0)
+  // ---- Beauty Studio metadata (all optional; null = not set) ----
+  productType               ProductType?
+  texture                   ProductTexture?
+  finish                    ProductFinish?
+  ingredientsEn             String?
+  ingredientsAr             String?
+  howToUseEn                String?
+  howToUseAr                String?
+  applicationInstructionsEn String?
+  applicationInstructionsAr String?
+  isVirtualTryOnEnabled     Boolean               @default(false)
+  virtualTryOnType          VirtualTryOnType?
+  deletedAt                 DateTime?
+  createdAt                 DateTime              @default(now())
+  updatedAt                 DateTime              @updatedAt
+  category                  Category              @relation("ProductCategory", fields: [categoryId], references: [id])
+  subcategory               Category?             @relation("ProductSubcategory", fields: [subcategoryId], references: [id], onDelete: SetNull)
+  brand                     Brand?                @relation(fields: [brandId], references: [id], onDelete: SetNull)
+  images                    ProductImage[]
+  variants                  ProductVariant[]
+  stockMovements            StockMovement[]
+  orderItems                OrderItem[]
+  purchaseOrderItems        PurchaseOrderItem[]
+  wishlistItems             WishlistItem[]
+  cartItems                 CartItem[]
+  priceHistory              ProductPriceHistory[]
+
+  @@index([categoryId])
+  @@index([subcategoryId])
+  @@index([brandId])
+  @@index([status, deletedAt])
+  @@index([isFeatured])
+  @@index([isBestSeller])
+  @@index([isNewArrival])
+  @@index([createdAt])
+  @@index([productType])
+  @@index([currency])
+  @@map("products")
+}
+
+/// Currencies a product price can be entered in. YER is the base currency.
+enum Currency {
+  YER
+  SAR
+}
+
+/// Append-only history of exchange rates to the base currency. The newest row per currency is the
+/// current rate. Changing the rate inserts a row and recalculates SAR product prices in one transaction.
+model ExchangeRate {
+  id                   String   @id @default(uuid())
+  currency             Currency // foreign currency (SAR)
+  rate                 Decimal  @db.Decimal(14, 4) // YER per 1 unit of `currency`
+  previousRate         Decimal? @db.Decimal(14, 4)
+  productsRecalculated Int      @default(0)
+  note                 String?
+  changedById          String?
+  createdAt            DateTime @default(now())
+  changedBy            User?    @relation(fields: [changedById], references: [id], onDelete: SetNull)
+
+  @@index([currency, createdAt])
+  @@map("exchange_rates")
+}
+
+/// Beauty Studio classification of a product.
+enum ProductType {
+  NAIL_POLISH
+  LIPSTICK
+  FACE_POWDER
+  FOUNDATION
+  BLUSH
+  HIGHLIGHTER
+  BRONZER
+  SKINCARE_CREAM
+  SKINCARE_SERUM
+  SKINCARE_GEL
+  SKINCARE_FOAM
+  SKINCARE_CLAY
+  SKINCARE_TONER
+  OTHER
+}
+
+/// Which try-on experience the mobile app opens for a product.
+enum VirtualTryOnType {
+  NAIL
+  LIP
+  FACE
+  SKINCARE
+  NONE
+}
+
+enum ProductTexture {
+  CREAM
+  SERUM
+  GEL
+  FOAM
+  CLAY
+  TONER
+  LIQUID
+  POWDER
+  BALM
+  OIL
+  LOTION
+  STICK
+}
+
+enum ProductFinish {
+  MATTE
+  SATIN
+  CREAM
+  GLOSSY
+  SHEER
+  SHIMMER
+  PEARL
+  GLITTER
+  METALLIC
+  NATURAL
+  DEWY
+  RADIANT
+}
+
+/// Purpose of a product media asset. MAIN and HERO form the product gallery (the legacy
+/// `images` arrays); every other role is only returned through the role-aware `media` fields.
+enum MediaRole {
+  MAIN
+  HERO
+  THUMBNAIL
+  APPLICATION
+  TEXTURE
+  VARIANT
+  TRY_ON_BASE
+  TRY_ON_MASK
+  TRY_ON_OVERLAY
+  TRY_ON_PREVIEW
+}
+
+enum MediaType {
+  IMAGE
+  VIDEO
+}
+
+/// Product media (gallery images, application/texture shots, try-on bases and masks, videos).
+/// Files live in StorageService (local disk or S3); only the URL and storage key are stored here.
+model ProductImage {
+  id         String          @id @default(uuid())
+  productId  String
+  url        String
+  storageKey String?
+  altText    String?
+  sortOrder  Int             @default(0)
+  isPrimary  Boolean         @default(false) // only gallery roles (MAIN, HERO) can be primary
+  role       MediaRole       @default(MAIN)
+  mediaType  MediaType       @default(IMAGE)
+  variantId  String? // set for shade-specific media (role VARIANT, TRY_ON_PREVIEW, ...)
+  createdAt  DateTime        @default(now())
+  product    Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variant    ProductVariant? @relation(fields: [variantId], references: [id], onDelete: Cascade)
+
+  @@index([productId, sortOrder])
+  @@index([productId, role])
+  @@index([variantId])
+  @@map("product_images")
+}
+
+enum VariantType {
+  SIZE
+  COLOR
+  VOLUME
+}
+
+model ProductVariant {
+  id                 String              @id @default(uuid())
+  productId          String
+  sku                String              @unique
+  barcode            String?             @unique
+  titleEn            String
+  titleAr            String
+  type               VariantType         @default(VOLUME)
+  value              String // "50ml", "#FF6B8B", "Large". COLOR variants: the shade hex (exposed as hexColor)
+  additionalPrice    Decimal             @default(0) @db.Decimal(12, 2) // in the product's currency
+  additionalPriceYER Decimal?            @db.Decimal(12, 2) // see Product pricing
+  stockQuantity      Int                 @default(0)
+  reservedQuantity   Int                 @default(0)
+  isActive           Boolean             @default(true)
+  // Beauty Studio shade data. The shade name is titleEn/titleAr and the hex is `value`.
+  shadeCode          String?
+  finish             ProductFinish?
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+  product            Product             @relation(fields: [productId], references: [id], onDelete: Cascade)
+  media              ProductImage[]
+  stockMovements     StockMovement[]
+  orderItems         OrderItem[]
+  cartItems          CartItem[]
+  purchaseOrderItems PurchaseOrderItem[]
+
+  @@index([productId])
+  @@map("product_variants")
+}
+
+enum PriceField {
+  PURCHASE_PRICE
+  SELLING_PRICE
+  DISCOUNT_PRICE
+}
+
+model ProductPriceHistory {
+  id          String     @id @default(uuid())
+  productId   String
+  field       PriceField
+  oldValue    Decimal?   @db.Decimal(12, 2)
+  newValue    Decimal?   @db.Decimal(12, 2)
+  oldCurrency Currency? // currency of oldValue (the product currency before the change)
+  newCurrency Currency? // currency of newValue
+  reason      String?
+  userId      String?
+  createdAt   DateTime   @default(now())
+  product     Product    @relation(fields: [productId], references: [id], onDelete: Cascade)
+  user        User?      @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([productId, createdAt])
+  @@map("product_price_history")
+}
+
+enum SkinTone {
+  LIGHT
+  MEDIUM
+  DEEP
+}
+
+/// Face models for powder / foundation / blush try-on. Image and mask URLs come from
+/// POST /admin/uploads (same convention as banners). Masks are optional until uploaded.
+model FaceModel {
+  id               String   @id @default(uuid())
+  nameEn           String
+  nameAr           String
+  skinTone         SkinTone
+  baseImageUrl     String // frontal face photo
+  faceMaskUrl      String? // full face skin area (foundation / powder)
+  cheekMaskUrl     String? // blush
+  highlightMaskUrl String? // highlighter
+  contourMaskUrl   String? // bronzer / contour
+  isActive         Boolean  @default(true)
+  sortOrder        Int      @default(0)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([isActive, sortOrder])
+  @@map("face_models")
+}
+
+// =============================================================
+// 3. INVENTORY LEDGER
+// =============================================================
+
+enum StockOperationType {
+  INITIAL_STOCK
+  PURCHASE_RECEIPT
+  SALE_DEDUCTION
+  CANCELLATION_RESTOCK
+  RETURN_RESTOCK
+  ADDITION
+  DEDUCTION
+  ADJUSTMENT
+  DAMAGED
+  EXPIRED
+}
+
+/// Immutable ledger. One row per change of on-hand stock for a product or variant.
+model StockMovement {
+  id            String             @id @default(uuid())
+  productId     String
+  variantId     String?
+  quantity      Int // signed: + addition, - deduction
+  previousStock Int
+  newStock      Int
+  operationType StockOperationType
+  reason        String?
+  referenceType String? // ORDER | PURCHASE_ORDER | MANUAL | IMPORT
+  referenceId   String?
+  userId        String?
+  createdAt     DateTime           @default(now())
+  product       Product            @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variant       ProductVariant?    @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  user          User?              @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([productId, createdAt])
+  @@index([variantId])
+  @@index([operationType])
+  @@index([referenceType, referenceId])
+  @@index([createdAt])
+  @@map("stock_movements")
+}
+
+// =============================================================
+// 4. CUSTOMERS, ADDRESSES, CART, WISHLIST, DEVICES
+// =============================================================
+
+enum CustomerStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+model Customer {
+  id                  String               @id @default(uuid())
+  fullName            String
+  phone               String               @unique
+  /// Optional. Phone is the primary identifier. Postgres allows many NULLs under a unique index.
+  email               String?              @unique
+  passwordHash        String
+  avatar              String?
+  city                String?
+  status              CustomerStatus       @default(ACTIVE)
+  totalSpend          Decimal              @default(0) @db.Decimal(12, 2) // sum of delivered (non-returned) order totals
+  orderCount          Int                  @default(0) // non-cancelled orders placed
+  lastOrderAt         DateTime?
+  lastLoginAt         DateTime?
+  deletedAt           DateTime?
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
+  addresses           CustomerAddress[]
+  orders              Order[]
+  couponUsages        CouponUsage[]
+  notifications       Notification[]
+  cartItems           CartItem[]
+  wishlist            WishlistItem[]
+  notes               CustomerNote[]
+  refreshTokens       RefreshToken[]
+  passwordResetTokens PasswordResetToken[]
+  deviceTokens        DeviceToken[]
+
+  @@index([status])
+  @@index([createdAt])
+  @@index([deletedAt])
+  @@map("customers")
+}
+
+model CustomerAddress {
+  id            String    @id @default(uuid())
+  customerId    String
+  title         String    @default("Home")
+  recipientName String
+  phone         String
+  country       String    @default("SA")
+  city          String
+  district      String?
+  street        String
+  buildingNo    String?
+  postalCode    String?
+  notes         String?
+  isDefault     Boolean   @default(false)
+  deletedAt     DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  customer      Customer  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([customerId])
+  @@map("customer_addresses")
+}
+
+model CustomerNote {
+  id         String   @id @default(uuid())
+  customerId String
+  authorId   String?
+  body       String
+  createdAt  DateTime @default(now())
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  author     User?    @relation(fields: [authorId], references: [id], onDelete: SetNull)
+
+  @@index([customerId, createdAt])
+  @@map("customer_notes")
+}
+
+model CartItem {
+  id         String          @id @default(uuid())
+  customerId String
+  productId  String
+  variantId  String?
+  quantity   Int             @default(1)
+  createdAt  DateTime        @default(now())
+  updatedAt  DateTime        @updatedAt
+  customer   Customer        @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  product    Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variant    ProductVariant? @relation(fields: [variantId], references: [id], onDelete: Cascade)
+
+  @@index([customerId])
+  @@map("cart_items")
+}
+
+model WishlistItem {
+  id         String   @id @default(uuid())
+  customerId String
+  productId  String
+  createdAt  DateTime @default(now())
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  product    Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([customerId, productId])
+  @@map("wishlist_items")
+}
+
+enum DevicePlatform {
+  ANDROID
+  IOS
+  WEB
+}
+
+model DeviceToken {
+  id         String         @id @default(uuid())
+  customerId String
+  token      String         @unique
+  platform   DevicePlatform
+  locale     String?        @default("ar")
+  lastSeenAt DateTime       @default(now())
+  createdAt  DateTime       @default(now())
+  customer   Customer       @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([customerId])
+  @@map("device_tokens")
+}
+
+// =============================================================
+// 5. ORDERS & PAYMENTS
+// =============================================================
+
+enum OrderStatus {
+  PENDING
+  CONFIRMED
+  PROCESSING
+  SHIPPED
+  DELIVERED
+  CANCELLED
+  RETURNED
+}
+
+enum PaymentMethod {
+  CASH_ON_DELIVERY
+  CREDIT_CARD
+  APPLE_PAY
+  BANK_TRANSFER
+  TABBY
+  TAMARA
+}
+
+enum PaymentMethodType {
+  BANK_TRANSFER
+  ELECTRONIC_WALLET
+  MONEY_TRANSFER
+  CASH
+  CARD
+  CUSTOM
+}
+
+enum PaymentFeeType {
+  NONE
+  FIXED
+  PERCENTAGE
+}
+
+/// Admin-managed dynamic payment methods (banks, wallets, transfer companies, cash, custom).
+/// Orders and payments keep an immutable JSON snapshot so edits/archival never alter history.
+model PaymentMethodConfig {
+  id                     String              @id @default(uuid())
+  code                   String              @unique
+  type                   PaymentMethodType   @default(CUSTOM)
+  legacyMethod           PaymentMethod?
+  nameEn                 String
+  nameAr                 String
+  providerNameEn         String?
+  providerNameAr         String?
+  descriptionEn          String?
+  descriptionAr          String?
+  instructionsEn         String?
+  instructionsAr         String?
+  logoUrl                String?
+  beneficiaryName        String?
+  accountNumber          String?
+  iban                   String?
+  walletNumber           String?
+  phoneNumber            String?
+  transferDetailsEn      String?
+  transferDetailsAr      String?
+  feeType                PaymentFeeType      @default(NONE)
+  feeValue               Decimal             @default(0) @db.Decimal(12, 2)
+  availableCities        String[]            @default([])
+  allowedDeliveryMethods DeliveryMethod[]    @default([])
+  minOrderAmount         Decimal?            @db.Decimal(12, 2)
+  maxOrderAmount         Decimal?            @db.Decimal(12, 2)
+  requiresTransferProof  Boolean             @default(false)
+  autoMarkPaidOnDelivery Boolean             @default(false)
+  isActive               Boolean             @default(true)
+  sortOrder              Int                 @default(0)
+  deletedAt              DateTime?
+  createdAt              DateTime            @default(now())
+  updatedAt              DateTime            @updatedAt
+  orders                 Order[]
+  payments               Payment[]
+
+  @@index([isActive, deletedAt, sortOrder])
+  @@index([type])
+  @@index([legacyMethod])
+  @@index([deletedAt])
+  @@map("payment_methods")
+}
+
+enum PaymentStatus {
+  UNPAID
+  PENDING
+  PAID
+  PARTIALLY_REFUNDED
+  REFUNDED
+  FAILED
+}
+
+enum StockState {
+  RESERVED // stock reserved, not yet deducted (PENDING)
+  DEDUCTED // stock deducted from on-hand (CONFIRMED and later)
+  RELEASED // reservation released / restocked (CANCELLED, RETURNED)
+}
+
+enum DeliveryMethod {
+  HOME_DELIVERY
+  PICKUP_POINT
+  CUSTOM_LOCATION
+}
+
+model DeliverySettings {
+  id            String         @id @default(uuid())
+  method        DeliveryMethod @unique
+  nameEn        String
+  nameAr        String
+  descriptionEn String?
+  descriptionAr String?
+  fee           Decimal        @default(0) @db.Decimal(12, 2)
+  isEnabled     Boolean        @default(true)
+  sortOrder     Int            @default(0)
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  @@index([isEnabled, sortOrder])
+  @@map("delivery_settings")
+}
+
+model PickupPoint {
+  id            String    @id @default(uuid())
+  nameEn        String
+  nameAr        String
+  descriptionEn String?
+  descriptionAr String?
+  city          String
+  area          String
+  fullAddress   String
+  latitude      Float?
+  longitude     Float?
+  contactPhone  String
+  fee           Decimal?  @db.Decimal(12, 2) // optional per-point fee in YER; null falls back to PICKUP_POINT DeliverySettings.fee
+  isActive      Boolean   @default(true)
+  sortOrder     Int       @default(0)
+  deletedAt     DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  orders        Order[]
+
+  @@index([isActive, deletedAt, city, area])
+  @@index([sortOrder])
+  @@map("pickup_points")
+}
+
+model Order {
+  id                     String               @id @default(uuid())
+  orderNumber            String               @unique
+  customerId             String
+  status                 OrderStatus          @default(PENDING)
+  stockState             StockState           @default(RESERVED)
+  deliveryMethod         DeliveryMethod       @default(HOME_DELIVERY)
+  pickupPointId          String?
+  subtotal               Decimal              @db.Decimal(12, 2)
+  discountAmount         Decimal              @default(0) @db.Decimal(12, 2)
+  shippingFee            Decimal              @default(0) @db.Decimal(12, 2)
+  deliveryFeeSnapshot    Decimal              @default(0) @db.Decimal(12, 2)
+  taxAmount              Decimal              @default(0) @db.Decimal(12, 2)
+  totalAmount            Decimal              @db.Decimal(12, 2)
+  paidAmount             Decimal              @default(0) @db.Decimal(12, 2)
+  refundedAmount         Decimal              @default(0) @db.Decimal(12, 2)
+  currency               String               @default("YER") // orders placed before dual currency are "SAR"
+  exchangeRate           Decimal?             @db.Decimal(14, 4) // SAR→YER rate in effect when placed (audit only)
+  couponCode             String?
+  paymentMethod          PaymentMethod        @default(CASH_ON_DELIVERY)
+  paymentMethodId        String?
+  paymentFeeSnapshot     Decimal              @default(0) @db.Decimal(12, 2)
+  paymentMethodSnapshot  Json? // immutable snapshot of the selected payment method at order creation
+  paymentStatus          PaymentStatus        @default(UNPAID)
+  shippingAddress        Json // snapshot of the delivery address/details at time of purchase
+  deliveryMethodSnapshot Json? // snapshot of delivery method metadata & fee source at time of purchase
+  customerNotes          String?
+  adminNotes             String?
+  trackingNumber         String?
+  cancellationReason     String?
+  placedAt               DateTime             @default(now())
+  confirmedAt            DateTime?
+  shippedAt              DateTime?
+  deliveredAt            DateTime?
+  cancelledAt            DateTime?
+  returnedAt             DateTime?
+  updatedAt              DateTime             @updatedAt
+  customer               Customer             @relation(fields: [customerId], references: [id])
+  pickupPoint            PickupPoint?         @relation(fields: [pickupPointId], references: [id], onDelete: SetNull)
+  paymentMethodConfig    PaymentMethodConfig? @relation(fields: [paymentMethodId], references: [id], onDelete: SetNull)
+  items                  OrderItem[]
+  payments               Payment[]
+  couponUsage            CouponUsage?
+  statusHistory          OrderStatusHistory[]
+
+  @@index([customerId, placedAt])
+  @@index([status])
+  @@index([paymentStatus])
+  @@index([paymentMethodId])
+  @@index([deliveryMethod])
+  @@index([pickupPointId])
+  @@index([placedAt])
+  @@index([deliveredAt])
+  @@map("orders")
+}
+
+model OrderItem {
+  id                String          @id @default(uuid())
+  orderId           String
+  productId         String
+  variantId         String?
+  productNameEn     String
+  productNameAr     String
+  variantTitle      String?
+  sku               String
+  imageUrl          String?
+  unitPrice         Decimal         @db.Decimal(12, 2) // selling price at purchase time (order currency)
+  costPrice         Decimal         @db.Decimal(12, 2) // unit cost (COGS) at purchase time (order currency)
+  quantity          Int
+  totalPrice        Decimal         @db.Decimal(12, 2)
+  originalUnitPrice Decimal?        @db.Decimal(12, 2) // unit price as entered on the product (audit only)
+  originalCurrency  Currency? // currency of originalUnitPrice
+  order             Order           @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product           Product         @relation(fields: [productId], references: [id])
+  variant           ProductVariant? @relation(fields: [variantId], references: [id])
+
+  @@index([orderId])
+  @@index([productId])
+  @@map("order_items")
+}
+
+enum ActorType {
+  ADMIN
+  CUSTOMER
+  SYSTEM
+}
+
+model OrderStatusHistory {
+  id          String       @id @default(uuid())
+  orderId     String
+  fromStatus  OrderStatus?
+  toStatus    OrderStatus
+  note        String?
+  actorType   ActorType    @default(SYSTEM)
+  changedById String?
+  createdAt   DateTime     @default(now())
+  order       Order        @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  changedBy   User?        @relation(fields: [changedById], references: [id], onDelete: SetNull)
+
+  @@index([orderId, createdAt])
+  @@map("order_status_history")
+}
+
+enum PaymentTransactionType {
+  CHARGE
+  REFUND
+}
+
+enum PaymentTransactionStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+}
+
+model Payment {
+  id                    String                   @id @default(uuid())
+  orderId               String
+  type                  PaymentTransactionType   @default(CHARGE)
+  method                PaymentMethod
+  paymentMethodId       String?
+  paymentMethodSnapshot Json? // immutable snapshot of payment method at transaction creation
+  status                PaymentTransactionStatus @default(SUCCEEDED)
+  amount                Decimal                  @db.Decimal(12, 2)
+  currency              String                   @default("YER")
+  transactionRef        String?                  @unique
+  gateway               String?
+  notes                 String?
+  recordedById          String?
+  processedAt           DateTime                 @default(now())
+  createdAt             DateTime                 @default(now())
+  order                 Order                    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  paymentMethodConfig   PaymentMethodConfig?     @relation(fields: [paymentMethodId], references: [id], onDelete: SetNull)
+  recordedBy            User?                    @relation(fields: [recordedById], references: [id], onDelete: SetNull)
+
+  @@index([orderId])
+  @@index([paymentMethodId])
+  @@index([processedAt])
+  @@map("payments")
+}
+
+// =============================================================
+// 6. COUPONS
+// =============================================================
+
+enum DiscountType {
+  PERCENTAGE
+  FIXED
+}
+
+model Coupon {
+  id               String        @id @default(uuid())
+  code             String        @unique // stored upper-case
+  descriptionEn    String?
+  descriptionAr    String?
+  discountType     DiscountType  @default(PERCENTAGE)
+  discountValue    Decimal       @db.Decimal(12, 2)
+  minOrderAmount   Decimal       @default(0) @db.Decimal(12, 2)
+  maxDiscount      Decimal?      @db.Decimal(12, 2)
+  usageLimit       Int?
+  usedCount        Int           @default(0)
+  perCustomerLimit Int?          @default(1)
+  startDate        DateTime
+  endDate          DateTime
+  isActive         Boolean       @default(true)
+  deletedAt        DateTime?
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+  usages           CouponUsage[]
+  campaigns        Campaign[]
+
+  @@index([isActive, startDate, endDate])
+  @@map("coupons")
+}
+
+model CouponUsage {
+  id             String   @id @default(uuid())
+  couponId       String
+  customerId     String
+  orderId        String   @unique
+  discountAmount Decimal  @db.Decimal(12, 2)
+  usedAt         DateTime @default(now())
+  coupon         Coupon   @relation(fields: [couponId], references: [id], onDelete: Cascade)
+  customer       Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  order          Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([couponId, customerId])
+  @@map("coupon_usages")
+}
+
+// =============================================================
+// 7. SUPPLIERS, PURCHASE ORDERS, SUPPLIER PAYMENTS
+// =============================================================
+
+model Supplier {
+  id             String            @id @default(uuid())
+  name           String
+  companyName    String?
+  contactPerson  String?
+  phone          String?
+  email          String?
+  address        String?
+  city           String?
+  country        String?
+  taxNumber      String?
+  notes          String?
+  isActive       Boolean           @default(true)
+  deletedAt      DateTime?
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+  purchaseOrders PurchaseOrder[]
+  payments       SupplierPayment[]
+
+  @@index([name])
+  @@map("suppliers")
+}
+
+enum PurchaseOrderStatus {
+  DRAFT
+  ORDERED
+  PARTIALLY_RECEIVED
+  RECEIVED
+  CANCELLED
+}
+
+model PurchaseOrder {
+  id               String              @id @default(uuid())
+  poNumber         String              @unique
+  supplierId       String
+  status           PurchaseOrderStatus @default(DRAFT)
+  subtotal         Decimal             @default(0) @db.Decimal(12, 2)
+  shippingCost     Decimal             @default(0) @db.Decimal(12, 2)
+  taxAmount        Decimal             @default(0) @db.Decimal(12, 2)
+  totalAmount      Decimal             @default(0) @db.Decimal(12, 2)
+  receivedAmount   Decimal             @default(0) @db.Decimal(12, 2) // value of goods received (creates payable)
+  notes            String?
+  expectedDelivery DateTime?
+  orderedAt        DateTime?
+  receivedAt       DateTime?
+  cancelledAt      DateTime?
+  createdById      String?
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+  supplier         Supplier            @relation(fields: [supplierId], references: [id])
+  createdBy        User?               @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  items            PurchaseOrderItem[]
+  payments         SupplierPayment[]
+
+  @@index([supplierId])
+  @@index([status])
+  @@map("purchase_orders")
+}
+
+model PurchaseOrderItem {
+  id               String          @id @default(uuid())
+  purchaseOrderId  String
+  productId        String
+  variantId        String?
+  quantityOrdered  Int
+  quantityReceived Int             @default(0)
+  unitCost         Decimal         @db.Decimal(12, 2)
+  totalCost        Decimal         @db.Decimal(12, 2)
+  purchaseOrder    PurchaseOrder   @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  product          Product         @relation(fields: [productId], references: [id])
+  variant          ProductVariant? @relation(fields: [variantId], references: [id])
+
+  @@index([purchaseOrderId])
+  @@index([productId])
+  @@map("purchase_order_items")
+}
+
+enum SettlementMethod {
+  CASH
+  BANK_TRANSFER
+  CARD
+  CHEQUE
+  OTHER
+}
+
+/// Payments made to suppliers settle accounts payable. They are NOT expenses:
+/// inventory cost is recognised through COGS when goods are sold.
+model SupplierPayment {
+  id              String           @id @default(uuid())
+  supplierId      String
+  purchaseOrderId String?
+  amount          Decimal          @db.Decimal(12, 2)
+  method          SettlementMethod @default(BANK_TRANSFER)
+  reference       String?
+  notes           String?
+  paidAt          DateTime         @default(now())
+  recordedById    String?
+  createdAt       DateTime         @default(now())
+  supplier        Supplier         @relation(fields: [supplierId], references: [id])
+  purchaseOrder   PurchaseOrder?   @relation(fields: [purchaseOrderId], references: [id], onDelete: SetNull)
+  recordedBy      User?            @relation(fields: [recordedById], references: [id], onDelete: SetNull)
+
+  @@index([supplierId, paidAt])
+  @@map("supplier_payments")
+}
+
+// =============================================================
+// 8. EXPENSES
+// =============================================================
+
+model ExpenseCategory {
+  id             String    @id @default(uuid())
+  code           String    @unique
+  nameEn         String
+  nameAr         String
+  /// When true (e.g. PURCHASES of resale stock), expenses in this category are
+  /// excluded from operating expenses in P&L to avoid double counting with COGS.
+  excludeFromPnl Boolean   @default(false)
+  isActive       Boolean   @default(true)
+  sortOrder      Int       @default(0)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  expenses       Expense[]
+
+  @@map("expense_categories")
+}
+
+model Expense {
+  id            String           @id @default(uuid())
+  categoryId    String
+  title         String
+  description   String?
+  vendor        String?
+  reference     String?
+  amount        Decimal          @db.Decimal(12, 2)
+  receiptUrl    String?
+  paymentMethod SettlementMethod @default(BANK_TRANSFER)
+  expenseDate   DateTime
+  recordedById  String?
+  deletedAt     DateTime?
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+  category      ExpenseCategory  @relation(fields: [categoryId], references: [id])
+  recordedBy    User?            @relation(fields: [recordedById], references: [id], onDelete: SetNull)
+
+  @@index([categoryId])
+  @@index([expenseDate])
+  @@index([deletedAt])
+  @@map("expenses")
+}
+
+// =============================================================
+// 9. APP CONTENT (Flutter), NOTIFICATIONS
+// =============================================================
+
+enum BannerActionType {
+  NONE
+  CATEGORY
+  PRODUCT
+  BRAND
+  URL
+}
+
+enum BannerPlacement {
+  HOME_HERO
+  HOME_SECONDARY
+  CATEGORY_TOP
+}
+
+model Banner {
+  id          String           @id @default(uuid())
+  titleEn     String
+  titleAr     String
+  subtitleEn  String?
+  subtitleAr  String?
+  imageUrl    String
+  imageUrlAr  String? // optional RTL artwork
+  placement   BannerPlacement  @default(HOME_HERO)
+  actionType  BannerActionType @default(NONE)
+  actionValue String?
+  sortOrder   Int              @default(0)
+  isActive    Boolean          @default(true)
+  startsAt    DateTime?
+  endsAt      DateTime?
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  @@index([placement, isActive, sortOrder])
+  @@map("banners")
+}
+
+enum HomeSectionType {
+  BANNER_CAROUSEL
+  CATEGORIES
+  FEATURED_PRODUCTS
+  BEST_SELLERS
+  NEW_ARRIVALS
+  PRODUCT_COLLECTION
+  PROMO_BANNER
+  BRANDS
+}
+
+/// Ordered list of blocks that make up the Flutter home screen.
+/// `config` holds type-specific options, e.g. { limit, productIds[], categoryId, bannerPlacement }.
+model HomeSection {
+  id        String          @id @default(uuid())
+  type      HomeSectionType
+  titleEn   String?
+  titleAr   String?
+  config    Json            @default("{}")
+  sortOrder Int             @default(0)
+  isActive  Boolean         @default(true)
+  createdAt DateTime        @default(now())
+  updatedAt DateTime        @updatedAt
+
+  @@index([isActive, sortOrder])
+  @@map("home_sections")
+}
+
+enum CampaignStatus {
+  DRAFT
+  SCHEDULED
+  ACTIVE
+  ENDED
+}
+
+model Campaign {
+  id            String    @id @default(uuid())
+  nameEn        String
+  nameAr        String
+  descriptionEn String?
+  descriptionAr String?
+  imageUrl      String?
+  couponId      String?
+  startsAt      DateTime
+  endsAt        DateTime
+  isActive      Boolean   @default(true)
+  pushTitleEn   String?
+  pushTitleAr   String?
+  pushBodyEn    String?
+  pushBodyAr    String?
+  pushSentAt    DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  coupon        Coupon?   @relation(fields: [couponId], references: [id], onDelete: SetNull)
+
+  @@index([isActive, startsAt, endsAt])
+  @@map("campaigns")
+}
+
+model Faq {
+  id         String   @id @default(uuid())
+  questionEn String
+  questionAr String
+  answerEn   String
+  answerAr   String
+  sortOrder  Int      @default(0)
+  isActive   Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([isActive, sortOrder])
+  @@map("faqs")
+}
+
+/// Key/value JSON settings. Known keys: STORE, CONTACT_INFO, SOCIAL_LINKS, TERMS, PRIVACY_POLICY.
+model AppSetting {
+  id          String   @id @default(uuid())
+  key         String   @unique
+  value       Json
+  isPublic    Boolean  @default(true) // exposed through GET /app/settings
+  description String?
+  updatedAt   DateTime @updatedAt
+  createdAt   DateTime @default(now())
+
+  @@map("app_settings")
+}
+
+enum NotificationAudience {
+  ADMIN
+  CUSTOMER
+}
+
+enum NotificationType {
+  NEW_ORDER
+  ORDER_STATUS
+  LOW_STOCK
+  OUT_OF_STOCK
+  NEW_CUSTOMER
+  PROMOTION
+  SYSTEM
+}
+
+/// ADMIN notifications form a shared staff inbox (customerId = null).
+/// CUSTOMER notifications belong to one customer and may be pushed via FCM.
+model Notification {
+  id         String               @id @default(uuid())
+  audience   NotificationAudience
+  customerId String?
+  type       NotificationType
+  titleEn    String
+  titleAr    String
+  bodyEn     String
+  bodyAr     String
+  data       Json?
+  readAt     DateTime?
+  pushedAt   DateTime?
+  createdAt  DateTime             @default(now())
+  customer   Customer?            @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([audience, readAt])
+  @@index([customerId, createdAt])
+  @@index([createdAt])
+  @@map("notifications")
+}
+
+/// Persistent binary upload store used automatically in read-only serverless runtimes (e.g. Vercel)
+/// when S3 object storage is not configured, served at GET /uploads/:folder/:period/:filename.
+model StoredUpload {
+  id        String   @id @default(uuid())
+  key       String   @unique
+  mimeType  String
+  size      Int
+  data      Bytes
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@map("stored_uploads")
+}

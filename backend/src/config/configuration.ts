@@ -1,0 +1,276 @@
+import { inferS3BucketFromPublicUrl, resolvePublicUrl, resolveS3PublicUrl } from '../common/utils/media-url';
+
+/**
+ * Typed application configuration. Values come exclusively from environment
+ * variables (see .env.example); secrets are never hard-coded.
+ */
+export interface AppConfig {
+  nodeEnv: string;
+  port: number;
+  publicUrl: string;
+  corsOrigins: string[];
+  jwt: {
+    accessSecret: string;
+    accessTtl: string;
+    refreshTtlDays: number;
+  };
+  bcryptRounds: number;
+  redisUrl?: string;
+  storage: {
+    driver: 'local' | 's3' | 'database';
+    localDir: string;
+    maxFileSizeMb: number;
+    s3: {
+      bucket?: string;
+      region?: string;
+      endpoint?: string;
+      accessKeyId?: string;
+      secretAccessKey?: string;
+      publicUrl?: string;
+      forcePathStyle: boolean;
+    };
+  };
+  mail: {
+    host?: string;
+    port: number;
+    secure: boolean;
+    user?: string;
+    pass?: string;
+    from: string;
+    resetUrl: string;
+  };
+  firebase: {
+    serviceAccount?: string;
+  };
+  swaggerEnabled: boolean;
+  ai: AiConfig;
+}
+
+/** Google Gemini API configuration. Server-side only: never returned by any API. */
+export interface GeminiAiConfig {
+  enabled: boolean;
+  apiKey: string;
+  project?: string;
+  projectNumber?: string;
+  model: string;
+  maxTokens: number;
+  timeoutMs: number;
+  /** Gemini REST API base; only overridden for Vertex Express / tests. */
+  baseUrl: string;
+}
+
+/** AI Beauty Assistant (Gemini + Cloudflare Workers AI). Server-side only: never returned by any API. */
+export interface AiConfig {
+  enabled: boolean;
+  fallback: boolean;
+  accountId: string;
+  apiToken: string;
+  model: string;
+  maxTokens: number;
+  timeoutMs: number;
+  /** Cloudflare REST API base; only overridden in tests. */
+  baseUrl: string;
+  rateLimitPerMinute: number;
+  rateLimitPerDay: number;
+  gemini: GeminiAiConfig;
+}
+
+const REQUIRED = ['DATABASE_URL', 'JWT_ACCESS_SECRET'] as const;
+
+/** Numeric env vars of the AI assistant: [name, min, max]. Unset or empty means "use the default". */
+const AI_INT_RANGES: [string, number, number][] = [
+  ['CLOUDFLARE_AI_MAX_TOKENS', 50, 4096],
+  ['CLOUDFLARE_AI_TIMEOUT_MS', 1_000, 120_000],
+  ['GEMINI_AI_MAX_TOKENS', 50, 8192],
+  ['GEMINI_AI_TIMEOUT_MS', 1_000, 120_000],
+  ['AI_ASSISTANT_RATE_LIMIT_PER_MINUTE', 1, 1_000],
+  ['AI_ASSISTANT_RATE_LIMIT_PER_DAY', 1, 100_000],
+];
+
+export function validateEnv(env: Record<string, unknown>): Record<string, unknown> {
+  const missing = REQUIRED.filter((k) => !env[k] || String(env[k]).trim() === '');
+  if (missing.length) {
+    throw new Error(`Missing required environment variables: ${missing.join(', ')}`);
+  }
+  const secret = String(env.JWT_ACCESS_SECRET);
+  if (env.NODE_ENV === 'production' && secret.length < 32) {
+    throw new Error('JWT_ACCESS_SECRET must be at least 32 characters in production');
+  }
+  validateAiEnv(env);
+  return env;
+}
+
+/** Fails startup on a broken AI assistant configuration. Error messages never include secret values. */
+export function validateAiEnv(env: Record<string, unknown>): void {
+  const str = (k: string) => (env[k] === undefined || env[k] === null ? '' : String(env[k]).trim());
+  for (const [key, min, max] of AI_INT_RANGES) {
+    const raw = str(key);
+    if (!raw) continue;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < min || n > max) throw new Error(`${key} must be an integer between ${min} and ${max}`);
+  }
+  const validateFlag = (key: string): boolean => {
+    const raw = str(key).toLowerCase();
+    if (raw && !['1', 'true', 'yes', 'on', '0', 'false', 'no', 'off'].includes(raw)) {
+      throw new Error(`${key} must be true or false`);
+    }
+    return bool(raw, false);
+  };
+
+  if (validateFlag('CLOUDFLARE_AI_ENABLED')) {
+    const missingAi = ['CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_AI_MODEL'].filter((k) => !str(k));
+    if (missingAi.length) {
+      throw new Error(`CLOUDFLARE_AI_ENABLED=true requires ${missingAi.join(', ')} (or set CLOUDFLARE_AI_ENABLED=false)`);
+    }
+    if (!/^[0-9a-f]{32}$/i.test(str('CLOUDFLARE_ACCOUNT_ID'))) {
+      throw new Error('CLOUDFLARE_ACCOUNT_ID must be the 32-character hexadecimal Cloudflare account id');
+    }
+    if (/\s/.test(str('CLOUDFLARE_API_TOKEN'))) throw new Error('CLOUDFLARE_API_TOKEN must not contain whitespace');
+    if (!/^@[\w.-]+\/[\w.-]+\/[\w.:-]+$/.test(str('CLOUDFLARE_AI_MODEL'))) {
+      throw new Error('CLOUDFLARE_AI_MODEL must be a Workers AI model name such as @cf/meta/llama-4-scout-17b-16e-instruct');
+    }
+  }
+
+  if (validateFlag('GEMINI_AI_ENABLED')) {
+    const apiKey = str('GEMINI_API_KEY') || str('GOOGLE_API_KEY');
+    if (!apiKey) {
+      throw new Error('GEMINI_AI_ENABLED=true requires GEMINI_API_KEY (or set GEMINI_AI_ENABLED=false)');
+    }
+    if (/\s/.test(apiKey)) throw new Error('GEMINI_API_KEY must not contain whitespace');
+    const model = str('GEMINI_AI_MODEL');
+    if (model && !/^(?:models\/)?[a-z0-9][a-z0-9._-]+$/i.test(model)) {
+      throw new Error('GEMINI_AI_MODEL must be a Gemini model identifier such as gemini-flash-lite-latest');
+    }
+    const projectNum = str('GEMINI_PROJECT_NUMBER') || str('GOOGLE_CLOUD_PROJECT_NUMBER');
+    if (projectNum && !/^\d+$/.test(projectNum)) {
+      throw new Error('GEMINI_PROJECT_NUMBER must be numeric');
+    }
+  }
+}
+
+function bool(v: string | undefined, def: boolean): boolean {
+  return v === undefined || v === '' ? def : ['1', 'true', 'yes', 'on'].includes(v.toLowerCase());
+}
+
+const int = (v: string | undefined, def: number) => (v && v.trim() ? parseInt(v, 10) : def);
+
+function cleanEnv(v: string | undefined): string | undefined {
+  if (!v) return undefined;
+  let trimmed = v.trim();
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  return trimmed || undefined;
+}
+
+export default (): AppConfig => {
+  const e = process.env;
+  const port = parseInt(e.PORT ?? '4000', 10);
+  const s3Endpoint =
+    (cleanEnv(e.S3_ENDPOINT) || cleanEnv(e.AWS_ENDPOINT_URL_S3) || cleanEnv(e.AWS_ENDPOINT_URL))?.replace(/\/$/, '') || undefined;
+  const s3PublicInput = cleanEnv(e.S3_PUBLIC_URL);
+  const s3Bucket =
+    cleanEnv(e.S3_BUCKET) ||
+    cleanEnv(e.AWS_S3_BUCKET) ||
+    cleanEnv(e.S3_BUCKET_NAME) ||
+    cleanEnv(e.AWS_S3_BUCKET_NAME) ||
+    cleanEnv(e.STORAGE_BUCKET) ||
+    cleanEnv(e.NEON_STORAGE_BUCKET) ||
+    inferS3BucketFromPublicUrl(s3PublicInput, s3Endpoint) ||
+    undefined;
+  const s3AccessKeyId = cleanEnv(e.S3_ACCESS_KEY_ID) || cleanEnv(e.AWS_ACCESS_KEY_ID);
+  const s3SecretAccessKey = cleanEnv(e.S3_SECRET_ACCESS_KEY) || cleanEnv(e.AWS_SECRET_ACCESS_KEY);
+  const s3ForcePathStyle = bool(cleanEnv(e.S3_FORCE_PATH_STYLE), true);
+  const s3PublicUrl = resolveS3PublicUrl({
+    bucket: s3Bucket,
+    endpoint: s3Endpoint,
+    publicUrl: s3PublicInput,
+    forcePathStyle: s3ForcePathStyle,
+  });
+  const storageDriverRaw = cleanEnv(e.STORAGE_DRIVER)?.toLowerCase();
+  const hasS3Config = Boolean(s3AccessKeyId && s3SecretAccessKey && (s3Bucket || s3Endpoint));
+  const isServerless = Boolean(e.VERCEL || e.VERCEL_ENV || e.AWS_LAMBDA_FUNCTION_NAME);
+  const driver: 'local' | 's3' | 'database' =
+    storageDriverRaw === 's3'
+      ? 's3'
+      : storageDriverRaw === 'database'
+        ? 'database'
+        : hasS3Config
+          ? 's3'
+          : isServerless
+            ? 'database'
+            : 'local';
+
+  const geminiProjectRaw = (e.GEMINI_PROJECT || e.GOOGLE_CLOUD_PROJECT)?.trim() || undefined;
+  const geminiProjectNumber =
+    (e.GEMINI_PROJECT_NUMBER || e.GOOGLE_CLOUD_PROJECT_NUMBER)?.trim() ||
+    geminiProjectRaw?.match(/^projects\/(\d+)$/)?.[1] ||
+    undefined;
+  const geminiProject = geminiProjectRaw || (geminiProjectNumber ? `projects/${geminiProjectNumber}` : undefined);
+
+  return {
+    nodeEnv: e.NODE_ENV ?? 'development',
+    port,
+    publicUrl: resolvePublicUrl(e, port),
+    corsOrigins: (e.CORS_ORIGIN ?? 'http://localhost:3001')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+    jwt: {
+      accessSecret: e.JWT_ACCESS_SECRET ?? '',
+      accessTtl: e.JWT_ACCESS_TTL ?? '15m',
+      refreshTtlDays: parseInt(e.JWT_REFRESH_TTL_DAYS ?? '30', 10),
+    },
+    bcryptRounds: parseInt(e.BCRYPT_ROUNDS ?? '12', 10),
+    redisUrl: e.REDIS_URL || undefined,
+    storage: {
+      driver,
+      localDir: e.UPLOAD_DIR ?? 'uploads',
+      maxFileSizeMb: parseInt(e.UPLOAD_MAX_MB ?? '5', 10),
+      s3: {
+        bucket: s3Bucket,
+        region: cleanEnv(e.S3_REGION) || cleanEnv(e.AWS_REGION) || 'auto',
+        endpoint: s3Endpoint,
+        accessKeyId: s3AccessKeyId,
+        secretAccessKey: s3SecretAccessKey,
+        publicUrl: s3PublicUrl,
+        forcePathStyle: s3ForcePathStyle,
+      },
+    },
+    mail: {
+      host: e.SMTP_HOST || undefined,
+      port: parseInt(e.SMTP_PORT ?? '587', 10),
+      secure: bool(e.SMTP_SECURE, false),
+      user: e.SMTP_USER,
+      pass: e.SMTP_PASS,
+      from: e.MAIL_FROM ?? 'SHELY <no-reply@shely.com>',
+      resetUrl: e.PASSWORD_RESET_URL ?? 'shely://reset-password',
+    },
+    firebase: {
+      serviceAccount: e.FIREBASE_SERVICE_ACCOUNT || undefined,
+    },
+    swaggerEnabled: bool(e.SWAGGER_ENABLED, true),
+    ai: {
+      enabled: bool(e.CLOUDFLARE_AI_ENABLED, false),
+      fallback: bool(e.CLOUDFLARE_AI_FALLBACK, e.NODE_ENV !== 'test'),
+      accountId: (e.CLOUDFLARE_ACCOUNT_ID ?? '').trim(),
+      apiToken: (e.CLOUDFLARE_API_TOKEN ?? '').trim(),
+      model: (e.CLOUDFLARE_AI_MODEL ?? '').trim(),
+      maxTokens: int(e.CLOUDFLARE_AI_MAX_TOKENS, 700),
+      timeoutMs: int(e.CLOUDFLARE_AI_TIMEOUT_MS, 30_000),
+      baseUrl: 'https://api.cloudflare.com/client/v4',
+      rateLimitPerMinute: int(e.AI_ASSISTANT_RATE_LIMIT_PER_MINUTE, 6),
+      rateLimitPerDay: int(e.AI_ASSISTANT_RATE_LIMIT_PER_DAY, 60),
+      gemini: {
+        enabled: bool(e.GEMINI_AI_ENABLED, false),
+        apiKey: (e.GEMINI_API_KEY || e.GOOGLE_API_KEY || '').trim(),
+        project: geminiProject,
+        projectNumber: geminiProjectNumber,
+        model: (e.GEMINI_AI_MODEL || 'gemini-flash-lite-latest').trim().replace(/^models\//, ''),
+        maxTokens: int(e.GEMINI_AI_MAX_TOKENS, int(e.CLOUDFLARE_AI_MAX_TOKENS, 1024)),
+        timeoutMs: int(e.GEMINI_AI_TIMEOUT_MS, int(e.CLOUDFLARE_AI_TIMEOUT_MS, 30_000)),
+        baseUrl: (e.GEMINI_AI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta').trim().replace(/\/$/, ''),
+      },
+    },
+  };
+};
