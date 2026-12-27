@@ -30,6 +30,7 @@ import { WhatsAppCommerceToolsService, type ToolExecutionContext } from './whats
 import { WhatsAppCustomerService } from './whatsapp-customer.service';
 import { WholesaleQualificationService } from './wholesale-qualification.service';
 import {
+  isValidMetaPayloadShape,
   parseWebhookEvents,
   verifyMetaSignature,
   type MetaWebhookPayload,
@@ -77,6 +78,11 @@ export class WhatsAppService implements OnModuleInit {
     return this.config.get<AppConfig['whatsapp']>('whatsapp')!;
   }
 
+  private canAutoReply(): boolean {
+    const s = this.settings;
+    return Boolean(s?.enabled && s?.autoReplyEnabled);
+  }
+
   private shouldUseQueue(): boolean {
     const mode = this.settings?.processingMode ?? 'auto';
     if (mode === 'inline') return false;
@@ -97,17 +103,33 @@ export class WhatsAppService implements OnModuleInit {
 
   async handleWebhook(rawBody: Buffer | undefined, signatureHeader: string | undefined, payload: MetaWebhookPayload) {
     const s = this.settings;
-    if (s.enabled || s.appSecret) {
-      const valid = verifyMetaSignature(rawBody, signatureHeader, s.appSecret);
-      if (!valid) {
-        throw new UnauthorizedException('Invalid WhatsApp webhook signature');
-      }
+    if (!verifyMetaSignature(rawBody, signatureHeader, s.appSecret)) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'whatsapp.webhook.signature_rejected',
+          reason: s.appSecret ? 'invalid_signature' : 'missing_app_secret',
+          hasSignatureHeader: Boolean(signatureHeader),
+          hasRawBody: Boolean(rawBody?.length),
+        }),
+      );
+      throw new UnauthorizedException('Invalid WhatsApp webhook signature');
+    }
+
+    if (!isValidMetaPayloadShape(payload)) {
+      this.logger.warn(
+        JSON.stringify({
+          event: 'whatsapp.webhook.malformed_payload',
+          payloadType: Array.isArray(payload) ? 'array' : typeof payload,
+        }),
+      );
+      throw new BadRequestException('Invalid WhatsApp webhook payload');
     }
 
     const events = parseWebhookEvents(payload);
     let accepted = 0;
     let duplicates = 0;
     let statusesUpdated = 0;
+    let messagesReceived = 0;
 
     for (const ev of events) {
       let persisted: { id: string } | null = null;
@@ -126,6 +148,13 @@ export class WhatsAppService implements OnModuleInit {
       } catch (err) {
         if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
           duplicates++;
+          this.logger.log(
+            JSON.stringify({
+              event: 'whatsapp.webhook.duplicate_ignored',
+              kind: ev.kind,
+              externalMessageId: ev.externalMessageId,
+            }),
+          );
           continue;
         }
         throw err;
@@ -138,6 +167,7 @@ export class WhatsAppService implements OnModuleInit {
         continue;
       }
 
+      messagesReceived++;
       if (this.shouldUseQueue()) {
         await this.queue.add(WHATSAPP_INBOUND_JOB, { eventId: persisted.id });
       } else {
@@ -145,9 +175,22 @@ export class WhatsAppService implements OnModuleInit {
       }
     }
 
+    const receiveOnly = !this.canAutoReply();
+    this.logger.log(
+      JSON.stringify({
+        event: 'whatsapp.webhook.processed',
+        accepted,
+        duplicates,
+        statusesUpdated,
+        messagesReceived,
+        receiveOnly,
+      }),
+    );
+
     return {
       received: true,
       ...(s.sandboxMode ? { mode: 'TEST_MODE', sandboxMode: true } : {}),
+      ...(receiveOnly ? { receiveOnly: true } : {}),
       accepted,
       duplicates,
       statusesUpdated,
@@ -156,7 +199,7 @@ export class WhatsAppService implements OnModuleInit {
 
   private async processStatusEvent(eventId: string, ev: NormalizedStatusEvent) {
     try {
-      await this.waCustomers.applyStatusUpdate({
+      const updated = await this.waCustomers.applyStatusUpdate({
         externalMessageId: ev.externalMessageId,
         status: ev.status,
         timestamp: ev.timestamp,
@@ -167,6 +210,15 @@ export class WhatsAppService implements OnModuleInit {
         where: { id: eventId },
         data: { status: WhatsAppWebhookEventStatus.PROCESSED, processedAt: new Date(), attempts: { increment: 1 } },
       });
+      this.logger.log(
+        JSON.stringify({
+          event: 'whatsapp.status.processed',
+          eventId,
+          externalMessageId: ev.externalMessageId,
+          status: ev.status,
+          matchedMessage: Boolean(updated),
+        }),
+      );
     } catch (err) {
       await this.prisma.whatsAppWebhookEvent.update({
         where: { id: eventId },
@@ -179,7 +231,9 @@ export class WhatsAppService implements OnModuleInit {
     }
   }
 
-  async processInboundEvent(eventId: string): Promise<{ skipped?: boolean; blockedUnverified?: boolean; orderNumber?: string }> {
+  async processInboundEvent(
+    eventId: string,
+  ): Promise<{ skipped?: boolean; blockedUnverified?: boolean; receiveOnly?: boolean; unsupportedType?: string; orderNumber?: string }> {
     const claimed = await this.prisma.whatsAppWebhookEvent.updateMany({
       where: {
         id: eventId,
@@ -220,8 +274,38 @@ export class WhatsAppService implements OnModuleInit {
         type: WhatsAppMessageType[ev.messageType] ?? WhatsAppMessageType.TEXT,
         textBody: ev.textBody || undefined,
         mediaId: ev.mediaId,
-        payload: ev.raw,
+        payload: {
+          ...(ev.raw as unknown as Record<string, unknown>),
+          ...(ev.rawMessageType ? { rawMessageType: ev.rawMessageType } : {}),
+          ...(ev.timestampIso ? { timestampIso: ev.timestampIso } : {}),
+        },
       });
+
+      const receiveOnly = !this.canAutoReply();
+      this.logger.log(
+        JSON.stringify({
+          event: 'whatsapp.inbound.received',
+          eventId,
+          externalMessageId: ev.externalMessageId,
+          messageType: ev.messageType,
+          rawMessageType: ev.rawMessageType ?? ev.messageType.toLowerCase(),
+          supported: ev.supported !== false,
+          hasText: Boolean(ev.textBody),
+          hasMedia: Boolean(ev.mediaId),
+          timestamp: ev.timestamp ?? null,
+          receiveOnly,
+        }),
+      );
+
+      if (receiveOnly) {
+        await this.markEventProcessed(eventId);
+        return { receiveOnly: true };
+      }
+
+      if (ev.supported === false) {
+        await this.markEventProcessed(eventId);
+        return { unsupportedType: ev.rawMessageType ?? 'unknown' };
+      }
 
       await this.waClient.markAsRead(ev.externalMessageId, ev.waId);
 
@@ -574,6 +658,7 @@ export class WhatsAppService implements OnModuleInit {
     return {
       mode: s.sandboxMode ? 'TEST_MODE' : 'LIVE',
       enabled: s.enabled,
+      autoReplyEnabled: this.canAutoReply(),
       sandboxMode: s.sandboxMode,
       apiVersion: s.apiVersion,
       phoneNumberId: s.phoneNumberId || null,

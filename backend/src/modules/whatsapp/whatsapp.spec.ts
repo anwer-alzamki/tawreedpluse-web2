@@ -10,7 +10,14 @@ import { InvoicePdfService } from './invoice-pdf.service';
 import { WhatsAppClient } from './whatsapp.client';
 import { WhatsAppCommerceToolsService, type ToolExecutionContext } from './whatsapp-commerce.tools';
 import { formatProductCaption } from './whatsapp.service';
-import { normalizeWaId, parseWebhookEvents, verifyMetaSignature, waPhoneCandidates } from './whatsapp.types';
+import {
+  isValidMetaPayloadShape,
+  normalizeWaId,
+  parseMetaTimestamp,
+  parseWebhookEvents,
+  verifyMetaSignature,
+  waPhoneCandidates,
+} from './whatsapp.types';
 
 const D = (v: string | number) => new Prisma.Decimal(v);
 
@@ -104,6 +111,69 @@ describe('WhatsApp helpers & signature verification', () => {
     expect(caption).toContain('4500.00 ر.ي');
     expect(caption).toContain('25');
   });
+
+  it('validates Meta payload shape, timestamps, messages subscription, unsupported types, and malformed entries safely', () => {
+    expect(isValidMetaPayloadShape(null)).toBe(false);
+    expect(isValidMetaPayloadShape([])).toBe(false);
+    expect(isValidMetaPayloadShape({ object: 'instagram' })).toBe(false);
+    expect(isValidMetaPayloadShape({ object: 'whatsapp_business_account', entry: 'bad' })).toBe(false);
+    expect(isValidMetaPayloadShape({ object: 'whatsapp_business_account', entry: [] })).toBe(true);
+
+    expect(parseMetaTimestamp('1735320000')).toEqual({
+      timestamp: '1735320000',
+      timestampIso: '2024-12-27T17:20:00.000Z',
+    });
+    expect(parseMetaTimestamp('not-a-timestamp')).toEqual({});
+
+    const events = parseWebhookEvents({
+      object: 'whatsapp_business_account',
+      entry: [
+        null as any,
+        {
+          changes: [
+            null as any,
+            { field: 'account_update', value: { messages: [{ id: 'wamid.ignored', from: '967771918046', type: 'text', text: { body: 'x' } }] } },
+            {
+              field: 'messages',
+              value: {
+                messaging_product: 'whatsapp',
+                messages: [
+                  null as any,
+                  { id: 'wamid.badfrom', from: '123', type: 'text', text: { body: 'short' } },
+                  { id: 'wamid.audio1', from: '967771918046', timestamp: '1735320000', type: 'audio', audio: { id: 'aud-1' } } as any,
+                  { id: 'wamid.txt1', from: '+967 771 918 046', timestamp: 'invalid', type: 'text', text: { body: '  مرحبا  ' } },
+                ],
+                statuses: 'not-an-array' as any,
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(events).toHaveLength(2);
+    expect(events[0]).toMatchObject({
+      kind: 'message',
+      externalMessageId: 'wamid.audio1',
+      waId: '967771918046',
+      messageType: 'SYSTEM',
+      rawMessageType: 'audio',
+      supported: false,
+      textBody: '',
+      timestamp: '1735320000',
+      timestampIso: '2024-12-27T17:20:00.000Z',
+    });
+    expect(events[1]).toMatchObject({
+      kind: 'message',
+      externalMessageId: 'wamid.txt1',
+      waId: '967771918046',
+      messageType: 'TEXT',
+      rawMessageType: 'text',
+      supported: true,
+      textBody: 'مرحبا',
+      timestamp: undefined,
+    });
+  });
 });
 
 describe('WhatsAppClient media safety', () => {
@@ -175,6 +245,15 @@ describe('WhatsAppClient media safety', () => {
     const btnPayload = JSON.parse(String((fetchSpy.mock.calls[2][1] as RequestInit).body));
     expect(btnPayload.interactive.body.text).toContain('[TEST MODE]');
     expect(btnPayload.interactive.footer.text).toContain('TEST MODE');
+
+    await client.sendInteractiveList('967771918046', 'Select payment method', 'Choose', [
+      { title: 'Methods', rows: [{ id: 'PM_1', title: 'Cash on Delivery', description: 'Pay upon delivery' }] },
+    ]);
+    const listPayload = JSON.parse(String((fetchSpy.mock.calls[3][1] as RequestInit).body));
+    expect(listPayload.interactive.type).toBe('list');
+    expect(listPayload.interactive.body.text).toContain('[TEST MODE]');
+    expect(listPayload.interactive.footer.text).toContain('TEST MODE');
+    expect(listPayload.interactive.action.sections[0].rows[0].id).toBe('PM_1');
 
     fetchSpy.mockRestore();
   });
@@ -366,6 +445,124 @@ describe('WhatsAppCommerceToolsService safeguards', () => {
     expect(res2).toMatchObject({ ok: false, errorCode: 'HTTP_403' });
     expect(res3).toMatchObject({ ok: false, errorCode: 'HTTP_403' });
     expect(prisma.product.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('supports update_cart, remove_from_cart, and calculates subtotal + delivery_fee - discount = total', async () => {
+    const itemId = '44444444-4444-4444-8444-444444444444';
+    const pmId = '50000000-0000-4000-8000-000000000001';
+    const cartRow = {
+      id: itemId,
+      customerId: validCustId,
+      productId: validProdId,
+      variantId: null,
+      quantity: 3,
+      product: {
+        id: validProdId,
+        sellingPriceYER: D('2000.00'),
+        discountPriceYER: null,
+        stockQuantity: 20,
+        reservedQuantity: 0,
+      },
+      variant: null,
+    };
+
+    const cartMock = {
+      get: jest.fn().mockResolvedValue({
+        items: [
+          {
+            id: itemId,
+            quantity: 3,
+            unitPrice: '2000.00',
+            lineTotal: '6000.00',
+            available: 20,
+            issue: null,
+            product: { id: validProdId, name: 'Product' },
+            variant: null,
+          },
+        ],
+        summary: { itemCount: 3, subtotal: '6000.00', shippingFee: '0.00', taxAmount: '0.00', total: '6000.00', currency: 'YER', freeShippingThreshold: null, hasIssues: false },
+      }),
+      add: jest.fn(),
+      update: jest.fn().mockResolvedValue({
+        items: [{ id: itemId, quantity: 3, unitPrice: '2000.00', lineTotal: '6000.00', available: 20, issue: null, product: { id: validProdId, name: 'Product' }, variant: null }],
+        summary: { itemCount: 3, subtotal: '6000.00', shippingFee: '0.00', taxAmount: '0.00', total: '6000.00', currency: 'YER', freeShippingThreshold: null, hasIssues: false },
+      }),
+      remove: jest.fn().mockResolvedValue({
+        items: [],
+        summary: { itemCount: 0, subtotal: '0.00', shippingFee: '0.00', taxAmount: '0.00', total: '0.00', currency: 'YER', freeShippingThreshold: null, hasIssues: false },
+      }),
+      clear: jest.fn().mockResolvedValue(undefined),
+    };
+
+    const { tools } = buildTools({
+      prisma: { cartItem: { findMany: jest.fn().mockResolvedValue([cartRow]) } },
+      cart: cartMock,
+      coupons: {
+        evaluate: jest.fn().mockResolvedValue({
+          discount: D('500.00'),
+          coupon: { code: 'SAVE500', discountType: 'FIXED', discountValue: D('500.00'), maxDiscount: null },
+        }),
+      },
+      delivery: {
+        listEnabledMethods: jest.fn().mockResolvedValue([]),
+        listPublicPickupPoints: jest.fn().mockResolvedValue({ data: [] }),
+        resolveDeliverySelection: jest.fn().mockResolvedValue({
+          deliveryMethod: DeliveryMethod.HOME_DELIVERY,
+          pickupPointId: null,
+          deliveryFee: D('750.00'),
+          legacyAddressMode: false,
+          deliveryDetails: { city: 'Aden', area: 'Khormaksar', street: 'Airport Rd', buildingDetails: '1', contactPhone: '771918046' },
+          pickupPoint: null,
+          shippingAddressSnapshot: {},
+          deliveryMethodSnapshot: {},
+        }),
+      },
+      paymentMethods: {
+        listCustomerMethods: jest.fn().mockResolvedValue([]),
+        resolveForCheckout: jest.fn().mockResolvedValue({
+          paymentMethodId: pmId,
+          legacyMethod: PaymentMethod.CASH_ON_DELIVERY,
+          paymentFee: D('0.00'),
+          snapshot: { code: 'cod', nameEn: 'Cash', nameAr: 'كاش', instructionsEn: null, instructionsAr: null },
+        }),
+      },
+    });
+
+    const updated = await tools.executeTool('update_cart', { itemId, quantity: 3 }, baseCtx());
+    expect(updated).toMatchObject({ ok: true });
+    expect(cartMock.update).toHaveBeenCalledWith(validCustId, itemId, 3, 'ar');
+
+    const quoted = await tools.executeTool(
+      'calculate_cart',
+      {
+        deliveryMethod: 'HOME_DELIVERY',
+        city: 'Aden',
+        area: 'Khormaksar',
+        street: 'Airport Rd',
+        buildingDetails: '1',
+        contactPhone: '771918046',
+        paymentMethodId: pmId,
+        couponCode: 'SAVE500',
+      },
+      baseCtx(),
+    );
+    expect(quoted.readyToConfirm).toBe(true);
+    // 6000.00 subtotal + 750.00 delivery - 500.00 discount = 6250.00
+    expect(quoted.quote).toMatchObject({
+      subtotal: '6000.00',
+      shippingFee: '750.00',
+      discountAmount: '500.00',
+      totalAmount: '6250.00',
+      couponCode: 'SAVE500',
+    });
+
+    const removed = await tools.executeTool('remove_from_cart', { itemId }, baseCtx());
+    expect(removed).toMatchObject({ ok: true });
+    expect(cartMock.remove).toHaveBeenCalledWith(validCustId, itemId, 'ar');
+
+    const cleared = await tools.executeTool('remove_from_cart', { clearAll: true }, baseCtx());
+    expect(cleared).toMatchObject({ ok: true, cleared: true });
+    expect(cartMock.clear).toHaveBeenCalledWith(validCustId);
   });
 });
 

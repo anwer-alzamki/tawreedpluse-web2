@@ -116,8 +116,8 @@ Use Meta's official free test WhatsApp Business Account and test phone number fo
 ### Sandbox Safeguards
 - **Isolated Env File:** Copy `backend/.env.sandbox.example` to `backend/.env.sandbox` (gitignored) and run with `npm --prefix backend run start:sandbox` (`ENV_FILE=.env.sandbox`).
 - **Explicit `TEST MODE`:** Outbound sandbox texts, image captions, interactive footers, startup logs, webhook responses (`mode: "TEST_MODE"`), and `GET /api/v1/admin/whatsapp/sandbox-status` all clearly identify sandbox mode.
-- **Verified Recipients Only:** When `WHATSAPP_SANDBOX_MODE=true`, both inbound processing and outbound Graph API calls are restricted strictly to phone numbers listed in `WHATSAPP_TEST_RECIPIENTS` (unverified numbers are blocked with `SANDBOX_UNVERIFIED_RECIPIENT`).
-- **Production Guard:** Startup fails immediately if `WHATSAPP_SANDBOX_MODE=true` (`WHATSAPP_TEST_MODE=true`) or Meta's sandbox test `WHATSAPP_PHONE_NUMBER_ID` (`1526680273863603`) is used when `NODE_ENV=production` or `VERCEL_ENV=production`.
+- **Verified Recipients Only:** When `WHATSAPP_TEST_MODE=true` (or `WHATSAPP_SANDBOX_MODE=true`), both inbound processing and outbound Graph API calls are restricted strictly to phone numbers listed in `WHATSAPP_TEST_RECIPIENTS` (unverified numbers are blocked with `SANDBOX_UNVERIFIED_RECIPIENT`).
+- **Production Guard:** Startup fails immediately if `WHATSAPP_TEST_MODE=true`, `WHATSAPP_SANDBOX_MODE=true`, `WHATSAPP_TEST_RECIPIENTS` is set, or a `WHATSAPP_SANDBOX_PHONE_NUMBER_ID` is used when `NODE_ENV=production` or `VERCEL_ENV=production`.
 
 ### Quick Commands
 ```bash

@@ -56,6 +56,7 @@ export interface WholesaleConfig {
 /** WhatsApp Business Cloud API & Gemini Commerce integration. Server-side only. */
 export interface WhatsAppConfig {
   enabled: boolean;
+  autoReplyEnabled: boolean;
   sandboxMode: boolean;
   testRecipients: string[];
   sandboxPhoneNumberIds: string[];
@@ -137,8 +138,6 @@ export function validateEnv(env: Record<string, unknown>): Record<string, unknow
   return env;
 }
 
-export const DEFAULT_META_SANDBOX_PHONE_NUMBER_IDS = ['1526680273863603'] as const;
-
 export function parseWaRecipientList(raw: string | undefined): string[] {
   if (!raw) return [];
   const unique = new Set<string>();
@@ -156,22 +155,25 @@ export function validateWhatsAppEnv(env: Record<string, unknown>): void {
   if (rawEnabled && !['1', 'true', 'yes', 'on', '0', 'false', 'no', 'off'].includes(rawEnabled)) {
     throw new Error('WHATSAPP_ENABLED must be true or false');
   }
-  for (const key of ['WHATSAPP_SANDBOX_MODE', 'WHATSAPP_TEST_MODE'] as const) {
+  for (const key of ['WHATSAPP_AUTO_REPLY_ENABLED', 'WHATSAPP_TEST_MODE', 'WHATSAPP_SANDBOX_MODE'] as const) {
     const rawFlag = str(key).toLowerCase();
     if (rawFlag && !['1', 'true', 'yes', 'on', '0', 'false', 'no', 'off'].includes(rawFlag)) {
       throw new Error(`${key} must be true or false`);
     }
   }
-  const sandboxMode = bool(str('WHATSAPP_SANDBOX_MODE') || str('WHATSAPP_TEST_MODE'), false);
+  const sandboxMode = bool(str('WHATSAPP_TEST_MODE') || str('WHATSAPP_SANDBOX_MODE'), false);
   const isProduction =
     str('NODE_ENV').toLowerCase() === 'production' || str('VERCEL_ENV').toLowerCase() === 'production';
 
   if (isProduction && sandboxMode) {
-    throw new Error('WhatsApp sandbox TEST MODE (WHATSAPP_SANDBOX_MODE=true) is forbidden in production');
+    throw new Error('WhatsApp sandbox TEST MODE (WHATSAPP_TEST_MODE=true) is forbidden in production');
+  }
+  if (isProduction && str('WHATSAPP_TEST_RECIPIENTS')) {
+    throw new Error('WHATSAPP_TEST_RECIPIENTS cannot be set in production');
   }
 
   const sandboxPhoneIds = new Set<string>([
-    ...DEFAULT_META_SANDBOX_PHONE_NUMBER_IDS,
+    ...parseWaRecipientList(str('WHATSAPP_SANDBOX_PHONE_NUMBER_ID')),
     ...parseWaRecipientList(str('WHATSAPP_SANDBOX_PHONE_NUMBER_IDS')),
   ]);
   const configuredPhoneId = str('WHATSAPP_PHONE_NUMBER_ID');
@@ -190,9 +192,12 @@ export function validateWhatsAppEnv(env: Record<string, unknown>): void {
   if (!bool(rawEnabled, false)) return;
 
   if (sandboxMode) {
+    if (!apiVer) {
+      throw new Error('WHATSAPP_TEST_MODE=true requires an explicit WHATSAPP_API_VERSION');
+    }
     const recipients = parseWaRecipientList(str('WHATSAPP_TEST_RECIPIENTS'));
     if (!recipients.length) {
-      throw new Error('WHATSAPP_SANDBOX_MODE=true requires at least one verified test number in WHATSAPP_TEST_RECIPIENTS');
+      throw new Error('WHATSAPP_TEST_MODE=true requires at least one verified test number in WHATSAPP_TEST_RECIPIENTS');
     }
     const invalid = recipients.filter((r) => r.length < 7 || r.length > 15);
     if (invalid.length) {
@@ -389,11 +394,12 @@ export default (): AppConfig => {
     },
     whatsapp: {
       enabled: bool(e.WHATSAPP_ENABLED, false),
-      sandboxMode: bool(cleanEnv(e.WHATSAPP_SANDBOX_MODE) || cleanEnv(e.WHATSAPP_TEST_MODE), false),
+      autoReplyEnabled: bool(cleanEnv(e.WHATSAPP_AUTO_REPLY_ENABLED), bool(e.WHATSAPP_ENABLED, false)),
+      sandboxMode: bool(cleanEnv(e.WHATSAPP_TEST_MODE) || cleanEnv(e.WHATSAPP_SANDBOX_MODE), false),
       testRecipients: parseWaRecipientList(cleanEnv(e.WHATSAPP_TEST_RECIPIENTS)),
       sandboxPhoneNumberIds: [
         ...new Set<string>([
-          ...DEFAULT_META_SANDBOX_PHONE_NUMBER_IDS,
+          ...parseWaRecipientList(cleanEnv(e.WHATSAPP_SANDBOX_PHONE_NUMBER_ID)),
           ...parseWaRecipientList(cleanEnv(e.WHATSAPP_SANDBOX_PHONE_NUMBER_IDS)),
         ]),
       ],

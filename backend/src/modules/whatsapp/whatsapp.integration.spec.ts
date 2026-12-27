@@ -1704,6 +1704,7 @@ describe('WhatsApp AI Commerce Integration', () => {
     expect(statusRes.body.data).toEqual({
       mode: 'TEST_MODE',
       enabled: true,
+      autoReplyEnabled: true,
       sandboxMode: true,
       apiVersion: 'v25.0',
       phoneNumberId: '1526680273863603',
@@ -1712,5 +1713,251 @@ describe('WhatsApp AI Commerce Integration', () => {
       hasAppSecret: true,
       hasVerifyToken: true,
     });
+  });
+
+  it('Phase 2 receive-only webhook: verifies rawBody signature, stores inbound messages, rejects invalid/missing secret, deduplicates, ignores status/unsupported safely, and logs without PII or secrets', async () => {
+    await app.close();
+    Object.assign(process.env, {
+      NODE_ENV: 'production',
+      JWT_ACCESS_SECRET: 'prod-jwt-secret-must-be-at-least-32-chars',
+      WHATSAPP_ENABLED: 'false',
+      WHATSAPP_TEST_MODE: 'false',
+      WHATSAPP_AUTO_REPLY_ENABLED: 'false',
+      WHATSAPP_APP_SECRET: WA_APP_SECRET,
+      WHATSAPP_VERIFY_TOKEN: WA_VERIFY_TOKEN,
+    });
+    delete process.env.WHATSAPP_SANDBOX_MODE;
+    delete process.env.WHATSAPP_TEST_RECIPIENTS;
+
+    const logSpy = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+    try {
+      const phase2Module = await Test.createTestingModule({
+        imports: [
+          ConfigModule.forRoot({ isGlobal: true, ignoreEnvFile: true, load: [configuration], cache: false }),
+          JwtModule.register({
+            global: true,
+            secret: JWT_SECRET,
+            signOptions: { issuer: JWT_ISSUER, algorithm: 'HS256' },
+            verifyOptions: { issuer: [...JWT_ACCEPTED_ISSUERS], algorithms: ['HS256'] },
+          }),
+        ],
+        controllers: [WhatsAppWebhookController, AdminWhatsAppController],
+        providers: [
+          CacheService,
+          { provide: QueueService, useValue: { driver: 'inline', register: jest.fn(), add: jest.fn() } },
+          StorageService,
+          GeminiAiClient,
+          ProductsPublicService,
+          InventoryService,
+          CartService,
+          DeliveryService,
+          PaymentMethodsService,
+          CouponsService,
+          OrdersService,
+          CustomersService,
+          { provide: TokenService, useValue: { revokeAllFor: jest.fn(async () => undefined) } },
+          WhatsAppClient,
+          WhatsAppCustomerService,
+          WholesaleQualificationService,
+          InvoicePdfService,
+          WhatsAppCommerceToolsService,
+          GeminiCommerceService,
+          WhatsAppService,
+          { provide: PrismaService, useValue: mock.db },
+          { provide: SettingsService, useValue: { getStore: jest.fn(async () => mock.state.store) } },
+          { provide: ExchangeRateService, useValue: { lockedRate: jest.fn(async () => null) } },
+          { provide: NotificationsService, useValue: { notifyAdmins: jest.fn(async () => undefined), notifyCustomer: jest.fn(async () => undefined) } },
+          {
+            provide: AccessControlService,
+            useValue: {
+              invalidateCustomer: jest.fn(async () => undefined),
+              loadCustomer: async () => null,
+              loadAdmin: async () => null,
+            },
+          },
+          { provide: APP_GUARD, useClass: AuthGuard },
+          { provide: APP_GUARD, useClass: PermissionsGuard },
+          { provide: APP_INTERCEPTOR, useClass: TransformInterceptor },
+          { provide: APP_FILTER, useClass: AllExceptionsFilter },
+        ],
+      }).compile();
+
+      app = phase2Module.createNestApplication<NestExpressApplication>({ rawBody: true });
+      app.setGlobalPrefix('api/v1');
+      app.useBodyParser('json', {
+        limit: '1mb',
+        verify: (req: IncomingMessage & { rawBody?: Buffer }, _res: unknown, buf: Buffer) => {
+          req.rawBody = buf;
+        },
+      });
+      app.useGlobalPipes(createValidationPipe());
+      await app.init();
+
+      // 1. Valid incoming text message -> 200, stored safely, NO Gemini calls, NO WhatsApp replies
+      const inboundPayload = {
+        object: 'whatsapp_business_account',
+        entry: [
+          {
+            changes: [
+              {
+                field: 'messages',
+                value: {
+                  messaging_product: 'whatsapp',
+                  metadata: { phone_number_id: '1526680273863603' },
+                  contacts: [{ wa_id: '967771918046', profile: { name: 'Tester' } }],
+                  messages: [
+                    {
+                      id: 'wamid.phase2.txt.1',
+                      from: '967771918046',
+                      timestamp: '1735320000',
+                      type: 'text',
+                      text: { body: 'مرحبا اختبار المرحلة الثانية' },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      };
+      const signedInbound = signMeta(inboundPayload);
+      const okRes = await request(app.getHttpServer())
+        .post('/api/v1/whatsapp/webhook')
+        .set('x-hub-signature-256', signedInbound.sig)
+        .set('Content-Type', 'application/json')
+        .send(signedInbound.raw);
+      expect(okRes.status).toBe(200);
+      expect(okRes.body.data).toMatchObject({ received: true, receiveOnly: true, accepted: 1, duplicates: 0, statusesUpdated: 0 });
+      expect(fetchCalls).toHaveLength(0);
+
+      const storedInbound = mock.state.messages.find((m) => m.externalMessageId === 'wamid.phase2.txt.1');
+      expect(storedInbound).toBeDefined();
+      expect(storedInbound).toMatchObject({
+        direction: 'INBOUND',
+        type: 'TEXT',
+        textBody: 'مرحبا اختبار المرحلة الثانية',
+      });
+      expect(storedInbound.payload.timestampIso).toBe('2024-12-27T17:20:00.000Z');
+
+      // 2. Duplicate message ID is ignored idempotently
+      const dupRes = await request(app.getHttpServer())
+        .post('/api/v1/whatsapp/webhook')
+        .set('x-hub-signature-256', signedInbound.sig)
+        .set('Content-Type', 'application/json')
+        .send(signedInbound.raw);
+      expect(dupRes.status).toBe(200);
+      expect(dupRes.body.data).toMatchObject({ received: true, receiveOnly: true, accepted: 0, duplicates: 1, statusesUpdated: 0 });
+      expect(mock.state.messages.filter((m) => m.externalMessageId === 'wamid.phase2.txt.1')).toHaveLength(1);
+
+      // 3. Unsupported message type (audio) is accepted safely without crashing or replying
+      const unsupportedSigned = signMeta({
+        object: 'whatsapp_business_account',
+        entry: [
+          {
+            changes: [
+              {
+                field: 'messages',
+                value: {
+                  messaging_product: 'whatsapp',
+                  messages: [{ id: 'wamid.phase2.audio.1', from: '967771918046', timestamp: '1735320010', type: 'audio', audio: { id: 'aud-1' } }],
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const unsupRes = await request(app.getHttpServer())
+        .post('/api/v1/whatsapp/webhook')
+        .set('x-hub-signature-256', unsupportedSigned.sig)
+        .set('Content-Type', 'application/json')
+        .send(unsupportedSigned.raw);
+      expect(unsupRes.status).toBe(200);
+      expect(unsupRes.body.data).toMatchObject({ received: true, receiveOnly: true, accepted: 1, duplicates: 0 });
+      expect(fetchCalls).toHaveLength(0);
+
+      // 4. Status callbacks (sent, delivered, read, failed) are not treated as customer messages
+      const statusSigned = signMeta({
+        object: 'whatsapp_business_account',
+        entry: [
+          {
+            changes: [
+              {
+                field: 'messages',
+                value: {
+                  messaging_product: 'whatsapp',
+                  statuses: [
+                    { id: 'wamid.out.phase2', status: 'sent', timestamp: '1735320020', recipient_id: '967771918046' },
+                    { id: 'wamid.out.phase2', status: 'delivered', timestamp: '1735320021', recipient_id: '967771918046' },
+                    { id: 'wamid.out.phase2', status: 'read', timestamp: '1735320022', recipient_id: '967771918046' },
+                    { id: 'wamid.out.phase2.err', status: 'failed', timestamp: '1735320023', recipient_id: '967771918046', errors: [{ code: 131047, title: 'Re-engagement message' }] },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const msgCountBeforeStatus = mock.state.messages.length;
+      const stRes = await request(app.getHttpServer())
+        .post('/api/v1/whatsapp/webhook')
+        .set('x-hub-signature-256', statusSigned.sig)
+        .set('Content-Type', 'application/json')
+        .send(statusSigned.raw);
+      expect(stRes.status).toBe(200);
+      expect(stRes.body.data).toMatchObject({ received: true, accepted: 4, statusesUpdated: 4 });
+      expect(mock.state.messages).toHaveLength(msgCountBeforeStatus);
+      expect(fetchCalls).toHaveLength(0);
+
+      // 5. Invalid signature and tampered rawBody are rejected with 401
+      const badSigRes = await request(app.getHttpServer())
+        .post('/api/v1/whatsapp/webhook')
+        .set('x-hub-signature-256', `sha256=${'f'.repeat(64)}`)
+        .set('Content-Type', 'application/json')
+        .send(signedInbound.raw);
+      expect(badSigRes.status).toBe(401);
+
+      const tamperedRes = await request(app.getHttpServer())
+        .post('/api/v1/whatsapp/webhook')
+        .set('x-hub-signature-256', signedInbound.sig)
+        .set('Content-Type', 'application/json')
+        .send(Buffer.from(JSON.stringify({ object: 'whatsapp_business_account', entry: [] })));
+      expect(tamperedRes.status).toBe(401);
+
+      // 6. Signed malformed payloads return clean 400 (top-level) or 200 (nested invalid sub-fields) instead of 500
+      const malformedTop = signMeta({ wrong: 'shape' });
+      const malTopRes = await request(app.getHttpServer())
+        .post('/api/v1/whatsapp/webhook')
+        .set('x-hub-signature-256', malformedTop.sig)
+        .set('Content-Type', 'application/json')
+        .send(malformedTop.raw);
+      expect(malTopRes.status).toBe(400);
+
+      const malformedNested = signMeta({
+        object: 'whatsapp_business_account',
+        entry: [{ changes: [{ field: 'messages', value: { messages: 'not-an-array', statuses: [null] } }] }],
+      });
+      const malNestedRes = await request(app.getHttpServer())
+        .post('/api/v1/whatsapp/webhook')
+        .set('x-hub-signature-256', malformedNested.sig)
+        .set('Content-Type', 'application/json')
+        .send(malformedNested.raw);
+      expect(malNestedRes.status).toBe(200);
+      expect(malNestedRes.body.data).toMatchObject({ received: true, accepted: 0 });
+
+      // 7. Structured logs contain NO secrets, phone numbers, or customer message text
+      const allLogs = [...logSpy.mock.calls, ...warnSpy.mock.calls].flat().map(String).join('\n');
+      expect(allLogs).toContain('whatsapp.inbound.received');
+      expect(allLogs).toContain('whatsapp.webhook.duplicate_ignored');
+      expect(allLogs).toContain('whatsapp.status.processed');
+      expect(allLogs).not.toContain(WA_APP_SECRET);
+      expect(allLogs).not.toContain(WA_VERIFY_TOKEN);
+      expect(allLogs).not.toContain('967771918046');
+      expect(allLogs).not.toContain('مرحبا اختبار المرحلة الثانية');
+    } finally {
+      logSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
   });
 });

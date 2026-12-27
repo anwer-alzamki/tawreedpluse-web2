@@ -37,14 +37,15 @@ export class WhatsAppClient {
   get settings(): WhatsAppConfig {
     return (this.config?.get<AppConfig['whatsapp']>('whatsapp') ?? {
       enabled: false,
+      autoReplyEnabled: false,
       sandboxMode: false,
       testRecipients: [],
-      sandboxPhoneNumberIds: ['1526680273863603'],
+      sandboxPhoneNumberIds: [],
       verifyToken: '',
       appSecret: '',
       accessToken: '',
       phoneNumberId: '',
-      apiVersion: 'v25.0',
+      apiVersion: '',
       graphBaseUrl: 'https://graph.facebook.com',
       processingMode: 'auto',
       geminiModel: 'gemini-flash-lite-latest',
@@ -59,7 +60,7 @@ export class WhatsAppClient {
 
   get canSend(): boolean {
     const s = this.settings;
-    return s.enabled && Boolean(s.accessToken && s.phoneNumberId);
+    return s.enabled && Boolean(s.accessToken && s.phoneNumberId && s.apiVersion);
   }
 
   get isSandboxMode(): boolean {

@@ -56,12 +56,15 @@ export interface NormalizedInboundEvent {
   profileName?: string;
   phoneNumberId?: string;
   messageType: 'TEXT' | 'IMAGE' | 'INTERACTIVE' | 'SYSTEM';
+  rawMessageType: string;
+  supported: boolean;
   textBody: string;
   mediaId?: string;
   mediaMimeType?: string;
   interactiveId?: string;
   interactiveTitle?: string;
   timestamp?: string;
+  timestampIso?: string;
   raw: MetaWebhookMessage;
 }
 
@@ -72,6 +75,7 @@ export interface NormalizedStatusEvent {
   waId?: string;
   status: 'SENT' | 'DELIVERED' | 'READ' | 'FAILED';
   timestamp?: string;
+  timestampIso?: string;
   errorCode?: string;
   errorMessage?: string;
   raw: MetaWebhookStatus;
@@ -164,89 +168,158 @@ function mapStatus(status: string): NormalizedStatusEvent['status'] | null {
   }
 }
 
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function safeTrimmedString(val: unknown, maxLen: number): string | undefined {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  return trimmed ? trimmed.slice(0, maxLen) : undefined;
+}
+
+export function parseMetaTimestamp(raw: unknown): { timestamp?: string; timestampIso?: string } {
+  const str = typeof raw === 'number' && Number.isFinite(raw) ? String(Math.trunc(raw)) : typeof raw === 'string' ? raw.trim() : '';
+  if (!/^\d{9,13}$/.test(str)) return {};
+  const numeric = Number(str);
+  const ms = str.length <= 10 ? numeric * 1000 : numeric;
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime()) || date.getUTCFullYear() < 2015 || date.getUTCFullYear() > 2100) {
+    return {};
+  }
+  return { timestamp: str, timestampIso: date.toISOString() };
+}
+
+export function isValidMetaPayloadShape(payload: unknown): payload is MetaWebhookPayload {
+  if (!isPlainObject(payload)) return false;
+  if (payload.object !== 'whatsapp_business_account') return false;
+  if (payload.entry !== undefined && !Array.isArray(payload.entry)) return false;
+  return true;
+}
+
 export function parseWebhookEvents(payload: MetaWebhookPayload | undefined): NormalizedWebhookEvent[] {
-  if (!payload || payload.object !== 'whatsapp_business_account' || !Array.isArray(payload.entry)) {
+  if (!isValidMetaPayloadShape(payload) || !Array.isArray(payload.entry)) {
     return [];
   }
   const events: NormalizedWebhookEvent[] = [];
   for (const entry of payload.entry) {
-    if (!Array.isArray(entry.changes)) continue;
+    if (!isPlainObject(entry) || !Array.isArray(entry.changes)) continue;
     for (const change of entry.changes) {
+      if (!isPlainObject(change)) continue;
+      if (change.field !== undefined && change.field !== 'messages') continue;
       const val = change.value;
-      if (!val) continue;
-      const phoneNumberId = val.metadata?.phone_number_id;
+      if (!isPlainObject(val)) continue;
+      if (val.messaging_product !== undefined && val.messaging_product !== 'whatsapp') continue;
+
+      const metadata = isPlainObject(val.metadata) ? val.metadata : undefined;
+      const phoneNumberId = safeTrimmedString(metadata?.phone_number_id, 64);
       const contacts = new Map<string, string>();
-      for (const c of val.contacts ?? []) {
-        const id = c.wa_id ? normalizeWaId(c.wa_id) : '';
-        if (id && c.profile?.name) contacts.set(id, c.profile.name.trim());
-      }
-
-      for (const msg of val.messages ?? []) {
-        const waId = normalizeWaId(msg.from ?? '');
-        if (!msg.id || !waId) continue;
-        const msgType = (msg.type ?? 'text').toLowerCase();
-        let normalizedType: NormalizedInboundEvent['messageType'] = 'SYSTEM';
-        let textBody = '';
-        let mediaId: string | undefined;
-        let mediaMimeType: string | undefined;
-        let interactiveId: string | undefined;
-        let interactiveTitle: string | undefined;
-
-        if (msgType === 'text') {
-          normalizedType = 'TEXT';
-          textBody = msg.text?.body?.trim() ?? '';
-        } else if (msgType === 'image') {
-          normalizedType = 'IMAGE';
-          mediaId = msg.image?.id;
-          mediaMimeType = msg.image?.mime_type;
-          textBody = msg.image?.caption?.trim() ?? '';
-        } else if (msgType === 'interactive') {
-          normalizedType = 'INTERACTIVE';
-          const btn = msg.interactive?.button_reply;
-          const list = msg.interactive?.list_reply;
-          interactiveId = btn?.id ?? list?.id;
-          interactiveTitle = btn?.title ?? list?.title;
-          textBody = interactiveTitle ?? interactiveId ?? '';
-        } else if (msgType === 'button') {
-          normalizedType = 'INTERACTIVE';
-          interactiveId = msg.button?.payload;
-          interactiveTitle = msg.button?.text;
-          textBody = interactiveTitle ?? interactiveId ?? '';
+      if (Array.isArray(val.contacts)) {
+        for (const c of val.contacts) {
+          if (!isPlainObject(c)) continue;
+          const id = typeof c.wa_id === 'string' ? normalizeWaId(c.wa_id) : '';
+          const profile = isPlainObject(c.profile) ? c.profile : undefined;
+          const name = safeTrimmedString(profile?.name, 160);
+          if (/^\d{7,15}$/.test(id) && name) contacts.set(id, name);
         }
-
-        events.push({
-          kind: 'message',
-          dedupKey: `msg:${msg.id}`,
-          externalMessageId: msg.id,
-          waId,
-          profileName: contacts.get(waId),
-          phoneNumberId,
-          messageType: normalizedType,
-          textBody,
-          mediaId,
-          mediaMimeType,
-          interactiveId,
-          interactiveTitle,
-          timestamp: msg.timestamp,
-          raw: msg,
-        });
       }
 
-      for (const st of val.statuses ?? []) {
-        const mapped = st.status ? mapStatus(st.status) : null;
-        if (!st.id || !mapped) continue;
-        const firstErr = st.errors?.[0];
-        events.push({
-          kind: 'status',
-          dedupKey: `status:${st.id}:${mapped}:${st.timestamp ?? '0'}`,
-          externalMessageId: st.id,
-          waId: st.recipient_id ? normalizeWaId(st.recipient_id) : undefined,
-          status: mapped,
-          timestamp: st.timestamp,
-          errorCode: firstErr?.code !== undefined ? String(firstErr.code) : undefined,
-          errorMessage: firstErr?.error_data?.details ?? firstErr?.message ?? firstErr?.title,
-          raw: st,
-        });
+      if (Array.isArray(val.messages)) {
+        for (const msg of val.messages) {
+          if (!isPlainObject(msg)) continue;
+          const messageId = safeTrimmedString(msg.id, 256);
+          const waId = typeof msg.from === 'string' ? normalizeWaId(msg.from) : '';
+          if (!messageId || !/^\d{7,15}$/.test(waId)) continue;
+
+          const rawMessageType = safeTrimmedString(msg.type, 40)?.toLowerCase() ?? 'text';
+          let normalizedType: NormalizedInboundEvent['messageType'] = 'SYSTEM';
+          let supported = false;
+          let textBody = '';
+          let mediaId: string | undefined;
+          let mediaMimeType: string | undefined;
+          let interactiveId: string | undefined;
+          let interactiveTitle: string | undefined;
+
+          if (rawMessageType === 'text') {
+            normalizedType = 'TEXT';
+            supported = true;
+            const textObj = isPlainObject(msg.text) ? msg.text : undefined;
+            textBody = safeTrimmedString(textObj?.body, 4096) ?? '';
+          } else if (rawMessageType === 'image') {
+            normalizedType = 'IMAGE';
+            supported = true;
+            const imageObj = isPlainObject(msg.image) ? msg.image : undefined;
+            mediaId = safeTrimmedString(imageObj?.id, 256);
+            mediaMimeType = safeTrimmedString(imageObj?.mime_type, 128);
+            textBody = safeTrimmedString(imageObj?.caption, 1024) ?? '';
+          } else if (rawMessageType === 'interactive') {
+            normalizedType = 'INTERACTIVE';
+            supported = true;
+            const interactiveObj = isPlainObject(msg.interactive) ? msg.interactive : undefined;
+            const btn = isPlainObject(interactiveObj?.button_reply) ? interactiveObj.button_reply : undefined;
+            const list = isPlainObject(interactiveObj?.list_reply) ? interactiveObj.list_reply : undefined;
+            interactiveId = safeTrimmedString(btn?.id ?? list?.id, 256);
+            interactiveTitle = safeTrimmedString(btn?.title ?? list?.title, 256);
+            textBody = interactiveTitle ?? interactiveId ?? '';
+          } else if (rawMessageType === 'button') {
+            normalizedType = 'INTERACTIVE';
+            supported = true;
+            const buttonObj = isPlainObject(msg.button) ? msg.button : undefined;
+            interactiveId = safeTrimmedString(buttonObj?.payload, 256);
+            interactiveTitle = safeTrimmedString(buttonObj?.text, 256);
+            textBody = interactiveTitle ?? interactiveId ?? '';
+          }
+
+          const { timestamp, timestampIso } = parseMetaTimestamp(msg.timestamp);
+
+          events.push({
+            kind: 'message',
+            dedupKey: `msg:${messageId}`,
+            externalMessageId: messageId,
+            waId,
+            profileName: contacts.get(waId),
+            phoneNumberId,
+            messageType: normalizedType,
+            rawMessageType,
+            supported,
+            textBody,
+            mediaId,
+            mediaMimeType,
+            interactiveId,
+            interactiveTitle,
+            timestamp,
+            timestampIso,
+            raw: msg as unknown as MetaWebhookMessage,
+          });
+        }
+      }
+
+      if (Array.isArray(val.statuses)) {
+        for (const st of val.statuses) {
+          if (!isPlainObject(st)) continue;
+          const statusMsgId = safeTrimmedString(st.id, 256);
+          const rawStatus = safeTrimmedString(st.status, 32);
+          const mapped = rawStatus ? mapStatus(rawStatus) : null;
+          if (!statusMsgId || !mapped) continue;
+
+          const { timestamp, timestampIso } = parseMetaTimestamp(st.timestamp);
+          const firstErr = Array.isArray(st.errors) && isPlainObject(st.errors[0]) ? st.errors[0] : undefined;
+          const errData = isPlainObject(firstErr?.error_data) ? firstErr.error_data : undefined;
+          const recipientWaId = typeof st.recipient_id === 'string' ? normalizeWaId(st.recipient_id) : '';
+
+          events.push({
+            kind: 'status',
+            dedupKey: `status:${statusMsgId}:${mapped}:${timestamp ?? '0'}`,
+            externalMessageId: statusMsgId,
+            waId: /^\d{7,15}$/.test(recipientWaId) ? recipientWaId : undefined,
+            status: mapped,
+            timestamp,
+            timestampIso,
+            errorCode: firstErr?.code !== undefined ? String(firstErr.code) : undefined,
+            errorMessage: safeTrimmedString(errData?.details ?? firstErr?.message ?? firstErr?.title, 500),
+            raw: st as unknown as MetaWebhookStatus,
+          });
+        }
       }
     }
   }

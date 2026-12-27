@@ -62,8 +62,8 @@ function assertSandboxConfig() {
   if (!isTruthy(process.env.WHATSAPP_ENABLED)) {
     throw new Error('WHATSAPP_ENABLED must be true in .env.sandbox');
   }
-  if (!isTruthy(process.env.WHATSAPP_SANDBOX_MODE || process.env.WHATSAPP_TEST_MODE)) {
-    throw new Error('WHATSAPP_SANDBOX_MODE must be true (TEST MODE)');
+  if (!isTruthy(process.env.WHATSAPP_TEST_MODE || process.env.WHATSAPP_SANDBOX_MODE)) {
+    throw new Error('WHATSAPP_TEST_MODE must be true (TEST MODE)');
   }
   const recipients = parseRecipients(process.env.WHATSAPP_TEST_RECIPIENTS);
   if (!recipients.length) {
@@ -71,7 +71,7 @@ function assertSandboxConfig() {
   }
   const phoneNumberId = String(process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
   const accessToken = String(process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
-  const apiVersion = String(process.env.WHATSAPP_API_VERSION || 'v25.0').trim();
+  const apiVersion = String(process.env.WHATSAPP_API_VERSION || '').trim();
   if (!/^\d{5,32}$/.test(phoneNumberId)) {
     throw new Error('WHATSAPP_PHONE_NUMBER_ID must be numeric');
   }
@@ -79,7 +79,7 @@ function assertSandboxConfig() {
     throw new Error('WHATSAPP_ACCESS_TOKEN is missing or still set to a placeholder');
   }
   if (!/^v\d+\.\d+$/.test(apiVersion)) {
-    throw new Error('WHATSAPP_API_VERSION must match format v25.0');
+    throw new Error('WHATSAPP_API_VERSION must be explicitly set (e.g. v25.0)');
   }
   return {
     mode: 'TEST_MODE',
