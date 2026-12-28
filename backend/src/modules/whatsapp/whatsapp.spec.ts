@@ -35,6 +35,8 @@ describe('WhatsApp helpers & signature verification', () => {
     expect(verifyMetaSignature(raw, undefined, secret)).toBe(false);
     expect(verifyMetaSignature(Buffer.from('tampered'), validSig, secret)).toBe(false);
     expect(verifyMetaSignature(raw, validSig, '')).toBe(false);
+    const emptySig = `sha256=${createHmac('sha256', secret).update(Buffer.alloc(0)).digest('hex')}`;
+    expect(verifyMetaSignature(Buffer.alloc(0), emptySig, secret)).toBe(false);
   });
 
   it('parses inbound text, image, interactive replies, and status updates with dedup keys', () => {
@@ -764,6 +766,21 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
         required: true,
         schema: { type: 'string', example: '123456789' },
       });
+
+      const postOp = doc.paths['/api/v1/whatsapp/webhook']?.post;
+      expect(postOp).toBeDefined();
+      const postParams = (postOp!.parameters ?? []) as Array<Record<string, any>>;
+      expect(postParams).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: 'x-hub-signature-256',
+            in: 'header',
+            required: true,
+          }),
+        ]),
+      );
+      expect(postOp!.requestBody).toBeDefined();
+      expect((postOp!.responses as Record<string, any>)['401']).toBeDefined();
     } finally {
       await app.close();
     }

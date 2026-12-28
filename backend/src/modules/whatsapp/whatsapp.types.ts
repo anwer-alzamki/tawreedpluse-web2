@@ -125,7 +125,7 @@ export interface WhatsAppProductCard {
 }
 
 export function verifyMetaSignature(rawBody: Buffer | undefined, signatureHeader: string | undefined, appSecret: string): boolean {
-  if (!appSecret || !rawBody || !signatureHeader) return false;
+  if (!appSecret || !rawBody || !rawBody.length || !signatureHeader) return false;
   const trimmed = signatureHeader.trim();
   if (!trimmed.startsWith('sha256=')) return false;
   const providedHex = trimmed.slice('sha256='.length);

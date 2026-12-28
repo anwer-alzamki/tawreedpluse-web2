@@ -1996,6 +1996,58 @@ describe('WhatsApp AI Commerce Integration', () => {
         .send(signedInbound.raw);
       expect(missingSigPost.status).toBe(401);
 
+      // Empty body without signature (e.g. unsigned Swagger UI request) -> 401 with hasSignatureHeader=false, hasRawBody=false
+      const emptyUnsignedPost = await request(app.getHttpServer())
+        .post('/api/v1/whatsapp/webhook')
+        .set('Content-Type', 'application/json')
+        .send();
+      expect(emptyUnsignedPost.status).toBe(401);
+
+      // Exact raw-body bytes (not re-serialized JSON) must match signature: pretty-printed bytes signed -> 200; compact JSON with same signature -> 401
+      const prettyRaw = Buffer.from(
+        JSON.stringify(
+          {
+            object: 'whatsapp_business_account',
+            entry: [
+              {
+                changes: [
+                  {
+                    field: 'messages',
+                    value: {
+                      messaging_product: 'whatsapp',
+                      contacts: [{ wa_id: '967771918046', profile: { name: 'Raw Tester' } }],
+                      messages: [{ id: 'wamid.phase2.rawbytes.1', from: '967771918046', type: 'text', text: { body: 'raw check' } }],
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+      const prettySig = `sha256=${createHmac('sha256', WA_APP_SECRET).update(prettyRaw).digest('hex')}`;
+      const compactSameJson = Buffer.from(JSON.stringify(JSON.parse(prettyRaw.toString('utf8'))), 'utf8');
+      expect(prettyRaw.equals(compactSameJson)).toBe(false);
+
+      const compactMismatch = await request(app.getHttpServer())
+        .post('/api/v1/whatsapp/webhook')
+        .set('x-hub-signature-256', prettySig)
+        .set('Content-Type', 'application/json')
+        .send(compactSameJson.toString('utf8'));
+      expect(compactMismatch.status).toBe(401);
+
+      const exactPrettyOk = await request(app.getHttpServer())
+        .post('/api/v1/whatsapp/webhook')
+        .set('x-hub-signature-256', prettySig)
+        .set('Content-Type', 'application/json')
+        .send(prettyRaw.toString('utf8'));
+      expect(exactPrettyOk.status).toBe(200);
+      expect(exactPrettyOk.body.data).toMatchObject({ received: true, receiveOnly: true, accepted: 1, duplicates: 0 });
+      expect(fetchCalls).toHaveLength(0);
+
       // 8. Structured logs contain NO secrets, phone numbers, challenge values, or customer message text
       const allLogs = [...logSpy.mock.calls, ...warnSpy.mock.calls].flat().map(String).join('\n');
       expect(allLogs).toContain('whatsapp.inbound.received');

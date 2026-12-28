@@ -1,5 +1,5 @@
 import { Body, Controller, Get, Headers, HttpCode, Param, ParseIntPipe, Post, Query, Req, Res, StreamableFile } from '@nestjs/common';
-import { ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
+import { ApiBody, ApiHeader, ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { SkipThrottle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
 import { AdminApi, Public, RawResponse, RequirePermissions } from '../../common/decorators';
@@ -53,7 +53,30 @@ export class WhatsAppWebhookController {
   @Post()
   @SkipThrottle()
   @HttpCode(200)
-  @ApiOperation({ summary: 'Meta WhatsApp Cloud API inbound message and status webhook' })
+  @ApiOperation({
+    summary: 'Meta WhatsApp Cloud API inbound message and status webhook',
+    description:
+      'Requires raw JSON request body and a valid X-Hub-Signature-256 HMAC-SHA256 header signed with WHATSAPP_APP_SECRET. Unsigned or empty requests return HTTP 401.',
+  })
+  @ApiHeader({
+    name: 'x-hub-signature-256',
+    required: true,
+    description: 'HMAC-SHA256 signature of the exact raw request body formatted as sha256=<hex>',
+  })
+  @ApiBody({
+    required: true,
+    description: 'Meta WhatsApp Cloud API webhook notification payload',
+    schema: {
+      type: 'object',
+      required: ['object', 'entry'],
+      properties: {
+        object: { type: 'string', example: 'whatsapp_business_account' },
+        entry: { type: 'array', items: { type: 'object' } },
+      },
+    },
+  })
+  @ApiResponse({ status: 200, description: 'Webhook notification verified and processed' })
+  @ApiResponse({ status: 401, description: 'Missing/invalid X-Hub-Signature-256 header or empty/tampered raw body' })
   handle(
     @Req() req: RawBodyRequest,
     @Headers('x-hub-signature-256') signature: string | undefined,
