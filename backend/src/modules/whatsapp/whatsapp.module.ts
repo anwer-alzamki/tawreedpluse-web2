@@ -9,6 +9,9 @@ import { PaymentMethodsModule } from '../payment-methods/payment-methods.module'
 import { ProductsModule } from '../products/products.module';
 import { GeminiCommerceService } from './gemini-commerce.service';
 import { InvoicePdfService } from './invoice-pdf.service';
+import { SendZenClient } from './sendzen.client';
+import { SendZenWebhookController } from './sendzen.controller';
+import { SendZenService } from './sendzen.service';
 import { WhatsAppClient } from './whatsapp.client';
 import { WhatsAppCommerceToolsService } from './whatsapp-commerce.tools';
 import { AdminWhatsAppController, WhatsAppWebhookController } from './whatsapp.controller';
@@ -27,16 +30,18 @@ import { WholesaleQualificationService } from './wholesale-qualification.service
     SettingsModule,
     OrdersModule,
   ],
-  controllers: [WhatsAppWebhookController, AdminWhatsAppController],
+  controllers: [WhatsAppWebhookController, SendZenWebhookController, AdminWhatsAppController],
   providers: [
     WhatsAppClient,
+    SendZenClient,
     WhatsAppCustomerService,
     WholesaleQualificationService,
     InvoicePdfService,
     WhatsAppCommerceToolsService,
     GeminiCommerceService,
     WhatsAppService,
+    SendZenService,
   ],
-  exports: [WhatsAppService, WholesaleQualificationService, InvoicePdfService],
+  exports: [WhatsAppService, SendZenService, WholesaleQualificationService, InvoicePdfService],
 })
 export class WhatsAppModule {}

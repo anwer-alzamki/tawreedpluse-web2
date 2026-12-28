@@ -162,4 +162,116 @@ describe('WhatsApp configuration', () => {
       process.env = saved;
     }
   });
+
+  it('validates SendZen config safely, requires API key, webhook secret, and SENDZEN_TEST_RECIPIENTS in sandbox mode, and never leaks secrets', () => {
+    expect(() => validateEnv({ ...base, SENDZEN_ENABLED: 'false' })).not.toThrow();
+    expect(() => validateEnv({ ...base, SENDZEN_ENABLED: 'true' })).toThrow(
+      /SENDZEN_API_KEY, SENDZEN_WEBHOOK_SECRET/,
+    );
+    expect(() =>
+      validateEnv({ ...base, SENDZEN_ENABLED: 'true', SENDZEN_WEBHOOK_SECRET: 'sz-webhook-secret-123' }),
+    ).toThrow(/SENDZEN_API_KEY/);
+    expect(() =>
+      validateEnv({ ...base, SENDZEN_ENABLED: 'true', SENDZEN_API_KEY: 'sz-api-key-123' }),
+    ).toThrow(/SENDZEN_WEBHOOK_SECRET/);
+    expect(() =>
+      validateEnv({
+        ...base,
+        SENDZEN_ENABLED: 'true',
+        SENDZEN_API_KEY: 'sz-api-key-123',
+        SENDZEN_WEBHOOK_SECRET: 'sz-webhook-secret-123',
+      }),
+    ).toThrow(/SENDZEN_TEST_RECIPIENTS/);
+    expect(() =>
+      validateEnv({
+        ...base,
+        SENDZEN_ENABLED: 'true',
+        SENDZEN_TEST_MODE: 'true',
+        SENDZEN_TEST_RECIPIENTS: '   ',
+        SENDZEN_API_KEY: 'sz-api-key-123',
+        SENDZEN_WEBHOOK_SECRET: 'sz-webhook-secret-123',
+      }),
+    ).toThrow(/SENDZEN_TEST_RECIPIENTS/);
+    expect(() =>
+      validateEnv({
+        ...base,
+        SENDZEN_TEST_MODE: 'invalid-bool',
+      }),
+    ).toThrow(/SENDZEN_TEST_MODE/);
+    expect(() =>
+      validateEnv({
+        ...base,
+        SENDZEN_TEST_RECIPIENTS: '967771918046,not-a-phone',
+      }),
+    ).toThrow(/SENDZEN_TEST_RECIPIENTS/);
+    expect(() =>
+      validateEnv({
+        ...base,
+        SENDZEN_TEST_RECIPIENTS: '967771918046,,16315551234',
+      }),
+    ).toThrow(/SENDZEN_TEST_RECIPIENTS/);
+    expect(() =>
+      validateEnv({
+        ...base,
+        SENDZEN_TEST_RECIPIENTS: '123',
+      }),
+    ).toThrow(/7-15 digit/);
+
+    let errMsg = '';
+    try {
+      validateEnv({
+        ...base,
+        SENDZEN_ENABLED: 'true',
+        SENDZEN_API_KEY: 'secret-api-key-value',
+        SENDZEN_WEBHOOK_SECRET: 'secret-webhook-value',
+        SENDZEN_TEST_RECIPIENTS: '16315551234',
+        SENDZEN_BASE_URL: 'ftp://invalid.example.com',
+      });
+    } catch (err) {
+      errMsg = (err as Error).message;
+    }
+    expect(errMsg).toMatch(/SENDZEN_BASE_URL/);
+    expect(errMsg).not.toContain('secret-api-key-value');
+    expect(errMsg).not.toContain('secret-webhook-value');
+
+    const validSandboxEnv = {
+      ...base,
+      SENDZEN_ENABLED: 'true',
+      SENDZEN_TEST_MODE: 'true',
+      SENDZEN_TEST_RECIPIENTS: '+967 771 918 046, 16315551234',
+      SENDZEN_API_KEY: 'sz-test-key',
+      SENDZEN_WEBHOOK_SECRET: 'sz-test-secret',
+    };
+    expect(() => validateEnv(validSandboxEnv)).not.toThrow();
+
+    const saved = { ...process.env };
+    Object.assign(process.env, {
+      ...base,
+      SENDZEN_ENABLED: 'false',
+      SENDZEN_TEST_RECIPIENTS: '+967 771 918 046, 16315551234',
+      SENDZEN_API_KEY: 'sz-test-key',
+      SENDZEN_WEBHOOK_SECRET: 'sz-test-secret',
+    });
+    delete process.env.SENDZEN_TEST_MODE;
+    try {
+      expect(configuration().sendzen).toMatchObject({
+        enabled: false,
+        sandboxMode: true,
+        testRecipients: ['967771918046', '16315551234'],
+        baseUrl: 'https://api.sendzen.io',
+        processingMode: 'auto',
+        requestTimeoutMs: 12_000,
+      });
+    } finally {
+      process.env = saved;
+    }
+
+    const savedBad = { ...process.env };
+    Object.assign(process.env, { ...base, SENDZEN_TEST_RECIPIENTS: 'bad-entry' });
+    try {
+      expect(configuration().sendzen.testRecipients).toEqual([]);
+    } finally {
+      process.env = savedBad;
+    }
+  });
 });

@@ -45,12 +45,26 @@ export interface AppConfig {
   swaggerEnabled: boolean;
   ai: AiConfig;
   whatsapp: WhatsAppConfig;
+  sendzen: SendZenConfig;
   wholesale: WholesaleConfig;
 }
 
 export interface WholesaleConfig {
   hidePublicPrices: boolean;
   autoQualify: boolean;
+}
+
+/** SendZen WhatsApp Business API integration. Server-side only: never returned by any API. */
+export interface SendZenConfig {
+  enabled: boolean;
+  sandboxMode: boolean;
+  testRecipients: string[];
+  apiKey: string;
+  webhookSecret: string;
+  baseUrl: string;
+  fromNumber?: string;
+  processingMode: 'auto' | 'inline' | 'queue';
+  requestTimeoutMs: number;
 }
 
 /** WhatsApp Business Cloud API & Gemini Commerce integration. Server-side only. */
@@ -122,6 +136,7 @@ const AI_INT_RANGES: [string, number, number][] = [
   ['WHATSAPP_MAX_PRODUCT_CARDS', 1, 10],
   ['WHATSAPP_RATE_LIMIT_PER_MINUTE', 1, 1_000],
   ['WHATSAPP_RATE_LIMIT_PER_DAY', 1, 100_000],
+  ['SENDZEN_TIMEOUT_MS', 1_000, 120_000],
 ];
 
 export function validateEnv(env: Record<string, unknown>): Record<string, unknown> {
@@ -135,6 +150,7 @@ export function validateEnv(env: Record<string, unknown>): Record<string, unknow
   }
   validateAiEnv(env);
   validateWhatsAppEnv(env);
+  validateSendZenEnv(env);
   return env;
 }
 
@@ -215,6 +231,67 @@ export function validateWhatsAppEnv(env: Record<string, unknown>): void {
   if (/\s/.test(str('WHATSAPP_APP_SECRET'))) throw new Error('WHATSAPP_APP_SECRET must not contain whitespace');
   if (!/^\d{5,32}$/.test(configuredPhoneId)) {
     throw new Error('WHATSAPP_PHONE_NUMBER_ID must be numeric');
+  }
+}
+
+export function parseStrictSendZenAllowlist(raw: string | undefined): { valid: boolean; recipients: string[] } {
+  if (!raw || !raw.trim()) return { valid: true, recipients: [] };
+  const parts = raw.split(',').map((p) => p.trim());
+  const unique = new Set<string>();
+  for (const part of parts) {
+    if (!part) return { valid: false, recipients: [] };
+    if (!/^\+?[\d\s()-]+$/.test(part)) return { valid: false, recipients: [] };
+    const digits = part.replace(/\D/g, '');
+    if (digits.length < 7 || digits.length > 15) return { valid: false, recipients: [] };
+    unique.add(digits);
+  }
+  return { valid: true, recipients: [...unique] };
+}
+
+/** Fails startup on a broken SendZen WhatsApp integration configuration without leaking secrets. */
+export function validateSendZenEnv(env: Record<string, unknown>): void {
+  const str = (k: string) => (env[k] === undefined || env[k] === null ? '' : String(env[k]).trim());
+  const rawEnabled = str('SENDZEN_ENABLED').toLowerCase();
+  if (rawEnabled && !['1', 'true', 'yes', 'on', '0', 'false', 'no', 'off'].includes(rawEnabled)) {
+    throw new Error('SENDZEN_ENABLED must be true or false');
+  }
+  const rawTestMode = str('SENDZEN_TEST_MODE').toLowerCase();
+  if (rawTestMode && !['1', 'true', 'yes', 'on', '0', 'false', 'no', 'off'].includes(rawTestMode)) {
+    throw new Error('SENDZEN_TEST_MODE must be true or false');
+  }
+  const sandboxMode = bool(rawTestMode || undefined, true);
+
+  const allowlist = parseStrictSendZenAllowlist(str('SENDZEN_TEST_RECIPIENTS'));
+  if (!allowlist.valid) {
+    throw new Error('SENDZEN_TEST_RECIPIENTS entries must be comma-separated valid 7-15 digit E.164 phone numbers');
+  }
+
+  const mode = str('SENDZEN_PROCESSING_MODE').toLowerCase();
+  if (mode && !['auto', 'inline', 'queue'].includes(mode)) {
+    throw new Error('SENDZEN_PROCESSING_MODE must be auto, inline, or queue');
+  }
+
+  const baseUrl = str('SENDZEN_BASE_URL');
+  if (baseUrl && !/^https:\/\/[a-z0-9.-]+(?::\d+)?(?:\/.*)?$/i.test(baseUrl) && !/^http:\/\/(localhost|127\.0\.0\.1)(?::\d+)?(?:\/.*)?$/i.test(baseUrl)) {
+    throw new Error('SENDZEN_BASE_URL must be a valid HTTPS URL (or http://localhost for local tests)');
+  }
+
+  const fromNumber = str('SENDZEN_FROM_NUMBER').replace(/\D/g, '');
+  if (str('SENDZEN_FROM_NUMBER') && !/^[1-9][0-9]{0,3}[1-9][0-9]{9}$/.test(fromNumber) && !/^\d{7,15}$/.test(fromNumber)) {
+    throw new Error('SENDZEN_FROM_NUMBER must be a valid numeric E.164 phone number without +');
+  }
+
+  if (!bool(rawEnabled, false)) return;
+
+  const missingSendZen = ['SENDZEN_API_KEY', 'SENDZEN_WEBHOOK_SECRET'].filter((k) => !str(k));
+  if (missingSendZen.length) {
+    throw new Error(`SENDZEN_ENABLED=true requires ${missingSendZen.join(', ')} (or set SENDZEN_ENABLED=false)`);
+  }
+  if (/\s/.test(str('SENDZEN_API_KEY'))) throw new Error('SENDZEN_API_KEY must not contain whitespace');
+  if (/\s/.test(str('SENDZEN_WEBHOOK_SECRET'))) throw new Error('SENDZEN_WEBHOOK_SECRET must not contain whitespace');
+
+  if (sandboxMode && allowlist.recipients.length === 0) {
+    throw new Error('SENDZEN_ENABLED=true in sandbox mode requires at least one valid number in SENDZEN_TEST_RECIPIENTS');
   }
 }
 
@@ -423,6 +500,23 @@ export default (): AppConfig => {
       maxProductCards: int(e.WHATSAPP_MAX_PRODUCT_CARDS, 4),
       rateLimitPerMinute: int(e.WHATSAPP_RATE_LIMIT_PER_MINUTE, 12),
       rateLimitPerDay: int(e.WHATSAPP_RATE_LIMIT_PER_DAY, 150),
+    },
+    sendzen: {
+      enabled: bool(cleanEnv(e.SENDZEN_ENABLED), false),
+      sandboxMode: bool(cleanEnv(e.SENDZEN_TEST_MODE), true),
+      testRecipients: (() => {
+        const parsed = parseStrictSendZenAllowlist(cleanEnv(e.SENDZEN_TEST_RECIPIENTS));
+        return parsed.valid ? parsed.recipients : [];
+      })(),
+      apiKey: (cleanEnv(e.SENDZEN_API_KEY) ?? '').trim(),
+      webhookSecret: (cleanEnv(e.SENDZEN_WEBHOOK_SECRET) ?? '').trim(),
+      baseUrl: (cleanEnv(e.SENDZEN_BASE_URL) || 'https://api.sendzen.io').trim().replace(/\/$/, ''),
+      fromNumber: cleanEnv(e.SENDZEN_FROM_NUMBER)?.replace(/\D/g, '') || undefined,
+      processingMode: (() => {
+        const m = (cleanEnv(e.SENDZEN_PROCESSING_MODE) || 'auto').toLowerCase();
+        return m === 'inline' || m === 'queue' ? m : 'auto';
+      })(),
+      requestTimeoutMs: int(e.SENDZEN_TIMEOUT_MS, 12_000),
     },
     wholesale: {
       hidePublicPrices: bool(e.WHOLESALE_HIDE_PUBLIC_PRICES, true),
