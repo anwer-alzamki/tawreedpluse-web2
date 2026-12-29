@@ -920,3 +920,19 @@ export interface WhatsAppSandboxStatus {
   hasVerifyToken: boolean;
 }
 
+export interface WhatsAppAiDraftResponse {
+  conversationId: string;
+  draftText: string;
+  language: "ar" | "en";
+  productCards: Array<{
+    productId: string;
+    name: string;
+    price: string;
+    currency: string;
+    imageUrl?: string | null;
+  }>;
+  usedFallback: boolean;
+  requiresHumanReview: boolean;
+}
+
+

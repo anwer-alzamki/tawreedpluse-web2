@@ -1086,6 +1086,48 @@ export class WhatsAppService implements OnModuleInit {
     return { conversationId: id, markedRead: result.count };
   }
 
+  async generateConversationAiDraft(id: string, input?: { language?: 'ar' | 'en' }) {
+    const conv = await this.prisma.whatsAppConversation.findFirst({
+      where: {
+        id,
+        waCustomer: { customer: { deletedAt: null } },
+      },
+      select: {
+        id: true,
+        status: true,
+        draftCheckout: true,
+        waCustomer: {
+          select: {
+            customerId: true,
+            profileName: true,
+            customer: {
+              select: {
+                fullName: true,
+                qualificationStatus: true,
+              },
+            },
+          },
+        },
+      },
+    });
+    if (!conv) throw new NotFoundException('Conversation not found');
+
+    const draft = await this.geminiCommerce.generateDraftReply({
+      conversationId: conv.id,
+      customerId: conv.waCustomer.customerId,
+      customerName: conv.waCustomer.customer.fullName || conv.waCustomer.profileName || 'Customer',
+      conversationStatus: conv.status,
+      wholesaleStatus: conv.waCustomer.customer.qualificationStatus,
+      draftCheckout: (conv.draftCheckout as WhatsAppDraftCheckout | null) ?? {},
+      preferredLanguage: input?.language,
+    });
+
+    return {
+      conversationId: conv.id,
+      ...draft,
+    };
+  }
+
   async listWebhookEvents(page = 1, limit = 20) {
     const [rows, total] = await this.prisma.$transaction([
       this.prisma.whatsAppWebhookEvent.findMany({

@@ -1,6 +1,7 @@
 import { api } from "@/lib/api-client";
 import type { ListParams } from "@/types/api";
 import type {
+  WhatsAppAiDraftResponse,
   WhatsAppConversationDetail,
   WhatsAppConversationStatus,
   WhatsAppConversationSummary,
@@ -28,6 +29,8 @@ export const whatsappInboxService = {
     api.page<WhatsAppMessageItem>(`/admin/whatsapp/conversations/${id}/messages`, params),
   markRead: (id: string) =>
     api.patch<{ conversationId: string; markedRead: number }>(`/admin/whatsapp/conversations/${id}/read`, {}),
+  generateAiDraft: (id: string, body?: { language?: "ar" | "en" }) =>
+    api.post<WhatsAppAiDraftResponse>(`/admin/whatsapp/conversations/${id}/ai-draft`, body ?? {}),
   getSandboxStatus: () =>
     api.get<WhatsAppSandboxStatus>("/admin/whatsapp/sandbox-status"),
 };

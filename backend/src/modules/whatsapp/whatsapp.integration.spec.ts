@@ -2509,4 +2509,272 @@ describe('WhatsApp AI Commerce Integration', () => {
     expect(unreadOnlyRes.body.data.map((d: any) => d.id)).toEqual([convB.id]);
     expect(fetchCalls).toHaveLength(0);
   });
+
+  it('generates read-only AI drafts in Arabic and English with history context, tool safety, and zero outbound/DB mutations', async () => {
+    const adminToken = await jwt.signAsync({ sub: IDS.admin, typ: 'admin', email: 'admin@tawreedpluse.ye' }, { audience: JWT_AUDIENCE.admin });
+    const noWaToken = await jwt.signAsync({ sub: IDS.noPermAdmin, typ: 'admin', email: 'noperm@tawreedpluse.ye' }, { audience: JWT_AUDIENCE.admin });
+
+    const custAr = {
+      id: randomUUID(),
+      fullName: 'متجر عدن للورق',
+      phone: '+967771220001',
+      email: null,
+      avatar: null,
+      city: 'عدن',
+      passwordHash: 'hash',
+      status: CustomerStatus.ACTIVE,
+      qualificationStatus: WholesaleQualificationStatus.ELIGIBLE,
+      isWholesaleBuyer: true,
+      businessName: 'متجر عدن',
+      businessAddress: 'عدن - كريتر',
+      orderCount: 0,
+      totalSpend: D('0.00'),
+      lastOrderAt: null,
+      deletedAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const custEn = {
+      ...custAr,
+      id: randomUUID(),
+      fullName: 'Red Sea Trading',
+      phone: '+967771220002',
+      businessName: 'Red Sea Trading',
+    };
+    mock.state.customers.push(custAr, custEn);
+
+    const wcAr = {
+      id: randomUUID(),
+      waId: '967771220001',
+      phone: '+967771220001',
+      profileName: 'عدن',
+      locale: 'ar',
+      customerId: custAr.id,
+      lastSeenAt: new Date(),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const wcEn = {
+      id: randomUUID(),
+      waId: '967771220002',
+      phone: '+967771220002',
+      profileName: 'Red Sea',
+      locale: 'en',
+      customerId: custEn.id,
+      lastSeenAt: new Date(),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    mock.state.waCustomers.push(wcAr, wcEn);
+
+    const convAr = {
+      id: randomUUID(),
+      waCustomerId: wcAr.id,
+      status: 'ACTIVE',
+      stage: 'BROWSING',
+      draftCheckout: {},
+      lastOrderId: null,
+      lastMessageAt: new Date('2026-12-29T10:05:00.000Z'),
+      createdAt: new Date('2026-12-29T10:00:00.000Z'),
+      updatedAt: new Date('2026-12-29T10:05:00.000Z'),
+    };
+    const convEn = {
+      id: randomUUID(),
+      waCustomerId: wcEn.id,
+      status: 'ACTIVE',
+      stage: 'BROWSING',
+      draftCheckout: {},
+      lastOrderId: null,
+      lastMessageAt: new Date('2026-12-29T10:06:00.000Z'),
+      createdAt: new Date('2026-12-29T10:00:00.000Z'),
+      updatedAt: new Date('2026-12-29T10:06:00.000Z'),
+    };
+    mock.state.conversations.push(convAr as any, convEn as any);
+
+    mock.state.messages.push(
+      {
+        id: randomUUID(),
+        conversationId: convAr.id,
+        direction: 'INBOUND',
+        type: 'TEXT',
+        status: 'RECEIVED',
+        textBody: 'السلام عليكم كم سعر كرتون ورق A4؟',
+        mediaUrl: null,
+        mediaId: null,
+        errorCode: null,
+        errorMessage: null,
+        sentAt: null,
+        deliveredAt: null,
+        readAt: null,
+        createdAt: new Date('2026-12-29T10:01:00.000Z'),
+      } as any,
+      {
+        id: randomUUID(),
+        conversationId: convEn.id,
+        direction: 'INBOUND',
+        type: 'TEXT',
+        status: 'RECEIVED',
+        textBody: 'Hello, do you have A4 paper boxes in stock?',
+        mediaUrl: null,
+        mediaId: null,
+        errorCode: null,
+        errorMessage: null,
+        sentAt: null,
+        deliveredAt: null,
+        readAt: null,
+        createdAt: new Date('2026-12-29T10:02:00.000Z'),
+      } as any,
+      {
+        id: randomUUID(),
+        conversationId: convEn.id,
+        direction: 'INBOUND',
+        type: 'TEXT',
+        status: 'RECEIVED',
+        textBody: '10',
+        mediaUrl: null,
+        mediaId: null,
+        errorCode: null,
+        errorMessage: null,
+        sentAt: null,
+        deliveredAt: null,
+        readAt: null,
+        createdAt: new Date('2026-12-29T10:03:00.000Z'),
+      } as any,
+    );
+
+    const msgCountBefore = mock.state.messages.length;
+    const orderCountBefore = mock.state.orders.length;
+    const cartCountBefore = mock.state.cartItems.length;
+
+    // 1. Unauthorized & forbidden checks
+    const unauthRes = await request(app.getHttpServer()).post(`/api/v1/admin/whatsapp/conversations/${convAr.id}/ai-draft`).send({});
+    expect(unauthRes.status).toBe(401);
+
+    const forbiddenRes = await request(app.getHttpServer())
+      .post(`/api/v1/admin/whatsapp/conversations/${convAr.id}/ai-draft`)
+      .set('Authorization', `Bearer ${noWaToken}`)
+      .send({});
+    expect(forbiddenRes.status).toBe(403);
+
+    // 2. Unknown conversation returns 404
+    const missingRes = await request(app.getHttpServer())
+      .post(`/api/v1/admin/whatsapp/conversations/${randomUUID()}/ai-draft`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({});
+    expect(missingRes.status).toBe(404);
+
+    // 3. Arabic draft generation with read-only tool inspection & Adeni persona prompt
+    process.env.GEMINI_AI_ENABLED = 'true';
+    process.env.GEMINI_API_KEY = 'test-gemini-key-for-draft-spec';
+    const geminiBodies: any[] = [];
+    global.fetch = jest.fn(async (url: any, init?: any) => {
+      const urlStr = String(url);
+      if (urlStr.includes('generativelanguage.googleapis.com')) {
+        const parsed = JSON.parse(init?.body ?? '{}');
+        geminiBodies.push(parsed);
+        const lastContents = parsed.contents ?? [];
+        const lastUserText = JSON.stringify(lastContents);
+        const isEnglish = lastUserText.includes('A4 paper boxes');
+        const replyText = isEnglish
+          ? 'Yes, we have A4 paper boxes available in stock. Let me know how many boxes you need.'
+          : 'حياك الله يا غالي! متوفر عندنا ورق A4 بسعر الجملة، كم كرتون تحتاج؟';
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: JSON.stringify({ replyText, productIdsToShow: [], quickAction: 'NONE' }) }] }, finishReason: 'STOP' }],
+            }),
+        } as any;
+      }
+      fetchCalls.push({ url: urlStr, body: init?.body ? JSON.parse(String(init.body)) : null });
+      return { ok: true, status: 200, text: async () => '{}' } as any;
+    }) as any;
+
+    const arRes = await request(app.getHttpServer())
+      .post(`/api/v1/admin/whatsapp/conversations/${convAr.id}/ai-draft`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({});
+    expect(arRes.status).toBe(201);
+    expect(arRes.body.data).toMatchObject({
+      conversationId: convAr.id,
+      language: 'ar',
+      usedFallback: false,
+      requiresHumanReview: true,
+    });
+    expect(arRes.body.data.draftText).toContain('حياك الله');
+    const declaredTools = geminiBodies[0].tools?.[0]?.functionDeclarations?.map((d: any) => d.name) ?? [];
+    expect(declaredTools).toEqual(['search_products', 'get_product_details', 'check_inventory']);
+    expect(declaredTools).not.toContain('confirm_order');
+    expect(declaredTools).not.toContain('add_to_cart');
+    expect(declaredTools).not.toContain('calculate_cart');
+    expect(geminiBodies[0].systemInstruction?.parts?.[0]?.text).toContain('Aden, Yemen');
+
+    // 4. English draft generation + short numeric message ("10") inherits last known English language & includes history
+    const enRes = await request(app.getHttpServer())
+      .post(`/api/v1/admin/whatsapp/conversations/${convEn.id}/ai-draft`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({});
+    expect(enRes.status).toBe(201);
+    expect(enRes.body.data).toMatchObject({
+      conversationId: convEn.id,
+      language: 'en',
+      usedFallback: false,
+      requiresHumanReview: true,
+    });
+    expect(enRes.body.data.draftText).toContain('A4 paper boxes');
+    expect(JSON.stringify(geminiBodies[1].contents)).toContain('Hello, do you have A4 paper boxes in stock?');
+
+    // 5. Read-only tool execution guard blocks mutating tools directly
+    const toolsSvc = app.get(WhatsAppCommerceToolsService);
+    const blockedConfirm = await toolsSvc.executeTool(
+      'confirm_order',
+      { confirmed: true },
+      {
+        conversationId: convAr.id,
+        customerId: custAr.id,
+        lang: 'ar',
+        model: 'gemini-flash-lite-latest',
+        allowOrderConfirmation: false,
+        readOnlyDraft: true,
+        discoveredProducts: new Map(),
+        draftCheckout: {},
+      },
+    );
+    expect(blockedConfirm).toMatchObject({ ok: false, errorCode: 'TOOL_DISABLED_IN_DRAFT_MODE' });
+
+    // 6. Gemini timeout falls back cleanly without failing
+    global.fetch = jest.fn(async (url: any) => {
+      const urlStr = String(url);
+      if (urlStr.includes('generativelanguage.googleapis.com')) {
+        const err = new Error('Timed out');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+      fetchCalls.push({ url: urlStr, body: null });
+      return { ok: true, status: 200, text: async () => '{}' } as any;
+    }) as any;
+
+    const fallbackRes = await request(app.getHttpServer())
+      .post(`/api/v1/admin/whatsapp/conversations/${convAr.id}/ai-draft`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({});
+    expect(fallbackRes.status).toBe(201);
+    expect(fallbackRes.body.data).toMatchObject({
+      conversationId: convAr.id,
+      language: 'ar',
+      usedFallback: true,
+      requiresHumanReview: true,
+    });
+    expect(fallbackRes.body.data.draftText.length).toBeGreaterThan(10);
+
+    // 7. Zero outbound WhatsApp calls, zero persisted messages, zero order/cart mutations
+    expect(fetchCalls).toHaveLength(0);
+    expect(mock.state.messages).toHaveLength(msgCountBefore);
+    expect(mock.state.orders).toHaveLength(orderCountBefore);
+    expect(mock.state.cartItems).toHaveLength(cartCountBefore);
+
+    delete process.env.GEMINI_AI_ENABLED;
+    delete process.env.GEMINI_API_KEY;
+  });
 });

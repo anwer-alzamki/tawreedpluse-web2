@@ -34,3 +34,10 @@ export class WhatsAppMessageQueryDto extends PaginationDto {
   @IsIn(['asc', 'desc'])
   override sortOrder: 'asc' | 'desc' = 'asc';
 }
+
+export class WhatsAppAiDraftDto {
+  @ApiPropertyOptional({ enum: ['ar', 'en'], description: 'Optional preferred language override for the generated draft' })
+  @IsOptional()
+  @IsIn(['ar', 'en'])
+  language?: 'ar' | 'en';
+}

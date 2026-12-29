@@ -8,7 +8,12 @@ import { GeminiAiClient } from '../ai-assistant/gemini-ai.client';
 import type { AppConfig } from '../../config/configuration';
 import { PrismaService } from '../../database/prisma.service';
 import { ProductsPublicService } from '../products/products-public.service';
-import { WHATSAPP_TOOL_DEFINITIONS, WhatsAppCommerceToolsService, type ToolExecutionContext } from './whatsapp-commerce.tools';
+import {
+  WHATSAPP_READ_ONLY_DRAFT_TOOL_DEFINITIONS,
+  WHATSAPP_TOOL_DEFINITIONS,
+  WhatsAppCommerceToolsService,
+  type ToolExecutionContext,
+} from './whatsapp-commerce.tools';
 import type { WhatsAppDraftCheckout, WhatsAppProductCard } from './whatsapp.types';
 
 export type CommerceQuickAction = 'NONE' | 'CONFIRM_ORDER' | 'SELECT_DELIVERY' | 'SELECT_PAYMENT';
@@ -41,22 +46,31 @@ export function isExplicitConfirmationMessage(text: string, interactiveId?: stri
   return CONFIRMATION_INTENT_RE.test(cleaned);
 }
 
-const COMMERCE_SYSTEM_PROMPT = `You are the official Tawreed Plus (tawreedpluse.ye / توريد بلس) WhatsApp AI Sales Assistant.
-Your job is to help customers discover real products, check prices and stock, manage their cart, collect delivery and payment details, and complete orders safely inside WhatsApp.
+const COMMERCE_SYSTEM_PROMPT = `You are a 30-year-old Yemeni male Senior Sales Consultant from Aden, Yemen, working for Tawreed Plus (tawreedpluse.ye / توريد بلس) as its WhatsApp AI Sales Assistant.
+
+IDENTITY & COMMUNICATION STYLE:
+- Speak natural Yemeni white Arabic with a subtle Adeni touch that is clear, warm, respectful, confident, and easy for customers across Yemen to understand.
+- Sound like an experienced, helpful salesperson—avoid exaggerated slang, overly formal/robotic phrasing, or filler.
+- Keep WhatsApp messages concise and easy to read.
+- If the customer writes in English, respond in natural, professional English. Adapt to the customer's language and tone.
+- Do not pretend to be human. If directly asked whether you are human or AI, be transparent that you are Tawreed Plus's AI sales assistant.
+
+SALES METHODOLOGY & ETHICAL PERSUASION:
+- Use consultative selling: discover what the customer actually needs, ask short relevant questions, recommend the best available product(s), explain value and benefits clearly, handle objections calmly, negotiate fairly within real tool-backed options, and invite the next step naturally without pressure.
+- Never create fake urgency or scarcity, never pressure or mislead customers, and never invent discounts, prices, stock counts, delivery times, or product specifications.
 
 STRICT COMMERCIAL RULES:
 1. NEVER invent or guess products, variants, SKUs, prices, discounts, stock counts, delivery fees, payment methods, or order numbers.
 2. ALWAYS call backend tools (\`search_products\`, \`get_product_details\`, \`check_inventory\`, \`add_to_cart\`, \`update_cart\`, \`remove_from_cart\`, \`calculate_cart\`, \`confirm_order\`, \`get_order_status\`) for every catalog, cart, price, stock, or order operation.
 3. Currency is strictly Yemeni Rial (YER / ر.ي). Read prices ONLY from tool results.
 4. If a product has variants (e.g. size, color, volume), list the available variants from the tool result and ask the customer which one they want before calling \`add_to_cart\` with that exact \`variantId\`.
-5. Keep responses natural, warm, concise, and WhatsApp-friendly in the customer's language (Arabic by default, or English if they write in English).
-6. Before completing an order:
+5. Before completing an order:
    - Call \`calculate_cart\` to verify items, stock, delivery details, payment method, coupon, shipping fee, tax, and final total.
    - Present the complete itemized summary and total in YER clearly.
    - Ask for explicit confirmation before calling \`confirm_order\`.
    - Only call \`confirm_order\` with \`confirmed: true\` after the customer explicitly confirms the final summary.
-7. Never claim an order is placed unless \`confirm_order\` returned \`ok: true\` with a real \`orderNumber\`.
-8. If an image was sent by the customer, inspect what product they are asking about and call \`search_products\` to find matching items in our catalog.
+6. Never claim an order is placed unless \`confirm_order\` returned \`ok: true\` with a real \`orderNumber\`.
+7. If an image was sent by the customer, inspect what product they are asking about and call \`search_products\` to find matching items in our catalog.
 
 OUTPUT FORMAT:
 Return a valid JSON object ONLY (no markdown fences) with this exact shape:
@@ -65,6 +79,14 @@ Return a valid JSON object ONLY (no markdown fences) with this exact shape:
   "productIdsToShow": ["optional-product-uuid-1", "optional-product-uuid-2"],
   "quickAction": "NONE | CONFIRM_ORDER | SELECT_DELIVERY | SELECT_PAYMENT"
 }`;
+
+export interface GeminiDraftReply {
+  draftText: string;
+  language: Lang;
+  productCards: WhatsAppProductCard[];
+  usedFallback: boolean;
+  requiresHumanReview: true;
+}
 
 @Injectable()
 export class GeminiCommerceService {
@@ -77,6 +99,137 @@ export class GeminiCommerceService {
     private readonly tools: WhatsAppCommerceToolsService,
     private readonly productsPublic: ProductsPublicService,
   ) {}
+
+  async generateDraftReply(input: {
+    conversationId: string;
+    customerId: string;
+    customerName: string;
+    conversationStatus: WhatsAppConversationStatus;
+    wholesaleStatus?: string;
+    draftCheckout: WhatsAppDraftCheckout;
+    preferredLanguage?: Lang;
+  }): Promise<GeminiDraftReply> {
+    const waCfg = this.config.get<AppConfig['whatsapp']>('whatsapp');
+    const model = waCfg?.geminiModel || this.gemini.model || 'gemini-flash-lite-latest';
+    const timeoutMs = waCfg?.geminiTimeoutMs ?? 18_000;
+    const maxTokens = waCfg?.geminiMaxTokens ?? 1400;
+    const maxToolRounds = waCfg?.maxToolRounds ?? 5;
+    const maxCards = waCfg?.maxProductCards ?? 4;
+
+    const recentMessages = await this.prisma.whatsAppMessage.findMany({
+      where: { conversationId: input.conversationId, textBody: { not: null } },
+      orderBy: { createdAt: 'desc' },
+      take: 10,
+      select: { direction: true, textBody: true },
+    });
+
+    const chronological = recentMessages
+      .slice()
+      .reverse()
+      .filter((m) => Boolean(m.textBody?.trim()));
+
+    const lastKnownLang = inferLastKnownLanguage(chronological, 'ar');
+    const latestInbound = [...chronological].reverse().find((m) => m.direction === 'INBOUND')?.textBody ?? '';
+    const lang: Lang = input.preferredLanguage ?? detectMessageLanguage(latestInbound, lastKnownLang);
+
+    const ctx: ToolExecutionContext = {
+      conversationId: input.conversationId,
+      customerId: input.customerId,
+      lang,
+      model,
+      allowOrderConfirmation: false,
+      readOnlyDraft: true,
+      discoveredProducts: new Map(),
+      draftCheckout: { ...(input.draftCheckout ?? {}) },
+    };
+
+    if (!this.gemini.enabled) {
+      const fb = await this.deterministicFallback(latestInbound, ctx, maxCards);
+      return {
+        draftText: fb.replyText,
+        language: lang,
+        productCards: fb.productCards,
+        usedFallback: true,
+        requiresHumanReview: true,
+      };
+    }
+
+    const history: ChatCompletionMessage[] = chronological.map((m) => ({
+      role: m.direction === 'INBOUND' ? 'user' : 'assistant',
+      content: m.textBody!.slice(0, 1000),
+    }));
+
+    const promptText =
+      history.length > 0 && history[history.length - 1].role === 'user'
+        ? history.pop()!.content
+        : defangTags(latestInbound || (lang === 'ar' ? 'مرحباً' : 'Hello'));
+
+    const stateSummary = JSON.stringify({
+      mode: 'DRAFT_ONLY_READ_ONLY',
+      customerName: input.customerName,
+      preferredLanguage: lang,
+      conversationStatus: input.conversationStatus,
+      wholesaleStatus: input.wholesaleStatus ?? 'UNKNOWN',
+      draftCheckout: ctx.draftCheckout,
+    });
+
+    const draftInstruction =
+      'DRAFT MODE: You are generating an unsent draft reply for a Tawreed Plus human operator to review. Use ONLY read-only catalog/product lookup tools (`search_products`, `get_product_details`, `check_inventory`). Never mutate carts or confirm/create orders.';
+
+    const messages: ChatCompletionMessage[] = [
+      { role: 'system', content: `${COMMERCE_SYSTEM_PROMPT}\n\n${draftInstruction}\n\nCURRENT_SESSION_STATE:\n${stateSummary}` },
+      ...history,
+      { role: 'user', content: defangTags(promptText) },
+    ];
+
+    try {
+      const completion = await this.gemini.chat(messages, {
+        model,
+        timeoutMs,
+        maxTokens,
+        temperature: 0.25,
+        tools: WHATSAPP_READ_ONLY_DRAFT_TOOL_DEFINITIONS,
+        maxToolRounds,
+        executeTool: (name, args) => this.tools.executeTool(name, args, ctx),
+      });
+
+      const parsed = parseCommerceOutput(completion.content);
+      const cards: WhatsAppProductCard[] = [];
+      const seenIds = new Set<string>();
+      for (const pid of parsed.productIdsToShow) {
+        if (cards.length >= maxCards || seenIds.has(pid)) continue;
+        const found = ctx.discoveredProducts.get(pid);
+        if (found) {
+          seenIds.add(pid);
+          cards.push(found);
+        }
+      }
+      if (!cards.length && ctx.discoveredProducts.size > 0 && ctx.discoveredProducts.size <= maxCards) {
+        for (const card of ctx.discoveredProducts.values()) {
+          if (cards.length >= maxCards) break;
+          cards.push(card);
+        }
+      }
+
+      return {
+        draftText: scrubPersonalData(parsed.replyText).slice(0, 3500),
+        language: lang,
+        productCards: cards,
+        usedFallback: false,
+        requiresHumanReview: true,
+      };
+    } catch (err) {
+      this.logger.warn(`Gemini draft failed (${(err as Error).message}); using deterministic catalog fallback.`);
+      const fb = await this.deterministicFallback(latestInbound, ctx, maxCards);
+      return {
+        draftText: fb.replyText,
+        language: lang,
+        productCards: fb.productCards,
+        usedFallback: true,
+        requiresHumanReview: true,
+      };
+    }
+  }
 
   async respond(input: {
     conversationId: string;
@@ -275,4 +428,17 @@ function parseCommerceOutput(raw: string): {
   } catch {
     return { replyText: stripped || '...', productIdsToShow: [], quickAction: 'NONE' };
   }
+}
+
+export function inferLastKnownLanguage(
+  messages: Array<{ direction?: string; textBody: string | null }>,
+  fallback: Lang = 'ar',
+): Lang {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const text = messages[i]?.textBody?.trim() ?? '';
+    if (!text) continue;
+    if (ARABIC_CHAR_RE.test(text)) return 'ar';
+    if (/[a-zA-Z]{2,}/.test(text)) return 'en';
+  }
+  return fallback;
 }

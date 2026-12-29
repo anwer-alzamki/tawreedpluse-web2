@@ -1494,6 +1494,12 @@ const ar: Dictionary = {
     stage: "المرحلة",
     messagesTotal: "{count} رسالة",
     refresh: "تحديث",
+    generateAiDraft: "توليد مسودة ذكاء اصطناعي",
+    generatingAiDraft: "جارٍ توليد المسودة…",
+    aiDraftBadge: "مسودة مولدة بالذكاء الاصطناعي · تتطلب مراجعة بشرية",
+    aiDraftFallbackNotice: "تم التوليد عبر بحث الكتالوج الاحتياطي (Gemini غير مفعّل أو غير متاح حالياً).",
+    aiDraftError: "تعذر توليد مسودة الذكاء الاصطناعي. يرجى المحاولة مرة أخرى.",
+    clearDraft: "مسح",
   },
 };
 

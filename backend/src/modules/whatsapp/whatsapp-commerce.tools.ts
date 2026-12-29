@@ -28,12 +28,19 @@ export interface ToolExecutionContext {
   lang: Lang;
   model: string;
   allowOrderConfirmation: boolean;
+  readOnlyDraft?: boolean;
   discoveredProducts: Map<string, WhatsAppProductCard>;
   draftCheckout: WhatsAppDraftCheckout;
   createdOrderId?: string;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export const READ_ONLY_DRAFT_TOOL_NAMES = new Set<string>([
+  'search_products',
+  'get_product_details',
+  'check_inventory',
+]);
 
 export const WHATSAPP_TOOL_DEFINITIONS: AiToolDefinition[] = [
   {
@@ -164,6 +171,10 @@ export const WHATSAPP_TOOL_DEFINITIONS: AiToolDefinition[] = [
   },
 ];
 
+export const WHATSAPP_READ_ONLY_DRAFT_TOOL_DEFINITIONS: AiToolDefinition[] = WHATSAPP_TOOL_DEFINITIONS.filter((tool) =>
+  READ_ONLY_DRAFT_TOOL_NAMES.has(tool.name),
+);
+
 @Injectable()
 export class WhatsAppCommerceToolsService {
   constructor(
@@ -203,22 +214,24 @@ export class WhatsAppCommerceToolsService {
       };
     }
 
-    await this.prisma.aiToolLog
-      .create({
-        data: {
-          conversationId: ctx.conversationId,
-          customerId: ctx.customerId,
-          provider: 'gemini',
-          model: ctx.model,
-          toolName: name,
-          args: redact(args) as Prisma.InputJsonValue,
-          resultSummary: summarizeToolResult(result) as Prisma.InputJsonValue,
-          success,
-          errorMessage: errorMessage?.slice(0, 500),
-          durationMs: Date.now() - started,
-        },
-      })
-      .catch(() => undefined);
+    if (!ctx.readOnlyDraft) {
+      await this.prisma.aiToolLog
+        .create({
+          data: {
+            conversationId: ctx.conversationId,
+            customerId: ctx.customerId,
+            provider: 'gemini',
+            model: ctx.model,
+            toolName: name,
+            args: redact(args) as Prisma.InputJsonValue,
+            resultSummary: summarizeToolResult(result) as Prisma.InputJsonValue,
+            success,
+            errorMessage: errorMessage?.slice(0, 500),
+            durationMs: Date.now() - started,
+          },
+        })
+        .catch(() => undefined);
+    }
 
     return result;
   }
@@ -228,6 +241,14 @@ export class WhatsAppCommerceToolsService {
     args: Record<string, unknown>,
     ctx: ToolExecutionContext,
   ): Promise<Record<string, unknown>> {
+    if (ctx.readOnlyDraft && !READ_ONLY_DRAFT_TOOL_NAMES.has(name)) {
+      return {
+        ok: false,
+        errorCode: 'TOOL_DISABLED_IN_DRAFT_MODE',
+        message: `Tool ${name} is disabled in read-only AI draft mode`,
+      };
+    }
+
     // Defense-in-depth: never allow wholesale prices, catalog searches, cart actions, or order creation before ELIGIBLE status.
     await this.qualification.assertEligible(ctx.customerId);
 

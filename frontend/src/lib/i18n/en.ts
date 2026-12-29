@@ -1492,6 +1492,12 @@ const en = {
     stage: "Stage",
     messagesTotal: "{count} messages",
     refresh: "Refresh",
+    generateAiDraft: "Generate AI Draft",
+    generatingAiDraft: "Generating draft…",
+    aiDraftBadge: "AI-generated draft · Requires human review",
+    aiDraftFallbackNotice: "Generated using catalog fallback (live Gemini unavailable or disabled).",
+    aiDraftError: "Could not generate AI draft. Please try again.",
+    clearDraft: "Clear",
   },
 };
 

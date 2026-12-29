@@ -3,7 +3,7 @@ import { ApiBody, ApiHeader, ApiOperation, ApiQuery, ApiResponse, ApiTags } from
 import { SkipThrottle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
 import { AdminApi, Public, RawResponse, RequirePermissions } from '../../common/decorators';
-import { WhatsAppConversationQueryDto, WhatsAppMessageQueryDto } from './dto/whatsapp-inbox.dto';
+import { WhatsAppAiDraftDto, WhatsAppConversationQueryDto, WhatsAppMessageQueryDto } from './dto/whatsapp-inbox.dto';
 import { InvoicePdfService } from './invoice-pdf.service';
 import { WhatsAppService } from './whatsapp.service';
 import type { MetaWebhookPayload } from './whatsapp.types';
@@ -131,6 +131,16 @@ export class AdminWhatsAppController {
   @ApiOperation({ summary: 'Mark inbound messages in a WhatsApp conversation as read in the dashboard database' })
   markRead(@Param('id', ParseUUIDPipe) id: string) {
     return this.whatsapp.markConversationAsRead(id);
+  }
+
+  @Post('conversations/:id/ai-draft')
+  @RequirePermissions('whatsapp:view')
+  @ApiOperation({ summary: 'Generate an unsent Gemini AI draft reply for human review without sending or mutating orders/carts' })
+  generateAiDraft(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: WhatsAppAiDraftDto,
+  ) {
+    return this.whatsapp.generateConversationAiDraft(id, dto);
   }
 
   @Get('events')

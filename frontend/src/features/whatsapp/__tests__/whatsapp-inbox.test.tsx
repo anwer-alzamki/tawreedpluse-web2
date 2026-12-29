@@ -44,6 +44,7 @@ jest.mock("@/services/whatsapp.service", () => ({
     getConversation: jest.fn(),
     listMessages: jest.fn(),
     markRead: jest.fn(),
+    generateAiDraft: jest.fn(),
     getSandboxStatus: jest.fn(),
   },
 }));
@@ -297,12 +298,13 @@ describe("WhatsApp Inbox helpers & views", () => {
     expect(html).toContain("أهلاً بكم في توريد بلس");
     expect(html).toContain("Inbound");
     expect(html).toContain("Outbound");
+    expect(html).toContain("Generate AI Draft");
     expect(html).toContain("Sending is not enabled yet");
-    expect(html).toMatch(/<textarea[^>]*disabled/);
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*aria-disabled="true"/);
     expect(html).toContain('aria-disabled="true"');
   });
 
-  it("renders Arabic RTL layout and disabled composer notice cleanly when locale is ar", () => {
+  it("renders Arabic RTL layout, Generate AI Draft button, and disabled Send button when locale is ar", () => {
     usePreferences.setState({ locale: "ar" });
     const convPage: Paginated<WhatsAppConversationSummary> = {
       data: [CONV_1],
@@ -321,7 +323,44 @@ describe("WhatsApp Inbox helpers & views", () => {
     expect(html).toContain('dir="rtl"');
     expect(html).toContain("صندوق وارد واتساب");
     expect(html).toContain("وضع القراءة فقط");
+    expect(html).toContain("توليد مسودة ذكاء اصطناعي");
     expect(html).toContain("الإرسال غير مفعّل بعد");
-    expect(html).toMatch(/<textarea[^>]*disabled/);
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*aria-disabled="true"/);
+  });
+
+  it("calls POST /admin/whatsapp/conversations/:id/ai-draft via whatsappInboxService without sending messages", async () => {
+    const { api } = await import("@/lib/api-client");
+    const { whatsappInboxService: realService } = jest.requireActual<typeof import("@/services/whatsapp.service")>(
+      "@/services/whatsapp.service",
+    );
+    const postSpy = jest.spyOn(api, "post").mockResolvedValueOnce({
+      conversationId: CONV_1.id,
+      draftText: "حياك الله! متوفر عندنا ورق A4 بسعر الجملة.",
+      language: "ar",
+      productCards: [],
+      usedFallback: false,
+      requiresHumanReview: true,
+    });
+
+    const result = await realService.generateAiDraft(CONV_1.id, { language: "ar" });
+    expect(postSpy).toHaveBeenCalledWith(`/admin/whatsapp/conversations/${CONV_1.id}/ai-draft`, { language: "ar" });
+    expect(result.requiresHumanReview).toBe(true);
+    expect(result.draftText).toContain("ورق A4");
+    postSpy.mockRestore();
+  });
+
+  it("provides localized AI draft loading, error, human-review badge, and editable composer labels in EN and AR", async () => {
+    const en = (await import("@/lib/i18n/en")).default;
+    const ar = (await import("@/lib/i18n/ar")).default;
+
+    expect(en.whatsappInbox.generateAiDraft).toBe("Generate AI Draft");
+    expect(en.whatsappInbox.generatingAiDraft).toContain("Generating");
+    expect(en.whatsappInbox.aiDraftBadge).toContain("Requires human review");
+    expect(en.whatsappInbox.aiDraftError).toContain("Could not generate");
+
+    expect(ar.whatsappInbox.generateAiDraft).toBe("توليد مسودة ذكاء اصطناعي");
+    expect(ar.whatsappInbox.generatingAiDraft).toContain("جارٍ");
+    expect(ar.whatsappInbox.aiDraftBadge).toContain("تتطلب مراجعة بشرية");
+    expect(ar.whatsappInbox.aiDraftError).toContain("تعذر");
   });
 });

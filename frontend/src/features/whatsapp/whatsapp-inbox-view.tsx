@@ -21,6 +21,7 @@ import {
   Search,
   Send,
   ShoppingBag,
+  Sparkles,
   UserRound,
   X,
 } from "lucide-react";
@@ -32,6 +33,7 @@ import { useApiMutation } from "@/hooks/use-api-mutation";
 import { Can } from "@/components/layout/require-permission";
 import { whatsappInboxService } from "@/services/whatsapp.service";
 import type {
+  WhatsAppAiDraftResponse,
   WhatsAppConversationDetail,
   WhatsAppConversationStatus,
   WhatsAppConversationSummary,
@@ -347,6 +349,8 @@ export function WhatsAppInboxView() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [messagePage, setMessagePage] = useState(1);
   const [mobilePane, setMobilePane] = useState<MobilePane>("list");
+  const [draftText, setDraftText] = useState("");
+  const [draftMeta, setDraftMeta] = useState<Pick<WhatsAppAiDraftResponse, "language" | "usedFallback" | "requiresHumanReview"> | null>(null);
 
   const conversationQuery = useMemo(() => {
     const q: Record<string, string | number | boolean | undefined> = { ...list.query };
@@ -395,6 +399,17 @@ export function WhatsAppInboxView() {
     invalidate: [["whatsapp", "conversations"], ["whatsapp", "conversation"]],
   });
 
+  const generateDraft = useApiMutation((id: string) => whatsappInboxService.generateAiDraft(id), {
+    onSuccess: (res) => {
+      setDraftText(res.draftText);
+      setDraftMeta({
+        language: res.language,
+        usedFallback: res.usedFallback,
+        requiresHumanReview: res.requiresHumanReview,
+      });
+    },
+  });
+
   const orderedMessages = useMemo(
     () => sortChronologicalMessages(messagesQuery.data?.data ?? []),
     [messagesQuery.data?.data],
@@ -413,6 +428,9 @@ export function WhatsAppInboxView() {
     setSelectedId(id);
     setMessagePage(1);
     setMobilePane("messages");
+    setDraftText("");
+    setDraftMeta(null);
+    generateDraft.reset();
   };
 
   const handleClearFilters = () => {
@@ -742,22 +760,73 @@ export function WhatsAppInboxView() {
                 )}
               </div>
 
-              {/* Disabled manual reply composer (read-only phase preparation only) */}
+              {/* AI Draft composer preview (read-only outbound: sending remains disabled) */}
               <div className="border-t border-border bg-muted/25 p-3">
-                <label htmlFor="wa-disabled-composer" className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                  <Lock className="h-3.5 w-3.5" aria-hidden />
-                  {t("whatsappInbox.composerLabel")}
-                </label>
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <label htmlFor="wa-disabled-composer" className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                    <Lock className="h-3.5 w-3.5" aria-hidden />
+                    {t("whatsappInbox.composerLabel")}
+                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {draftText && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          setDraftText("");
+                          setDraftMeta(null);
+                          generateDraft.reset();
+                        }}
+                      >
+                        {t("whatsappInbox.clearDraft")}
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      loading={generateDraft.isPending}
+                      disabled={!activeConversationId || generateDraft.isPending}
+                      onClick={() => {
+                        if (activeConversationId) generateDraft.mutate(activeConversationId);
+                      }}
+                    >
+                      <Sparkles className="h-3.5 w-3.5" aria-hidden />
+                      {generateDraft.isPending ? t("whatsappInbox.generatingAiDraft") : t("whatsappInbox.generateAiDraft")}
+                    </Button>
+                  </div>
+                </div>
+
+                {draftMeta && (
+                  <div className="mb-2 flex flex-wrap items-center gap-2">
+                    <Badge variant="info" className="gap-1">
+                      <Sparkles className="h-3 w-3" aria-hidden />
+                      {t("whatsappInbox.aiDraftBadge")}
+                    </Badge>
+                    {draftMeta.usedFallback && (
+                      <span className="text-xs text-muted-foreground">{t("whatsappInbox.aiDraftFallbackNotice")}</span>
+                    )}
+                  </div>
+                )}
+
+                {generateDraft.isError && (
+                  <div role="alert" className="mb-2 flex items-center gap-1.5 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                    <span>{t("whatsappInbox.aiDraftError")}</span>
+                  </div>
+                )}
+
                 <div className="flex items-end gap-2">
                   <Textarea
                     id="wa-disabled-composer"
-                    rows={2}
-                    disabled
-                    readOnly
-                    value=""
+                    rows={3}
+                    dir="auto"
+                    value={draftText}
+                    onChange={(e) => setDraftText(e.target.value)}
                     placeholder={t("whatsappInbox.composerPlaceholder")}
                     aria-describedby="wa-composer-disabled-hint"
-                    className="min-h-[54px] resize-none bg-muted/60"
+                    className="min-h-[68px] resize-y bg-background"
                   />
                   <Button type="button" disabled aria-disabled="true" className="shrink-0">
                     <Send className="h-4 w-4" aria-hidden />
