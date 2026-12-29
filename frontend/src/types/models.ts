@@ -812,3 +812,111 @@ export interface PickupPointDeleteResult {
   deleted: boolean;
   permanent: boolean;
 }
+
+// ---------- WhatsApp Inbox ----------
+export type WhatsAppConversationStatus = "ACTIVE" | "AWAITING_CONFIRMATION" | "COMPLETED" | "ESCALATED";
+export type WhatsAppMessageDirection = "INBOUND" | "OUTBOUND";
+export type WhatsAppMessageType = "TEXT" | "IMAGE" | "INTERACTIVE" | "SYSTEM";
+export type WhatsAppMessageStatus = "RECEIVED" | "QUEUED" | "SENT" | "DELIVERED" | "READ" | "FAILED";
+export type WholesaleQualificationStatus = "NEW" | "QUALIFICATION_PENDING" | "ELIGIBLE" | "NOT_ELIGIBLE" | "SUSPENDED";
+
+export interface WhatsAppMessageItem {
+  id: string;
+  conversationId: string;
+  direction: WhatsAppMessageDirection;
+  type: WhatsAppMessageType;
+  status: WhatsAppMessageStatus;
+  textBody?: string | null;
+  mediaUrl?: string | null;
+  hasMedia?: boolean;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  sentAt?: string | null;
+  deliveredAt?: string | null;
+  readAt?: string | null;
+  createdAt: string;
+}
+
+export interface WhatsAppInboxCustomer {
+  id: string;
+  fullName: string;
+  phone: string;
+  email?: string | null;
+  avatar?: string | null;
+  city?: string | null;
+  status: CustomerStatus;
+  qualificationStatus: WholesaleQualificationStatus;
+  isWholesaleBuyer?: boolean | null;
+  businessName?: string | null;
+  businessAddress?: string | null;
+  orderCount: number;
+  totalSpend: Money;
+  lastOrderAt?: string | null;
+  createdAt?: string;
+}
+
+export interface WhatsAppCustomerProfile {
+  id: string;
+  waId: string;
+  phone: string;
+  profileName?: string | null;
+  locale: string;
+  customerId: string;
+  lastSeenAt: string;
+  createdAt?: string;
+  customer?: WhatsAppInboxCustomer | null;
+}
+
+export interface WhatsAppConversationSummary {
+  id: string;
+  waCustomerId: string;
+  status: WhatsAppConversationStatus;
+  stage: string;
+  lastOrderId?: string | null;
+  lastMessageAt: string;
+  createdAt: string;
+  updatedAt: string;
+  unreadCount: number;
+  messageCount: number;
+  lastMessage?: WhatsAppMessageItem | null;
+  waCustomer?: WhatsAppCustomerProfile | null;
+}
+
+export interface WhatsAppConversationRecentOrder {
+  id: string;
+  orderNumber: string;
+  status: OrderStatus;
+  paymentStatus: PaymentStatus;
+  totalAmount: Money;
+  currency: string;
+  placedAt: string;
+}
+
+export interface WhatsAppConversationDetail {
+  id: string;
+  waCustomerId: string;
+  status: WhatsAppConversationStatus;
+  stage: string;
+  lastOrderId?: string | null;
+  lastMessageAt: string;
+  createdAt: string;
+  updatedAt: string;
+  unreadCount: number;
+  messageCount: number;
+  waCustomer: WhatsAppCustomerProfile;
+  recentOrders: WhatsAppConversationRecentOrder[];
+}
+
+export interface WhatsAppSandboxStatus {
+  mode: "TEST_MODE" | "LIVE";
+  enabled: boolean;
+  autoReplyEnabled: boolean;
+  sandboxMode: boolean;
+  apiVersion: string;
+  phoneNumberId?: string | null;
+  verifiedTestRecipientCount: number;
+  hasAccessToken: boolean;
+  hasAppSecret: boolean;
+  hasVerifyToken: boolean;
+}
+

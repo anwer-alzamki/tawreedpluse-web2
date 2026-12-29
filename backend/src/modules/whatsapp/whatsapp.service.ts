@@ -12,6 +12,7 @@ import { createHash, timingSafeEqual } from 'crypto';
 import {
   Prisma,
   WhatsAppConversationStatus,
+  WhatsAppMessageDirection,
   WhatsAppMessageStatus,
   WhatsAppMessageType,
   WhatsAppWebhookEventStatus,
@@ -19,11 +20,13 @@ import {
 import { CacheService } from '../../common/cache/cache.service';
 import type { Lang } from '../../common/decorators';
 import { QueueService } from '../../common/queue/queue.service';
+import { money } from '../../common/utils/money';
 import { pageArgs, paginated } from '../../common/utils/pagination';
 import type { AppConfig, WhatsAppConfig } from '../../config/configuration';
 import { PrismaService } from '../../database/prisma.service';
 import { DeliveryService } from '../delivery/delivery.service';
 import { PaymentMethodsService } from '../payment-methods/payment-methods.service';
+import { WhatsAppConversationQueryDto, WhatsAppMessageQueryDto } from './dto/whatsapp-inbox.dto';
 import { GeminiCommerceService, detectMessageLanguage } from './gemini-commerce.service';
 import { InvoicePdfService } from './invoice-pdf.service';
 import { WhatsAppClient } from './whatsapp.client';
@@ -647,10 +650,175 @@ export class WhatsAppService implements OnModuleInit {
   }
 
   // ---------------------------------------------------------------- Admin inspection
-  async listConversations(page = 1, limit = 20) {
+  private parseOptionalDateBounds(from?: string, to?: string): { fromDate?: Date; toDate?: Date } {
+    let fromDate: Date | undefined;
+    let toDate: Date | undefined;
+    if (from) {
+      fromDate = new Date(from);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(from)) fromDate.setUTCHours(0, 0, 0, 0);
+      if (Number.isNaN(fromDate.getTime())) throw new BadRequestException('Invalid "from" date');
+    }
+    if (to) {
+      toDate = new Date(to);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(to)) toDate.setUTCHours(23, 59, 59, 999);
+      if (Number.isNaN(toDate.getTime())) throw new BadRequestException('Invalid "to" date');
+    }
+    if (fromDate && toDate && fromDate > toDate) {
+      throw new BadRequestException('"from" must be before "to"');
+    }
+    return { fromDate, toDate };
+  }
+
+  private shapeInboxMessage(m: {
+    id: string;
+    conversationId: string;
+    direction: string;
+    type: WhatsAppMessageType;
+    status: WhatsAppMessageStatus;
+    textBody: string | null;
+    mediaUrl: string | null;
+    mediaId: string | null;
+    errorCode: string | null;
+    errorMessage: string | null;
+    sentAt: Date | null;
+    deliveredAt: Date | null;
+    readAt: Date | null;
+    createdAt: Date;
+  }) {
+    return {
+      id: m.id,
+      conversationId: m.conversationId,
+      direction: m.direction,
+      type: m.type,
+      status: m.status,
+      textBody: m.textBody,
+      mediaUrl: m.mediaUrl,
+      hasMedia: Boolean(m.mediaUrl || m.mediaId),
+      errorCode: m.errorCode,
+      errorMessage: m.errorMessage,
+      sentAt: m.sentAt,
+      deliveredAt: m.deliveredAt,
+      readAt: m.readAt,
+      createdAt: m.createdAt,
+    };
+  }
+
+  private async getUnreadCountsMap(conversationIds: string[]): Promise<Map<string, number>> {
+    const map = new Map<string, number>();
+    if (!conversationIds.length) return map;
+    if (typeof this.prisma.whatsAppMessage?.groupBy === 'function') {
+      const grouped = await this.prisma.whatsAppMessage.groupBy({
+        by: ['conversationId'],
+        where: {
+          conversationId: { in: conversationIds },
+          direction: WhatsAppMessageDirection.INBOUND,
+          status: { not: WhatsAppMessageStatus.READ },
+        },
+        _count: { _all: true },
+      });
+      for (const row of grouped) {
+        map.set(row.conversationId, row._count._all);
+      }
+      return map;
+    }
+    const counts = await Promise.all(
+      conversationIds.map(async (conversationId) => [
+        conversationId,
+        await this.prisma.whatsAppMessage.count({
+          where: {
+            conversationId,
+            direction: WhatsAppMessageDirection.INBOUND,
+            status: { not: WhatsAppMessageStatus.READ },
+          },
+        }),
+      ] as const),
+    );
+    for (const [id, count] of counts) map.set(id, count);
+    return map;
+  }
+
+  async listConversations(query: WhatsAppConversationQueryDto | number = new WhatsAppConversationQueryDto(), legacyLimit?: number) {
+    const q: WhatsAppConversationQueryDto =
+      typeof query === 'number'
+        ? Object.assign(new WhatsAppConversationQueryDto(), { page: query, limit: legacyLimit ?? 20 })
+        : query;
+    const page = q.page ?? 1;
+    const limit = Math.min(100, Math.max(1, q.limit ?? 20));
+    const search = q.search?.trim();
+    const { fromDate, toDate } = this.parseOptionalDateBounds(q.from, q.to);
+    const digits = search ? search.replace(/\D/g, '') : '';
+    const strippedDigits = digits.replace(/^0+/, '');
+    const digitVariants = [...new Set([digits, strippedDigits].filter((d) => d.length >= 4))];
+
+    const where: Prisma.WhatsAppConversationWhereInput = {
+      waCustomer: { customer: { deletedAt: null } },
+      ...(q.status ? { status: q.status } : {}),
+      ...(fromDate || toDate
+        ? {
+            lastMessageAt: {
+              ...(fromDate ? { gte: fromDate } : {}),
+              ...(toDate ? { lte: toDate } : {}),
+            },
+          }
+        : {}),
+      ...(q.unreadOnly
+        ? {
+            messages: {
+              some: {
+                direction: WhatsAppMessageDirection.INBOUND,
+                status: { not: WhatsAppMessageStatus.READ },
+              },
+            },
+          }
+        : {}),
+      ...(search
+        ? {
+            OR: [
+              { waCustomer: { profileName: { contains: search, mode: 'insensitive' } } },
+              { waCustomer: { phone: { contains: search, mode: 'insensitive' } } },
+              { waCustomer: { waId: { contains: search, mode: 'insensitive' } } },
+              ...digitVariants.flatMap((d) => [
+                { waCustomer: { waId: { contains: d } } },
+                { waCustomer: { phone: { contains: d } } },
+                { waCustomer: { customer: { phone: { contains: d } } } },
+              ]),
+              { waCustomer: { customer: { fullName: { contains: search, mode: 'insensitive' } } } },
+              { waCustomer: { customer: { phone: { contains: search, mode: 'insensitive' } } } },
+              { waCustomer: { customer: { businessName: { contains: search, mode: 'insensitive' } } } },
+            ],
+          }
+        : {}),
+    };
+
+    const messageSelect = {
+      id: true,
+      conversationId: true,
+      direction: true,
+      type: true,
+      status: true,
+      textBody: true,
+      mediaUrl: true,
+      mediaId: true,
+      errorCode: true,
+      errorMessage: true,
+      sentAt: true,
+      deliveredAt: true,
+      readAt: true,
+      createdAt: true,
+    } satisfies Prisma.WhatsAppMessageSelect;
+
     const [rows, total] = await this.prisma.$transaction([
       this.prisma.whatsAppConversation.findMany({
-        include: {
+        where,
+        select: {
+          id: true,
+          waCustomerId: true,
+          status: true,
+          stage: true,
+          lastOrderId: true,
+          lastMessageAt: true,
+          createdAt: true,
+          updatedAt: true,
           waCustomer: {
             select: {
               id: true,
@@ -659,35 +827,278 @@ export class WhatsAppService implements OnModuleInit {
               profileName: true,
               locale: true,
               customerId: true,
+              lastSeenAt: true,
+              customer: {
+                select: {
+                  id: true,
+                  fullName: true,
+                  phone: true,
+                  email: true,
+                  avatar: true,
+                  city: true,
+                  status: true,
+                  qualificationStatus: true,
+                  isWholesaleBuyer: true,
+                  businessName: true,
+                  orderCount: true,
+                  totalSpend: true,
+                },
+              },
             },
           },
-          _count: { select: { messages: true, aiToolLogs: true } },
+          messages: {
+            select: messageSelect,
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            take: 1,
+          },
+          _count: { select: { messages: true } },
         },
-        orderBy: { lastMessageAt: 'desc' },
+        orderBy: [{ lastMessageAt: 'desc' }, { id: 'desc' }],
         ...pageArgs(page, limit),
       }),
-      this.prisma.whatsAppConversation.count(),
+      this.prisma.whatsAppConversation.count({ where }),
     ]);
-    return paginated(rows, total, page, limit);
+
+    const unreadMap = await this.getUnreadCountsMap(rows.map((r) => r.id));
+
+    const items = rows.map((row) => {
+      const latest = row.messages?.[0];
+      return {
+        id: row.id,
+        waCustomerId: row.waCustomerId,
+        status: row.status,
+        stage: row.stage,
+        lastOrderId: row.lastOrderId,
+        lastMessageAt: row.lastMessageAt,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+        unreadCount: unreadMap.get(row.id) ?? 0,
+        messageCount: row._count?.messages ?? 0,
+        lastMessage: latest ? this.shapeInboxMessage(latest) : null,
+        waCustomer: row.waCustomer
+          ? {
+              id: row.waCustomer.id,
+              waId: row.waCustomer.waId,
+              phone: row.waCustomer.phone,
+              profileName: row.waCustomer.profileName,
+              locale: row.waCustomer.locale,
+              customerId: row.waCustomer.customerId,
+              lastSeenAt: row.waCustomer.lastSeenAt,
+              customer: row.waCustomer.customer
+                ? {
+                    id: row.waCustomer.customer.id,
+                    fullName: row.waCustomer.customer.fullName,
+                    phone: row.waCustomer.customer.phone,
+                    email: row.waCustomer.customer.email,
+                    avatar: row.waCustomer.customer.avatar,
+                    city: row.waCustomer.customer.city,
+                    status: row.waCustomer.customer.status,
+                    qualificationStatus: row.waCustomer.customer.qualificationStatus,
+                    isWholesaleBuyer: row.waCustomer.customer.isWholesaleBuyer,
+                    businessName: row.waCustomer.customer.businessName,
+                    orderCount: row.waCustomer.customer.orderCount,
+                    totalSpend: money(row.waCustomer.customer.totalSpend),
+                  }
+                : null,
+            }
+          : null,
+      };
+    });
+
+    return paginated(items, total, page, limit);
+  }
+
+  private async ensureConversationAccessible(id: string) {
+    if (!/^[0-9a-f-]{36}$/i.test(id)) throw new BadRequestException('Invalid conversation ID');
+    const conv = await this.prisma.whatsAppConversation.findFirst({
+      where: { id, waCustomer: { customer: { deletedAt: null } } },
+      select: {
+        id: true,
+        waCustomerId: true,
+        status: true,
+        stage: true,
+        lastOrderId: true,
+        lastMessageAt: true,
+        createdAt: true,
+        updatedAt: true,
+        waCustomer: {
+          select: {
+            id: true,
+            waId: true,
+            phone: true,
+            profileName: true,
+            locale: true,
+            customerId: true,
+            lastSeenAt: true,
+            createdAt: true,
+            customer: {
+              select: {
+                id: true,
+                fullName: true,
+                phone: true,
+                email: true,
+                avatar: true,
+                city: true,
+                status: true,
+                qualificationStatus: true,
+                isWholesaleBuyer: true,
+                businessName: true,
+                businessAddress: true,
+                totalSpend: true,
+                orderCount: true,
+                lastOrderAt: true,
+                createdAt: true,
+              },
+            },
+          },
+        },
+        _count: { select: { messages: true } },
+      },
+    });
+    if (!conv || !conv.waCustomer?.customer) throw new NotFoundException('Conversation not found');
+    return conv;
   }
 
   async getConversationDetail(id: string) {
-    if (!/^[0-9a-f-]{36}$/i.test(id)) throw new BadRequestException('Invalid conversation ID');
-    const conv = await this.prisma.whatsAppConversation.findUnique({
-      where: { id },
-      include: {
-        waCustomer: { include: { customer: { select: { id: true, fullName: true, phone: true, email: true, status: true } } } },
-        messages: { orderBy: { createdAt: 'asc' }, take: 100 },
-        aiToolLogs: { orderBy: { createdAt: 'asc' }, take: 100 },
+    const conv = await this.ensureConversationAccessible(id);
+    const [unreadCount, recentOrders] = await Promise.all([
+      this.prisma.whatsAppMessage.count({
+        where: {
+          conversationId: id,
+          direction: WhatsAppMessageDirection.INBOUND,
+          status: { not: WhatsAppMessageStatus.READ },
+        },
+      }),
+      this.prisma.order.findMany({
+        where: { customerId: conv.waCustomer.customerId },
+        select: {
+          id: true,
+          orderNumber: true,
+          status: true,
+          paymentStatus: true,
+          totalAmount: true,
+          currency: true,
+          placedAt: true,
+        },
+        orderBy: { placedAt: 'desc' },
+        take: 5,
+      }),
+    ]);
+
+    return {
+      id: conv.id,
+      waCustomerId: conv.waCustomerId,
+      status: conv.status,
+      stage: conv.stage,
+      lastOrderId: conv.lastOrderId,
+      lastMessageAt: conv.lastMessageAt,
+      createdAt: conv.createdAt,
+      updatedAt: conv.updatedAt,
+      unreadCount,
+      messageCount: conv._count?.messages ?? 0,
+      waCustomer: {
+        id: conv.waCustomer.id,
+        waId: conv.waCustomer.waId,
+        phone: conv.waCustomer.phone,
+        profileName: conv.waCustomer.profileName,
+        locale: conv.waCustomer.locale,
+        customerId: conv.waCustomer.customerId,
+        lastSeenAt: conv.waCustomer.lastSeenAt,
+        createdAt: conv.waCustomer.createdAt,
+        customer: {
+          id: conv.waCustomer.customer.id,
+          fullName: conv.waCustomer.customer.fullName,
+          phone: conv.waCustomer.customer.phone,
+          email: conv.waCustomer.customer.email,
+          avatar: conv.waCustomer.customer.avatar,
+          city: conv.waCustomer.customer.city,
+          status: conv.waCustomer.customer.status,
+          qualificationStatus: conv.waCustomer.customer.qualificationStatus,
+          isWholesaleBuyer: conv.waCustomer.customer.isWholesaleBuyer,
+          businessName: conv.waCustomer.customer.businessName,
+          businessAddress: conv.waCustomer.customer.businessAddress,
+          orderCount: conv.waCustomer.customer.orderCount,
+          lastOrderAt: conv.waCustomer.customer.lastOrderAt,
+          createdAt: conv.waCustomer.customer.createdAt,
+          totalSpend: money(conv.waCustomer.customer.totalSpend),
+        },
+      },
+      recentOrders: recentOrders.map((o) => ({
+        id: o.id,
+        orderNumber: o.orderNumber,
+        status: o.status,
+        paymentStatus: o.paymentStatus,
+        totalAmount: money(o.totalAmount),
+        currency: o.currency,
+        placedAt: o.placedAt,
+      })),
+    };
+  }
+
+  async listConversationMessages(id: string, query: WhatsAppMessageQueryDto) {
+    await this.ensureConversationAccessible(id);
+    const page = query.page ?? 1;
+    const limit = Math.min(100, Math.max(1, query.limit ?? 30));
+    const order: 'asc' | 'desc' = query.sortOrder === 'desc' ? 'desc' : 'asc';
+    const where: Prisma.WhatsAppMessageWhereInput = { conversationId: id };
+
+    const [rows, total] = await this.prisma.$transaction([
+      this.prisma.whatsAppMessage.findMany({
+        where,
+        select: {
+          id: true,
+          conversationId: true,
+          direction: true,
+          type: true,
+          status: true,
+          textBody: true,
+          mediaUrl: true,
+          mediaId: true,
+          errorCode: true,
+          errorMessage: true,
+          sentAt: true,
+          deliveredAt: true,
+          readAt: true,
+          createdAt: true,
+        },
+        orderBy: [{ createdAt: order }, { id: order }],
+        ...pageArgs(page, limit),
+      }),
+      this.prisma.whatsAppMessage.count({ where }),
+    ]);
+
+    return paginated(rows.map((m) => this.shapeInboxMessage(m)), total, page, limit);
+  }
+
+  async markConversationAsRead(id: string) {
+    await this.ensureConversationAccessible(id);
+    const result = await this.prisma.whatsAppMessage.updateMany({
+      where: {
+        conversationId: id,
+        direction: WhatsAppMessageDirection.INBOUND,
+        status: { not: WhatsAppMessageStatus.READ },
+      },
+      data: {
+        status: WhatsAppMessageStatus.READ,
+        readAt: new Date(),
       },
     });
-    if (!conv) throw new NotFoundException('Conversation not found');
-    return conv;
+    return { conversationId: id, markedRead: result.count };
   }
 
   async listWebhookEvents(page = 1, limit = 20) {
     const [rows, total] = await this.prisma.$transaction([
       this.prisma.whatsAppWebhookEvent.findMany({
+        select: {
+          id: true,
+          eventType: true,
+          status: true,
+          attempts: true,
+          lastError: true,
+          processedAt: true,
+          createdAt: true,
+          updatedAt: true,
+        },
         orderBy: { createdAt: 'desc' },
         ...pageArgs(page, limit),
       }),

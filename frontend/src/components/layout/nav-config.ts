@@ -6,6 +6,7 @@ import {
   FolderTree,
   LayoutDashboard,
   Megaphone,
+  MessageCircle,
   Package,
   ReceiptText,
   ScrollText,
@@ -53,6 +54,7 @@ export const NAV: NavGroup[] = [
     items: [
       { href: "/orders", labelKey: "nav.orders", icon: ShoppingBag, permission: "orders:view" },
       { href: "/customers", labelKey: "nav.customers", icon: Users, permission: "customers:view" },
+      { href: "/whatsapp", labelKey: "nav.whatsappInbox", icon: MessageCircle, permission: "whatsapp:view" },
       { href: "/coupons", labelKey: "nav.coupons", icon: TicketPercent, permission: "coupons:view" },
       { href: "/delivery", labelKey: "nav.delivery", icon: Truck, permission: "delivery:view" },
       { href: "/payment-methods", labelKey: "nav.paymentMethods", icon: CreditCard, permission: "payment_methods:view" },

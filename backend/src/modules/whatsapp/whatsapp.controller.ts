@@ -1,8 +1,9 @@
-import { Body, Controller, Get, Headers, HttpCode, Param, ParseIntPipe, Post, Query, Req, Res, StreamableFile } from '@nestjs/common';
+import { Body, Controller, Get, Headers, HttpCode, Param, ParseIntPipe, ParseUUIDPipe, Patch, Post, Query, Req, Res, StreamableFile } from '@nestjs/common';
 import { ApiBody, ApiHeader, ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { SkipThrottle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
 import { AdminApi, Public, RawResponse, RequirePermissions } from '../../common/decorators';
+import { WhatsAppConversationQueryDto, WhatsAppMessageQueryDto } from './dto/whatsapp-inbox.dto';
 import { InvoicePdfService } from './invoice-pdf.service';
 import { WhatsAppService } from './whatsapp.service';
 import type { MetaWebhookPayload } from './whatsapp.types';
@@ -103,19 +104,33 @@ export class AdminWhatsAppController {
 
   @Get('conversations')
   @RequirePermissions('whatsapp:view')
-  @ApiOperation({ summary: 'List WhatsApp customer conversations' })
-  listConversations(
-    @Query('page', new ParseIntPipe({ optional: true })) page = 1,
-    @Query('limit', new ParseIntPipe({ optional: true })) limit = 20,
-  ) {
-    return this.whatsapp.listConversations(page, Math.min(100, Math.max(1, limit)));
+  @ApiOperation({ summary: 'List paginated WhatsApp customer conversations with search, status, date, and unread filters' })
+  listConversations(@Query() q: WhatsAppConversationQueryDto) {
+    return this.whatsapp.listConversations(q);
   }
 
   @Get('conversations/:id')
   @RequirePermissions('whatsapp:view')
-  @ApiOperation({ summary: 'Inspect WhatsApp conversation messages and Gemini tool execution logs' })
-  getConversation(@Param('id') id: string) {
+  @ApiOperation({ summary: 'Get WhatsApp conversation summary and associated customer details' })
+  getConversation(@Param('id', ParseUUIDPipe) id: string) {
     return this.whatsapp.getConversationDetail(id);
+  }
+
+  @Get('conversations/:id/messages')
+  @RequirePermissions('whatsapp:view')
+  @ApiOperation({ summary: 'List paginated message history for a WhatsApp conversation' })
+  listMessages(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query() q: WhatsAppMessageQueryDto,
+  ) {
+    return this.whatsapp.listConversationMessages(id, q);
+  }
+
+  @Patch('conversations/:id/read')
+  @RequirePermissions('whatsapp:view')
+  @ApiOperation({ summary: 'Mark inbound messages in a WhatsApp conversation as read in the dashboard database' })
+  markRead(@Param('id', ParseUUIDPipe) id: string) {
+    return this.whatsapp.markConversationAsRead(id);
   }
 
   @Get('events')

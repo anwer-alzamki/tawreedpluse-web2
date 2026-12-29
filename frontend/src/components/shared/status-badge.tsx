@@ -57,6 +57,17 @@ const MAP: Record<string, { variant: Variant; icon: React.ComponentType<{ classN
   IN_STOCK: { variant: "success", icon: CheckCircle2 },
   LOW_STOCK: { variant: "warning", icon: AlertTriangle },
   OUT_OF_STOCK: { variant: "destructive", icon: XCircle },
+  // whatsapp inbox & wholesale qualification
+  AWAITING_CONFIRMATION: { variant: "warning", icon: Clock },
+  COMPLETED: { variant: "success", icon: CheckCircle2 },
+  ESCALATED: { variant: "destructive", icon: AlertTriangle },
+  QUEUED: { variant: "muted", icon: Clock },
+  SENT: { variant: "info", icon: CheckCircle2 },
+  READ: { variant: "success", icon: CheckCircle2 },
+  NEW: { variant: "info", icon: CircleDot },
+  QUALIFICATION_PENDING: { variant: "warning", icon: Clock },
+  ELIGIBLE: { variant: "success", icon: CheckCircle2 },
+  NOT_ELIGIBLE: { variant: "muted", icon: CircleSlash },
 };
 
 export function StatusBadge({ status, label, className }: { status: string | null | undefined; label?: string; className?: string }) {

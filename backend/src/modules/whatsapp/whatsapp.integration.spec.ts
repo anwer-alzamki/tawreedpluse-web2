@@ -625,9 +625,29 @@ function createStatefulMockDb() {
     whatsAppConversation: {
       findFirst: jest.fn(async ({ where }: any) => {
         const matches = conversations
-          .filter((c) => c.waCustomerId === where.waCustomerId && (!where.status?.in || where.status.in.includes(c.status)))
+          .filter((c) => {
+            if (where?.id && c.id !== where.id) return false;
+            if (where?.waCustomerId && c.waCustomerId !== where.waCustomerId) return false;
+            if (where?.status?.in && !where.status.in.includes(c.status)) return false;
+            if (where?.waCustomer?.customer?.deletedAt === null) {
+              const wc = waCustomers.find((x) => x.id === c.waCustomerId);
+              const cu = wc ? customers.find((u) => u.id === wc.customerId) : null;
+              if (!cu || cu.deletedAt !== null) return false;
+            }
+            return true;
+          })
           .sort((a, b) => b.lastMessageAt.getTime() - a.lastMessageAt.getTime());
-        return matches[0] ?? null;
+        const hit = matches[0];
+        if (!hit) return null;
+        const wc = waCustomers.find((x) => x.id === hit.waCustomerId);
+        return {
+          ...hit,
+          waCustomer: wc ? { ...wc, customer: customers.find((cu) => cu.id === wc.customerId) ?? null } : null,
+          _count: {
+            messages: messages.filter((m) => m.conversationId === hit.id).length,
+            aiToolLogs: toolLogs.filter((t) => t.conversationId === hit.id).length,
+          },
+        };
       }),
       findUnique: jest.fn(async ({ where }: any) => {
         const c = conversations.find((x) => x.id === where.id);
@@ -640,17 +660,77 @@ function createStatefulMockDb() {
           aiToolLogs: toolLogs.filter((t) => t.conversationId === c.id),
         };
       }),
-      findMany: jest.fn(async () =>
-        conversations.map((c) => ({
-          ...c,
-          waCustomer: waCustomers.find((x) => x.id === c.waCustomerId),
-          _count: {
-            messages: messages.filter((m) => m.conversationId === c.id).length,
-            aiToolLogs: toolLogs.filter((t) => t.conversationId === c.id).length,
-          },
-        })),
-      ),
-      count: jest.fn(async () => conversations.length),
+      findMany: jest.fn(async ({ where, skip = 0, take }: any = {}) => {
+        const matchesConv = (c: any) => {
+          const wc = waCustomers.find((x) => x.id === c.waCustomerId);
+          const cu = wc ? customers.find((u) => u.id === wc.customerId) : null;
+          if (where?.waCustomer?.customer?.deletedAt === null && (!cu || cu.deletedAt !== null)) return false;
+          if (where?.status && c.status !== where.status) return false;
+          if (where?.lastMessageAt?.gte && c.lastMessageAt < where.lastMessageAt.gte) return false;
+          if (where?.lastMessageAt?.lte && c.lastMessageAt > where.lastMessageAt.lte) return false;
+          if (where?.messages?.some) {
+            const cond = where.messages.some;
+            const hasUnread = messages.some(
+              (m) =>
+                m.conversationId === c.id &&
+                (!cond.direction || m.direction === cond.direction) &&
+                (!cond.status?.not || m.status !== cond.status.not),
+            );
+            if (!hasUnread) return false;
+          }
+          if (Array.isArray(where?.OR)) {
+            const ok = where.OR.some((clause: any) => {
+              const target = clause.waCustomer;
+              if (!target || !wc) return false;
+              if (target.profileName?.contains) {
+                return (wc.profileName ?? '').toLowerCase().includes(String(target.profileName.contains).toLowerCase());
+              }
+              if (target.phone?.contains) {
+                return (wc.phone ?? '').toLowerCase().includes(String(target.phone.contains).toLowerCase());
+              }
+              if (target.waId?.contains) {
+                return (wc.waId ?? '').toLowerCase().includes(String(target.waId.contains).toLowerCase());
+              }
+              if (target.customer?.fullName?.contains && cu) {
+                return (cu.fullName ?? '').toLowerCase().includes(String(target.customer.fullName.contains).toLowerCase());
+              }
+              if (target.customer?.phone?.contains && cu) {
+                return (cu.phone ?? '').toLowerCase().includes(String(target.customer.phone.contains).toLowerCase());
+              }
+              if (target.customer?.businessName?.contains && cu) {
+                return (cu.businessName ?? '').toLowerCase().includes(String(target.customer.businessName.contains).toLowerCase());
+              }
+              return false;
+            });
+            if (!ok) return false;
+          }
+          return true;
+        };
+
+        const filtered = conversations
+          .filter(matchesConv)
+          .sort((a, b) => b.lastMessageAt.getTime() - a.lastMessageAt.getTime());
+        const sliced = take !== undefined ? filtered.slice(skip, skip + take) : filtered.slice(skip);
+        return sliced.map((c) => {
+          const wc = waCustomers.find((x) => x.id === c.waCustomerId);
+          const convMsgs = messages
+            .filter((m) => m.conversationId === c.id)
+            .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+          return {
+            ...c,
+            waCustomer: wc ? { ...wc, customer: customers.find((cu) => cu.id === wc.customerId) ?? null } : null,
+            messages: convMsgs.slice(0, 1),
+            _count: {
+              messages: convMsgs.length,
+              aiToolLogs: toolLogs.filter((t) => t.conversationId === c.id).length,
+            },
+          };
+        });
+      }),
+      count: jest.fn(async ({ where }: any = {}) => {
+        const rows = await txClient.whatsAppConversation.findMany({ where });
+        return rows.length;
+      }),
       create: jest.fn(async ({ data }: any) => {
         const row = { id: randomUUID(), draftCheckout: null, lastOrderId: null, lastMessageAt: new Date(), ...data, createdAt: new Date(), updatedAt: new Date() };
         conversations.push(row);
@@ -664,9 +744,42 @@ function createStatefulMockDb() {
     },
     whatsAppMessage: {
       findUnique: jest.fn(async ({ where }: any) => messages.find((m) => m.externalMessageId === where.externalMessageId) ?? null),
-      findMany: jest.fn(async ({ where, take }: any) => {
+      findMany: jest.fn(async ({ where, orderBy, skip = 0, take }: any) => {
         const list = messages.filter((m) => m.conversationId === where.conversationId && (!where.textBody?.not || m.textBody));
+        const primaryOrder = Array.isArray(orderBy) ? orderBy[0]?.createdAt : orderBy?.createdAt;
+        if (primaryOrder === 'asc') {
+          const sorted = [...list].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
+          return take !== undefined ? sorted.slice(skip, skip + take) : sorted.slice(skip);
+        }
+        if (primaryOrder === 'desc' && skip !== undefined && take !== undefined && !where.textBody?.not) {
+          const sorted = [...list].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id));
+          return sorted.slice(skip, skip + take);
+        }
         return list.slice(-(take ?? 10)).reverse();
+      }),
+      count: jest.fn(async ({ where }: any) => {
+        return messages.filter(
+          (m) =>
+            (!where?.conversationId || m.conversationId === where.conversationId) &&
+            (!where?.direction || m.direction === where.direction) &&
+            (!where?.status?.not || m.status !== where.status.not),
+        ).length;
+      }),
+      groupBy: jest.fn(async ({ where }: any) => {
+        const convIds: string[] = where?.conversationId?.in ?? [];
+        return convIds
+          .map((cid) => ({
+            conversationId: cid,
+            _count: {
+              _all: messages.filter(
+                (m) =>
+                  m.conversationId === cid &&
+                  (!where?.direction || m.direction === where.direction) &&
+                  (!where?.status?.not || m.status !== where.status.not),
+              ).length,
+            },
+          }))
+          .filter((g) => g._count._all > 0);
       }),
       create: jest.fn(async ({ data }: any) => {
         if (data.externalMessageId && messages.some((m) => m.externalMessageId === data.externalMessageId)) {
@@ -680,6 +793,20 @@ function createStatefulMockDb() {
         const m = messages.find((x) => x.id === where.id);
         if (m) Object.assign(m, data, { updatedAt: new Date() });
         return m;
+      }),
+      updateMany: jest.fn(async ({ where, data }: any) => {
+        let count = 0;
+        for (const m of messages) {
+          if (
+            (!where?.conversationId || m.conversationId === where.conversationId) &&
+            (!where?.direction || m.direction === where.direction) &&
+            (!where?.status?.not || m.status !== where.status.not)
+          ) {
+            Object.assign(m, data, { updatedAt: new Date() });
+            count++;
+          }
+        }
+        return { count };
       }),
     },
     whatsAppWebhookEvent: {
@@ -2064,5 +2191,322 @@ describe('WhatsApp AI Commerce Integration', () => {
       logSpy.mockRestore();
       warnSpy.mockRestore();
     }
+  });
+
+  it('provides permission-guarded, paginated, filtered, customer-isolated WhatsApp Inbox endpoints with DB-only mark-as-read and zero outbound calls', async () => {
+    await app.close();
+    Object.assign(process.env, {
+      NODE_ENV: 'production',
+      JWT_ACCESS_SECRET: 'prod-jwt-secret-must-be-at-least-32-chars',
+      WHATSAPP_ENABLED: 'false',
+      WHATSAPP_AUTO_REPLY_ENABLED: 'false',
+      WHATSAPP_TEST_MODE: 'false',
+      WHATSAPP_APP_SECRET: WA_APP_SECRET,
+      WHATSAPP_VERIFY_TOKEN: WA_VERIFY_TOKEN,
+    });
+    delete process.env.WHATSAPP_SANDBOX_MODE;
+    delete process.env.WHATSAPP_TEST_RECIPIENTS;
+
+    const inboxModule = await Test.createTestingModule({
+      imports: [
+        ConfigModule.forRoot({ isGlobal: true, ignoreEnvFile: true, load: [configuration], cache: false }),
+        JwtModule.register({
+          global: true,
+          secret: JWT_SECRET,
+          signOptions: { issuer: JWT_ISSUER, algorithm: 'HS256' },
+          verifyOptions: { issuer: [...JWT_ACCEPTED_ISSUERS], algorithms: ['HS256'] },
+        }),
+      ],
+      controllers: [WhatsAppWebhookController, AdminWhatsAppController],
+      providers: [
+        CacheService,
+        { provide: QueueService, useValue: { driver: 'inline', register: jest.fn(), add: jest.fn() } },
+        StorageService,
+        GeminiAiClient,
+        ProductsPublicService,
+        InventoryService,
+        CartService,
+        DeliveryService,
+        PaymentMethodsService,
+        CouponsService,
+        OrdersService,
+        CustomersService,
+        { provide: TokenService, useValue: { revokeAllFor: jest.fn(async () => undefined) } },
+        WhatsAppClient,
+        WhatsAppCustomerService,
+        WholesaleQualificationService,
+        InvoicePdfService,
+        WhatsAppCommerceToolsService,
+        GeminiCommerceService,
+        WhatsAppService,
+        { provide: PrismaService, useValue: mock.db },
+        { provide: SettingsService, useValue: { getStore: jest.fn(async () => mock.state.store) } },
+        { provide: ExchangeRateService, useValue: { lockedRate: jest.fn(async () => null) } },
+        { provide: NotificationsService, useValue: { notifyAdmins: jest.fn(async () => undefined), notifyCustomer: jest.fn(async () => undefined) } },
+        {
+          provide: AccessControlService,
+          useValue: {
+            invalidateCustomer: jest.fn(async () => undefined),
+            loadCustomer: async (id: string) => {
+              const c = mock.state.customers.find((cu) => cu.id === id);
+              if (!c || c.deletedAt || c.status !== CustomerStatus.ACTIVE) return null;
+              return { type: 'customer', id, email: c.email ?? null, fullName: c.fullName, qualificationStatus: c.qualificationStatus };
+            },
+            loadAdmin: async (id: string) =>
+              id === IDS.admin
+                ? {
+                    type: 'admin',
+                    id,
+                    email: 'admin@tawreedpluse.ye',
+                    fullName: 'Admin',
+                    roles: ['ADMIN'],
+                    permissions: ['whatsapp:view', 'orders:view', 'customers:view', 'customers:update'],
+                  }
+                : { type: 'admin', id, email: 'noperm@tawreedpluse.ye', fullName: 'NoPerm', roles: ['VIEWER'], permissions: [] },
+          },
+        },
+        { provide: APP_GUARD, useClass: AuthGuard },
+        { provide: APP_GUARD, useClass: PermissionsGuard },
+        { provide: APP_INTERCEPTOR, useClass: TransformInterceptor },
+        { provide: APP_FILTER, useClass: AllExceptionsFilter },
+      ],
+    }).compile();
+
+    app = inboxModule.createNestApplication<NestExpressApplication>({ rawBody: true });
+    app.setGlobalPrefix('api/v1');
+    app.useBodyParser('json', {
+      limit: '1mb',
+      verify: (req: IncomingMessage & { rawBody?: Buffer }, _res: unknown, buf: Buffer) => {
+        req.rawBody = buf;
+      },
+    });
+    app.useGlobalPipes(createValidationPipe());
+    await app.init();
+    jwt = inboxModule.get(JwtService);
+
+    const adminToken = await jwt.signAsync({ sub: IDS.admin, typ: 'admin', email: 'admin@tawreedpluse.ye' }, { audience: JWT_AUDIENCE.admin });
+    const noPermToken = await jwt.signAsync({ sub: IDS.noPermAdmin, typ: 'admin', email: 'noperm@tawreedpluse.ye' }, { audience: JWT_AUDIENCE.admin });
+    const custToken = await jwt.signAsync({ sub: IDS.customerB, typ: 'customer', email: null }, { audience: JWT_AUDIENCE.customer });
+
+    // 1. Empty state returns clean paginated structure
+    const emptyRes = await request(app.getHttpServer())
+      .get('/api/v1/admin/whatsapp/conversations')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(emptyRes.status).toBe(200);
+    expect(emptyRes.body.data).toEqual([]);
+    expect(emptyRes.body.meta).toMatchObject({ page: 1, limit: 20, total: 0, totalPages: 1 });
+
+    // 2. Seed two distinct WhatsApp customers + conversations via signed webhook ingestion (receive-only)
+    const ingest = async (id: string, from: string, name: string, body: string) => {
+      const signed = signMeta({
+        object: 'whatsapp_business_account',
+        entry: [
+          {
+            changes: [
+              {
+                field: 'messages',
+                value: {
+                  messaging_product: 'whatsapp',
+                  contacts: [{ wa_id: from, profile: { name } }],
+                  messages: [{ id, from, timestamp: '1735320000', type: 'text', text: { body } }],
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const res = await request(app.getHttpServer())
+        .post('/api/v1/whatsapp/webhook')
+        .set('x-hub-signature-256', signed.sig)
+        .set('Content-Type', 'application/json')
+        .send(signed.raw);
+      expect(res.status).toBe(200);
+    };
+
+    await ingest('wamid.inbox.a1', '967771110001', 'Al-Fajr Store', 'Hello first');
+    await ingest('wamid.inbox.a2', '967771110001', 'Al-Fajr Store', 'Second question');
+    await ingest('wamid.inbox.a3', '967771110001', 'Al-Fajr Store', 'Third question');
+    await ingest('wamid.inbox.b1', '967772220002', 'Al-Shams Market', 'Need catalog');
+    expect(fetchCalls).toHaveLength(0);
+
+    // Adjust timestamps & status to test chronological ordering, status filter, and date-range filtering
+    const convA = mock.state.conversations[0];
+    const convB = mock.state.conversations[1];
+    convA.lastMessageAt = new Date('2026-12-28T10:00:00.000Z');
+    convB.lastMessageAt = new Date('2026-12-20T10:00:00.000Z');
+    convB.status = 'ESCALATED' as any;
+
+    const convAMsgs = mock.state.messages.filter((m) => m.conversationId === convA.id);
+    convAMsgs[0].createdAt = new Date('2026-12-28T09:50:00.000Z');
+    convAMsgs[1].createdAt = new Date('2026-12-28T09:55:00.000Z');
+    convAMsgs[2].createdAt = new Date('2026-12-28T10:00:00.000Z');
+
+    // Add a soft-deleted customer conversation that must be isolated (excluded from list and 404 on detail/messages/read)
+    const deletedCust = {
+      id: randomUUID(),
+      fullName: 'Deleted User',
+      phone: '+967779999999',
+      email: null,
+      passwordHash: 'hash',
+      status: CustomerStatus.SUSPENDED,
+      qualificationStatus: WholesaleQualificationStatus.SUSPENDED,
+      orderCount: 0,
+      totalSpend: D('0.00'),
+      deletedAt: new Date(),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    mock.state.customers.push(deletedCust);
+    const deletedWa = {
+      id: randomUUID(),
+      waId: '967779999999',
+      phone: '+967779999999',
+      profileName: 'Deleted User',
+      locale: 'ar',
+      customerId: deletedCust.id,
+      lastSeenAt: new Date(),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    mock.state.waCustomers.push(deletedWa);
+    const deletedConv = {
+      id: randomUUID(),
+      waCustomerId: deletedWa.id,
+      status: 'ACTIVE',
+      stage: 'BROWSING',
+      draftCheckout: { secretDraft: true },
+      lastOrderId: null,
+      lastMessageAt: new Date('2026-12-28T12:00:00.000Z'),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    mock.state.conversations.push(deletedConv as any);
+
+    // 3. RBAC enforcement across new endpoints
+    for (const [method, url] of [
+      ['get', `/api/v1/admin/whatsapp/conversations/${convA.id}`],
+      ['get', `/api/v1/admin/whatsapp/conversations/${convA.id}/messages`],
+      ['patch', `/api/v1/admin/whatsapp/conversations/${convA.id}/read`],
+    ] as const) {
+      expect((await request(app.getHttpServer())[method](url)).status).toBe(401);
+      expect((await request(app.getHttpServer())[method](url).set('Authorization', `Bearer ${custToken}`)).status).toBe(401);
+      expect((await request(app.getHttpServer())[method](url).set('Authorization', `Bearer ${noPermToken}`)).status).toBe(403);
+    }
+
+    // Soft-deleted customer conversation cannot be accessed
+    expect(
+      (await request(app.getHttpServer()).get(`/api/v1/admin/whatsapp/conversations/${deletedConv.id}`).set('Authorization', `Bearer ${adminToken}`)).status,
+    ).toBe(404);
+    expect(
+      (await request(app.getHttpServer()).get(`/api/v1/admin/whatsapp/conversations/${deletedConv.id}/messages`).set('Authorization', `Bearer ${adminToken}`)).status,
+    ).toBe(404);
+    expect(
+      (await request(app.getHttpServer()).patch(`/api/v1/admin/whatsapp/conversations/${deletedConv.id}/read`).set('Authorization', `Bearer ${adminToken}`)).status,
+    ).toBe(404);
+
+    // 4. Paginated list, unreadCount, search, status, date-range, and unreadOnly filtering
+    const page1 = await request(app.getHttpServer())
+      .get('/api/v1/admin/whatsapp/conversations')
+      .query({ page: 1, limit: 1 })
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(page1.status).toBe(200);
+    expect(page1.body.meta).toMatchObject({ page: 1, limit: 1, total: 2, totalPages: 2 });
+    expect(page1.body.data).toHaveLength(1);
+    expect(page1.body.data[0]).toMatchObject({
+      id: convA.id,
+      unreadCount: 3,
+      messageCount: 3,
+      lastMessage: { textBody: 'Third question', direction: 'INBOUND', status: 'RECEIVED' },
+    });
+    // Must never leak raw provider payloads, externalMessageId, or draftCheckout
+    expect(page1.body.data[0].draftCheckout).toBeUndefined();
+    expect(page1.body.data[0].lastMessage.payload).toBeUndefined();
+    expect(page1.body.data[0].lastMessage.externalMessageId).toBeUndefined();
+
+    const searchByName = await request(app.getHttpServer())
+      .get('/api/v1/admin/whatsapp/conversations')
+      .query({ search: 'Shams' })
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(searchByName.status).toBe(200);
+    expect(searchByName.body.data.map((d: any) => d.id)).toEqual([convB.id]);
+
+    const searchByPhone = await request(app.getHttpServer())
+      .get('/api/v1/admin/whatsapp/conversations')
+      .query({ search: '0771110001' })
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(searchByPhone.status).toBe(200);
+    expect(searchByPhone.body.data.map((d: any) => d.id)).toEqual([convA.id]);
+
+    const byStatus = await request(app.getHttpServer())
+      .get('/api/v1/admin/whatsapp/conversations')
+      .query({ status: 'ESCALATED' })
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(byStatus.status).toBe(200);
+    expect(byStatus.body.data.map((d: any) => d.id)).toEqual([convB.id]);
+
+    const byDate = await request(app.getHttpServer())
+      .get('/api/v1/admin/whatsapp/conversations')
+      .query({ from: '2026-12-27', to: '2026-12-29' })
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(byDate.status).toBe(200);
+    expect(byDate.body.data.map((d: any) => d.id)).toEqual([convA.id]);
+
+    const badDate = await request(app.getHttpServer())
+      .get('/api/v1/admin/whatsapp/conversations')
+      .query({ from: 'not-a-date' })
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(badDate.status).toBe(400);
+
+    // 5. Conversation detail includes associated customer & zero cross-customer orders
+    const detailRes = await request(app.getHttpServer())
+      .get(`/api/v1/admin/whatsapp/conversations/${convA.id}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(detailRes.status).toBe(200);
+    expect(detailRes.body.data).toMatchObject({
+      id: convA.id,
+      unreadCount: 3,
+      messageCount: 3,
+      waCustomer: {
+        waId: '967771110001',
+        customer: { fullName: 'Al-Fajr Store', phone: '+967771110001' },
+      },
+      recentOrders: [],
+    });
+    expect(detailRes.body.data.waCustomer.customer.passwordHash).toBeUndefined();
+    expect(detailRes.body.data.draftCheckout).toBeUndefined();
+
+    // 6. Message history pagination & ordering (chronological asc & desc)
+    const msgPageAsc = await request(app.getHttpServer())
+      .get(`/api/v1/admin/whatsapp/conversations/${convA.id}/messages`)
+      .query({ page: 1, limit: 2, sortOrder: 'asc' })
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(msgPageAsc.status).toBe(200);
+    expect(msgPageAsc.body.meta).toMatchObject({ page: 1, limit: 2, total: 3, totalPages: 2 });
+    expect(msgPageAsc.body.data.map((m: any) => m.textBody)).toEqual(['Hello first', 'Second question']);
+    expect(msgPageAsc.body.data[0].payload).toBeUndefined();
+    expect(msgPageAsc.body.data[0].externalMessageId).toBeUndefined();
+
+    const msgPageDesc = await request(app.getHttpServer())
+      .get(`/api/v1/admin/whatsapp/conversations/${convA.id}/messages`)
+      .query({ page: 1, limit: 2, sortOrder: 'desc' })
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(msgPageDesc.status).toBe(200);
+    expect(msgPageDesc.body.data.map((m: any) => m.textBody)).toEqual(['Third question', 'Second question']);
+
+    // 7. Mark conversation as read updates DB only (no Meta Graph API calls) and unreadOnly excludes it
+    const readRes = await request(app.getHttpServer())
+      .patch(`/api/v1/admin/whatsapp/conversations/${convA.id}/read`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(readRes.status).toBe(200);
+    expect(readRes.body.data).toEqual({ conversationId: convA.id, markedRead: 3 });
+    expect(fetchCalls).toHaveLength(0);
+
+    const unreadOnlyRes = await request(app.getHttpServer())
+      .get('/api/v1/admin/whatsapp/conversations')
+      .query({ unreadOnly: 'true' })
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(unreadOnlyRes.status).toBe(200);
+    expect(unreadOnlyRes.body.data.map((d: any) => d.id)).toEqual([convB.id]);
+    expect(fetchCalls).toHaveLength(0);
   });
 });
