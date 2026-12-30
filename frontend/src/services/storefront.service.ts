@@ -1,7 +1,12 @@
 import { API_BASE, ApiError } from "@/lib/api-client";
 import { useCustomerAuthStore } from "@/store/customer-auth-store";
 import type { SuccessEnvelope } from "@/types/api";
-import type { StorefrontChatResponse, StorefrontCustomer, StorefrontOrderSummary } from "@/types/storefront";
+import type {
+  StorefrontChatResponse,
+  StorefrontConversationState,
+  StorefrontCustomer,
+  StorefrontOrderSummary,
+} from "@/types/storefront";
 
 async function storefrontFetch<T>(
   path: string,
@@ -33,6 +38,14 @@ export const storefrontService = {
     payload: { message: string; conversationId?: string; guestSessionId?: string; language?: "ar" | "en" },
     lang: "ar" | "en",
   ) => storefrontFetch<StorefrontChatResponse>("/storefront/chat", { method: "POST", body: payload, lang }),
+
+  getConversation: (conversationId: string, guestSessionId: string | undefined, lang: "ar" | "en") =>
+    storefrontFetch<StorefrontConversationState>(
+      `/storefront/conversations/${encodeURIComponent(conversationId)}${
+        guestSessionId ? `?guestSessionId=${encodeURIComponent(guestSessionId)}` : ""
+      }`,
+      { lang },
+    ),
 
   getProduct: (idOrSlug: string, lang: "ar" | "en") =>
     storefrontFetch<Record<string, unknown>>(`/storefront/products/${encodeURIComponent(idOrSlug)}`, { lang }),

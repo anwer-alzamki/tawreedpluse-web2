@@ -96,6 +96,17 @@ describe('Storefront Conversational Commerce Integration', () => {
           };
         }),
       },
+      customer: {
+        findUnique: jest.fn(async ({ where }: any) => ({
+          id: where.id,
+          fullName: 'متجر عدن',
+          businessName: 'متجر عدن',
+          city: 'عدن',
+          isWholesaleBuyer: true,
+          qualificationStatus: WholesaleQualificationStatus.ELIGIBLE,
+        })),
+        update: jest.fn(async () => ({})),
+      },
     };
 
     const mockCartService = {
@@ -230,16 +241,17 @@ describe('Storefront Conversational Commerce Integration', () => {
                 inStock: v.stockQuantity > 0,
               })),
             }),
-            get: jest.fn(async (_id: string, lang: string) => ({
+            get: jest.fn(async (_id: string, lang: string, includePrices = true) => ({
               id: prodId,
               sku: 'TWD-A4-80G',
               slug: 'a4-paper-box',
               name: lang === 'ar' ? 'كرتون ورق تصوير A4' : 'A4 Copy Paper Box',
               shortDescription: lang === 'ar' ? '5 رزم في الكرتون' : '5 reams per box',
               description: 'High quality A4 paper',
-              price: unitPriceYer.toFixed(2),
+              price: includePrices ? unitPriceYer.toFixed(2) : null,
               discountPrice: null,
-              finalPrice: unitPriceYer.toFixed(2),
+              finalPrice: includePrices ? unitPriceYer.toFixed(2) : null,
+              priceHidden: !includePrices,
               currency: 'YER',
               inStock: stockQty > 0,
               availableQuantity: stockQty,
@@ -293,18 +305,69 @@ describe('Storefront Conversational Commerce Integration', () => {
     expect((await request(app.getHttpServer()).post('/api/v1/storefront/cart/items').send({ productId: prodId, quantity: 1 })).status).toBe(401);
     expect((await request(app.getHttpServer()).post('/api/v1/storefront/orders/confirm').send({ quoteHash: '12345678', confirmed: true })).status).toBe(401);
 
-    // 2. Guest chat works with fallback in Arabic & English, and cannot access another guest's conversation
-    const guestChat = await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ message: 'أبحث عن ورق A4' });
-    expect(guestChat.status).toBe(200);
-    expect(guestChat.body.data.usedFallback).toBe(true);
-    expect(guestChat.body.data.language).toBe('ar');
-    expect(guestChat.body.data.turn.productCards).toHaveLength(1);
-    const guestConvId = guestChat.body.data.conversationId;
+    // 2. Forging qualification flags is rejected, and unqualified guests never receive prices
+    const forged = await request(app.getHttpServer())
+      .post('/api/v1/storefront/chat')
+      .send({ message: 'مرحبا', businessQualified: true, showPrices: true });
+    expect(forged.status).toBe(400);
+
+    const hiddenDetail = await request(app.getHttpServer()).get(`/api/v1/storefront/products/${prodId}`);
+    expect(hiddenDetail.status).toBe(200);
+    expect(hiddenDetail.body.data.priceHidden).toBe(true);
+    expect(hiddenDetail.body.data.price).toBeNull();
+    expect(hiddenDetail.body.data.finalPrice).toBeNull();
+
+    // 2b. Individual guest sees products without prices
+    const g1 = await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ message: 'أبحث عن ورق A4' });
+    expect(g1.status).toBe(200);
+    expect(g1.body.data.pricesUnlocked).toBe(false);
+    const guestConvId = g1.body.data.conversationId;
+    const guestSessionId = g1.body.data.guestSessionId;
+
+    await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: guestConvId, guestSessionId, message: 'خالد' });
+    await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: guestConvId, guestSessionId, message: 'شخصي' });
+    await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: guestConvId, guestSessionId, message: 'عدن' });
+    const indivChat = await request(app.getHttpServer())
+      .post('/api/v1/storefront/chat')
+      .send({ conversationId: guestConvId, guestSessionId, message: 'نعم' });
+    expect(indivChat.status).toBe(200);
+    expect(indivChat.body.data.pricesUnlocked).toBe(false);
+    expect(indivChat.body.data.turn.productCards[0].priceHidden).toBe(true);
+    expect(indivChat.body.data.turn.productCards[0].finalPrice).toBeNull();
 
     const wrongGuestRes = await request(app.getHttpServer())
       .get(`/api/v1/storefront/conversations/${guestConvId}`)
       .query({ guestSessionId: randomUUID() });
     expect(wrongGuestRes.status).toBe(404);
+
+    // 2c. Completing all 5 business fields unlocks prices for that owner only
+    const b1 = await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ message: 'مرحبا' });
+    const bConv = b1.body.data.conversationId;
+    const bSess = b1.body.data.guestSessionId;
+    await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: bConv, guestSessionId: bSess, message: 'نبيل' });
+    await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: bConv, guestSessionId: bSess, message: 'مكتبة عدن' });
+    await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: bConv, guestSessionId: bSess, message: 'عدن' });
+    await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: bConv, guestSessionId: bSess, message: 'قرطاسية' });
+    await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: bConv, guestSessionId: bSess, message: 'جملة' });
+    const bizUnlocked = await request(app.getHttpServer())
+      .post('/api/v1/storefront/chat')
+      .send({ conversationId: bConv, guestSessionId: bSess, message: 'نعم' });
+    expect(bizUnlocked.status).toBe(200);
+    expect(bizUnlocked.body.data.pricesUnlocked).toBe(true);
+    expect(bizUnlocked.body.data.turn.productCards[0].priceHidden).toBe(false);
+    expect(bizUnlocked.body.data.turn.productCards[0].finalPrice).toBe('4500');
+
+    const unlockedDetail = await request(app.getHttpServer())
+      .get(`/api/v1/storefront/products/${prodId}`)
+      .query({ conversationId: bConv, guestSessionId: bSess });
+    expect(unlockedDetail.body.data.priceHidden).toBe(false);
+    expect(unlockedDetail.body.data.finalPrice).toBe('4500.00');
+
+    const crossGuestDetail = await request(app.getHttpServer())
+      .get(`/api/v1/storefront/products/${prodId}`)
+      .query({ conversationId: bConv, guestSessionId: randomUUID() });
+    expect(crossGuestDetail.body.data.priceHidden).toBe(true);
+    expect(crossGuestDetail.body.data.finalPrice).toBeNull();
 
     // 3. Invalid quantity (0, negative, fractional) rejected by validation
     const zeroQty = await request(app.getHttpServer())

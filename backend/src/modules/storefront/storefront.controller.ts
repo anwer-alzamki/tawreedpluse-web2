@@ -84,8 +84,15 @@ export class StorefrontController {
   @Public()
   @Get('products/:id')
   @ApiOperation({ summary: 'Get verified product details for storefront inline product modal/sheet' })
-  getProduct(@Param('id') id: string, @ReqLang() lang: Lang) {
-    return this.storefront.getProductDetail(id, lang);
+  async getProduct(
+    @Req() req: Request,
+    @Param('id') id: string,
+    @ReqLang() lang: Lang,
+    @Query('conversationId') conversationId?: string,
+    @Query('guestSessionId') guestSessionId?: string,
+  ) {
+    const customer = await this.tryResolveCustomer(req);
+    return this.storefront.getProductDetail(id, lang, customer?.id ?? null, conversationId, guestSessionId);
   }
 
   @CustomerApi('Storefront')

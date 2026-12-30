@@ -4,7 +4,7 @@ export interface StorefrontProductVariant {
   title: string;
   type: string;
   value: string;
-  finalPrice: string;
+  finalPrice: string | null;
   availableQuantity: number;
   inStock: boolean;
 }
@@ -15,9 +15,10 @@ export interface StorefrontProductCard {
   slug: string;
   name: string;
   shortDescription: string;
-  price: string;
+  price: string | null;
   discountPrice: string | null;
-  finalPrice: string;
+  finalPrice: string | null;
+  priceHidden?: boolean;
   currency: string;
   inStock: boolean;
   availableQuantity: number;
@@ -78,15 +79,49 @@ export interface StorefrontTurn {
   createdAt: string;
 }
 
+export type StorefrontOnboardingStage =
+  | "awaiting_customer_name"
+  | "awaiting_business_name"
+  | "awaiting_business_location"
+  | "awaiting_business_activity"
+  | "awaiting_purchasing_type"
+  | "awaiting_offers_permission"
+  | "onboarding_completed";
+
+export interface StorefrontOnboardingState {
+  stage: StorefrontOnboardingStage;
+  customerName?: string;
+  businessName?: string;
+  businessLocation?: string;
+  businessActivity?: string;
+  purchasingType?: "wholesale" | "retail" | "personal";
+  customerType?: "business" | "individual";
+  businessQualified?: boolean;
+  offersPermission?: boolean | null;
+  offersDeclined?: boolean;
+}
+
 export interface StorefrontChatResponse {
   conversationId: string;
   guestSessionId?: string;
   language: "ar" | "en";
   usedFallback: boolean;
+  pricesUnlocked?: boolean;
+  onboarding?: StorefrontOnboardingState;
   turn: StorefrontTurn;
   recentProducts: StorefrontProductCard[];
   orderSummary: StorefrontOrderSummary | null;
   createdOrder: StorefrontCreatedOrder | null;
+}
+
+export interface StorefrontConversationState {
+  id: string;
+  language: "ar" | "en";
+  pricesUnlocked?: boolean;
+  onboarding?: StorefrontOnboardingState;
+  recentProducts: StorefrontProductCard[];
+  turns: StorefrontTurn[];
+  orderSummary: StorefrontOrderSummary | null;
 }
 
 export interface StorefrontCustomer {

@@ -26,6 +26,7 @@ import { useCustomerAuthStore } from "@/store/customer-auth-store";
 import { storefrontService } from "@/services/storefront.service";
 import type {
   StorefrontCreatedOrder,
+  StorefrontOnboardingStage,
   StorefrontOrderSummary,
   StorefrontProductCard,
   StorefrontTurn,
@@ -59,10 +60,20 @@ function ProductThumbnail({
 export function StorefrontView({ initialLang = "ar" }: { initialLang?: StorefrontLang }) {
   const [lang, setLang] = useState<StorefrontLang>(initialLang);
   const copy = STOREFRONT_COPY[lang];
-  const { accessToken, customer, guestSessionId, setCustomerSession, setGuestSessionId, clearCustomerSession } =
-    useCustomerAuthStore();
+  const {
+    accessToken,
+    customer,
+    guestSessionId,
+    conversationId: persistedConversationId,
+    setCustomerSession,
+    setGuestSessionId,
+    setConversationId: persistConversationId,
+    clearCustomerSession,
+  } = useCustomerAuthStore();
 
-  const [conversationId, setConversationId] = useState<string | undefined>(undefined);
+  const [conversationId, setConversationId] = useState<string | undefined>(persistedConversationId ?? undefined);
+  const [onboardingStage, setOnboardingStage] = useState<StorefrontOnboardingStage>("awaiting_customer_name");
+  const [pricesUnlocked, setPricesUnlocked] = useState(false);
   const [turns, setTurns] = useState<StorefrontTurn[]>([]);
   const [recentProducts, setRecentProducts] = useState<StorefrontProductCard[]>([]);
   const [orderSummary, setOrderSummary] = useState<StorefrontOrderSummary | null>(null);
@@ -93,6 +104,32 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [turns.length, isSending]);
+
+  useEffect(() => {
+    const targetId = persistedConversationId;
+    if (!targetId || turns.length > 0 || (!accessToken && !guestSessionId)) return;
+    let active = true;
+    storefrontService
+      .getConversation(targetId, guestSessionId ?? undefined, lang)
+      .then((conv) => {
+        if (!active) return;
+        setConversationId(conv.id);
+        setTurns(conv.turns ?? []);
+        if (conv.recentProducts?.length) setRecentProducts(conv.recentProducts);
+        if (conv.orderSummary !== undefined) setOrderSummary(conv.orderSummary);
+        if (conv.onboarding?.stage) setOnboardingStage(conv.onboarding.stage);
+        setPricesUnlocked(Boolean(conv.pricesUnlocked));
+      })
+      .catch(() => {
+        if (!active) return;
+        persistConversationId(null);
+        setConversationId(undefined);
+        setPricesUnlocked(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [persistedConversationId, accessToken, guestSessionId, lang, persistConversationId, turns.length]);
 
   const openProductDetail = (product: StorefrontProductCard) => {
     setDetailProduct(product);
@@ -129,9 +166,14 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
         lang,
       );
       setConversationId(res.conversationId);
+      persistConversationId(res.conversationId);
       if (res.guestSessionId && res.guestSessionId !== guestSessionId) {
         setGuestSessionId(res.guestSessionId);
       }
+      if (res.onboarding?.stage) {
+        setOnboardingStage(res.onboarding.stage);
+      }
+      setPricesUnlocked(Boolean(res.pricesUnlocked));
       setTurns((prev) => [...prev.slice(0, -1), optimisticUser, res.turn]);
       if (res.recentProducts?.length) setRecentProducts(res.recentProducts);
       if (res.orderSummary !== undefined) setOrderSummary(res.orderSummary);
@@ -335,7 +377,7 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
                   <span>{copy.brandTitle}</span>
                 </div>
                 <p className="whitespace-pre-line text-sm leading-relaxed">{copy.welcomeMessage}</p>
-                {turns.length === 0 && (
+                {turns.length === 0 && onboardingStage === "onboarding_completed" && (
                   <div className="mt-3 flex flex-wrap gap-2">
                     {copy.starters.map((starter) => (
                       <button
@@ -358,6 +400,7 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
                   className={cn("flex flex-col gap-2", turn.role === "user" ? "items-end" : "items-start")}
                 >
                   <div
+                    dir={turn.language === "ar" ? "rtl" : "ltr"}
                     className={cn(
                       "max-w-[88%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed shadow-sm sm:max-w-[80%]",
                       turn.role === "user"
@@ -402,9 +445,13 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
                             )}
                             <div className="mt-auto flex flex-wrap items-center justify-between gap-2 pt-1">
                               <div>
-                                <p className="text-sm font-bold text-primary">
-                                  {formatYer(product.finalPrice, lang)}
-                                </p>
+                                {pricesUnlocked && !product.priceHidden && product.finalPrice !== null ? (
+                                  <p className="text-sm font-bold text-primary">
+                                    {formatYer(product.finalPrice, lang)}
+                                  </p>
+                                ) : (
+                                  <p className="text-xs font-medium text-muted-foreground">{copy.priceHiddenNotice}</p>
+                                )}
                                 <p className="text-[11px] text-muted-foreground">
                                   {copy.skuLabel}: {product.sku}
                                   {product.unitLabel ? ` · ${product.unitLabel}` : ""}
@@ -571,7 +618,11 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
                       <ProductThumbnail src={p.imageUrl} alt={p.name} className="h-12 w-12 shrink-0 rounded-lg" />
                       <div className="min-w-0 flex-1">
                         <p className="truncate text-xs font-semibold">{p.name}</p>
-                        <p className="text-xs font-bold text-primary">{formatYer(p.finalPrice, lang)}</p>
+                        {pricesUnlocked && !p.priceHidden && p.finalPrice !== null ? (
+                          <p className="text-xs font-bold text-primary">{formatYer(p.finalPrice, lang)}</p>
+                        ) : (
+                          <p className="text-[11px] text-muted-foreground">{copy.priceHiddenNotice}</p>
+                        )}
                       </div>
                     </button>
                   ))}
@@ -611,8 +662,12 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
             />
 
             <div className="space-y-2 text-sm">
-              <div className="flex items-center justify-between">
-                <span className="text-lg font-bold text-primary">{formatYer(detailProduct.finalPrice, lang)}</span>
+              <div className="flex items-center justify-between gap-2">
+                {pricesUnlocked && !detailProduct.priceHidden && detailProduct.finalPrice !== null ? (
+                  <span className="text-lg font-bold text-primary">{formatYer(detailProduct.finalPrice, lang)}</span>
+                ) : (
+                  <span className="text-xs font-medium text-muted-foreground">{copy.priceHiddenNotice}</span>
+                )}
                 <Badge variant={detailProduct.inStock ? "success" : "destructive"}>
                   {detailProduct.inStock
                     ? copy.availableQty.replace("{qty}", String(detailProduct.availableQuantity))
@@ -641,7 +696,9 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
                           : "border-border bg-background text-foreground",
                       )}
                     >
-                      {v.title} · {formatYer(v.finalPrice, lang)}
+                      {pricesUnlocked && !detailProduct.priceHidden && v.finalPrice !== null
+                        ? `${v.title} · ${formatYer(v.finalPrice, lang)}`
+                        : v.title}
                     </button>
                   ))}
                 </div>
@@ -683,10 +740,14 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
               <Button
                 type="button"
                 className="mt-3 w-full"
-                disabled={!detailProduct.inStock || isMutatingOrder}
+                disabled={!detailProduct.inStock || isMutatingOrder || !pricesUnlocked || detailProduct.priceHidden}
                 onClick={() => void handleAddProductToOrder(detailProduct, detailQty, detailVariantId)}
               >
-                {isMutatingOrder ? copy.addingToOrder : copy.addToOrder}
+                {!pricesUnlocked || detailProduct.priceHidden
+                  ? copy.priceHiddenNotice
+                  : isMutatingOrder
+                    ? copy.addingToOrder
+                    : copy.addToOrder}
               </Button>
             </div>
           </div>

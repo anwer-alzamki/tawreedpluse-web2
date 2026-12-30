@@ -9,22 +9,24 @@ describe("Storefront Conversational Commerce UI", () => {
     useCustomerAuthStore.setState({ accessToken: null, customer: null, guestSessionId: null });
   });
 
-  it("renders hybrid desktop + mobile layout in Arabic RTL by default with YER welcome and starters", () => {
+  it("renders hybrid desktop + mobile layout in Arabic RTL by default with Step 1 onboarding prompt", () => {
     const html = renderToStaticMarkup(<StorefrontView initialLang="ar" />);
     expect(html).toContain('dir="rtl"');
     expect(html).toContain("توريد بلس");
     expect(html).toContain("يا مرحبا بك في توريد بلس");
-    expect(html).toContain("أبحث عن منتجات بسعر الجملة لمتجري");
+    expect(html).toContain("ما اسمك الكريم؟");
+    expect(html).not.toContain("أبحث عن منتجات بسعر الجملة لمتجري");
     // Contextual side panel is hidden on mobile and visible on lg desktop
     expect(html).toContain("hidden lg:flex");
     expect(html).toContain("سياق المحادثة");
   });
 
-  it("renders full English LTR layout when initialLang is en", () => {
+  it("renders full English LTR layout with Step 1 onboarding prompt when initialLang is en", () => {
     const html = renderToStaticMarkup(<StorefrontView initialLang="en" />);
     expect(html).toContain('dir="ltr"');
     expect(html).toContain("Tawreed Plus");
     expect(html).toContain("Welcome to Tawreed Plus");
+    expect(html).toContain("what is your name?");
     expect(html).toContain("Conversation Context");
   });
 
@@ -42,13 +44,19 @@ describe("Storefront Conversational Commerce UI", () => {
     expect(isValidProductImageUrl(null)).toBe(false);
   });
 
-  it("exposes storefrontService endpoints for chat, cart mutations, quote, and order confirmation", async () => {
+  it("exposes storefrontService endpoints and keeps priceHiddenNotice out of localStorage auth state", async () => {
     const { storefrontService } = await import("@/services/storefront.service");
+    const { STOREFRONT_COPY } = await import("../storefront-i18n");
     expect(typeof storefrontService.chat).toBe("function");
     expect(typeof storefrontService.addToCart).toBe("function");
     expect(typeof storefrontService.updateCartItem).toBe("function");
     expect(typeof storefrontService.removeCartItem).toBe("function");
     expect(typeof storefrontService.quoteOrder).toBe("function");
     expect(typeof storefrontService.confirmOrder).toBe("function");
+    expect(STOREFRONT_COPY.ar.priceHiddenNotice).toContain("سجّل بيانات نشاطك التجاري");
+    expect(STOREFRONT_COPY.en.priceHiddenNotice).toContain("Complete your business information");
+    const storeState = useCustomerAuthStore.getState() as unknown as Record<string, unknown>;
+    expect(storeState.pricesUnlocked).toBeUndefined();
+    expect(storeState.businessQualified).toBeUndefined();
   });
 });

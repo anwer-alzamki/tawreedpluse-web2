@@ -1,0 +1,573 @@
+import type { Lang } from '../../common/decorators';
+
+export type OnboardingStage =
+  | 'awaiting_customer_name'
+  | 'awaiting_business_name'
+  | 'awaiting_business_location'
+  | 'awaiting_business_activity'
+  | 'awaiting_purchasing_type'
+  | 'awaiting_offers_permission'
+  | 'onboarding_completed';
+
+export type PurchasingType = 'wholesale' | 'retail' | 'personal';
+
+export interface StorefrontOnboardingState {
+  stage: OnboardingStage;
+  customerName?: string;
+  businessName?: string;
+  businessLocation?: string;
+  businessActivity?: string;
+  purchasingType?: PurchasingType;
+  customerType?: 'business' | 'individual';
+  businessQualified: boolean;
+  offersPermission?: boolean | null;
+  offersDeclined?: boolean;
+}
+
+export interface OnboardingStepResult {
+  nextState: StorefrontOnboardingState;
+  handled: boolean;
+  replyText?: string;
+  shouldStartDiscovery?: boolean;
+  profileUpdated?: boolean;
+}
+
+export function computeBusinessQualified(state: Partial<StorefrontOnboardingState>): boolean {
+  if (state.customerType !== 'business') return false;
+  if (!state.customerName?.trim()) return false;
+  if (!state.businessName?.trim()) return false;
+  if (!state.businessLocation?.trim()) return false;
+  if (!state.businessActivity?.trim()) return false;
+  if (state.purchasingType !== 'wholesale' && state.purchasingType !== 'retail') return false;
+  return true;
+}
+
+export function buildInitialOnboardingState(profile?: {
+  fullName?: string | null;
+  businessName?: string | null;
+  city?: string | null;
+  isWholesaleBuyer?: boolean | null;
+}): StorefrontOnboardingState {
+  const customerName = profile?.fullName?.trim() || undefined;
+  const businessName = profile?.businessName?.trim() || undefined;
+  const businessLocation = profile?.city?.trim() || undefined;
+  const customerType: 'business' | 'individual' | undefined =
+    profile?.isWholesaleBuyer === false
+      ? 'individual'
+      : businessName || profile?.isWholesaleBuyer === true
+        ? 'business'
+        : undefined;
+  const purchasingType: PurchasingType | undefined =
+    profile?.isWholesaleBuyer === false
+      ? 'personal'
+      : profile?.isWholesaleBuyer === true
+        ? 'wholesale'
+        : undefined;
+
+  const base: StorefrontOnboardingState = {
+    stage: 'awaiting_customer_name',
+    customerName,
+    businessName,
+    businessLocation,
+    customerType,
+    purchasingType,
+    businessQualified: false,
+    offersPermission: null,
+    offersDeclined: false,
+  };
+
+  base.stage = nextMissingOnboardingStage(base);
+  base.businessQualified = computeBusinessQualified(base);
+  return base;
+}
+
+export function nextMissingOnboardingStage(state: StorefrontOnboardingState): OnboardingStage {
+  if (!state.customerName?.trim()) return 'awaiting_customer_name';
+
+  if (state.customerType === 'individual') {
+    if (!state.businessLocation?.trim() && state.stage !== 'awaiting_offers_permission' && state.stage !== 'onboarding_completed') {
+      return 'awaiting_business_location';
+    }
+    if (state.offersPermission === null || state.offersPermission === undefined) {
+      return 'awaiting_offers_permission';
+    }
+    return 'onboarding_completed';
+  }
+
+  if (!state.businessName?.trim()) return 'awaiting_business_name';
+  if (!state.businessLocation?.trim() && state.stage !== 'awaiting_business_activity' && state.stage !== 'awaiting_purchasing_type' && state.stage !== 'awaiting_offers_permission' && state.stage !== 'onboarding_completed') {
+    return 'awaiting_business_location';
+  }
+  if (!state.businessActivity?.trim()) return 'awaiting_business_activity';
+  if (state.purchasingType !== 'wholesale' && state.purchasingType !== 'retail') {
+    return 'awaiting_purchasing_type';
+  }
+  if (state.offersPermission === null || state.offersPermission === undefined) {
+    return 'awaiting_offers_permission';
+  }
+  return 'onboarding_completed';
+}
+
+export function buildStepPrompt(stage: OnboardingStage, lang: Lang, state: StorefrontOnboardingState): string {
+  const isAr = lang === 'ar';
+  const name = state.customerName?.trim();
+  const biz = state.businessName?.trim();
+  const loc = state.businessLocation?.trim();
+
+  switch (stage) {
+    case 'awaiting_customer_name':
+      return isAr
+        ? 'يا مرحبا بك في توريد بلس 🌹\n\nحياك الله ونورتنا! يسعدني أساعدك تحصل على أفضل المنتجات والعروض المناسبة لاحتياجك.\n\nخلينا نتعرف عليك أولاً، ما اسمك الكريم؟'
+        : "Welcome to Tawreed Plus! 🌹\n\nI'm glad you're here and would be happy to help you find the best products and offers for your needs.\n\nLet's get to know you first — what is your name?";
+
+    case 'awaiting_business_name':
+      if (isAr) {
+        return name
+          ? `تشرفنا أستاذ ${name} 🌹 قبل ما أعرض لك الأسعار، خليني أسجل بيانات نشاطك التجاري.\n\nما اسم المحل التجاري أو البقالة أو المؤسسة التي تمثلها؟`
+          : 'حياك الله 🌹 قبل ما أعرض لك الأسعار، خليني أسجل بيانات نشاطك التجاري.\n\nما اسم المحل التجاري أو البقالة أو المؤسسة التي تمثلها؟';
+      }
+      return name
+        ? `Nice to meet you, ${name} 🌹 Before I can unlock product prices, let me record your business details.\n\nWhat is the name of the shop, store, or organization you represent?`
+        : 'Welcome 🌹 Before I can unlock product prices, what is the name of the shop, store, or organization you represent?';
+
+    case 'awaiting_business_location':
+      if (state.customerType === 'individual') {
+        if (isAr) {
+          return name
+            ? `على الرحب والسعة أستاذ ${name}، نخدم الأفراد بكل سرور (علماً أن عرض الأسعار يتطلب تسجيل بيانات نشاط تجاري).\n\nفي أي مدينة أو منطقة تتواجد حالياً؟`
+            : 'على الرحب والسعة، نخدم الأفراد بكل سرور (علماً أن عرض الأسعار يتطلب تسجيل بيانات نشاط تجاري).\n\nفي أي مدينة أو منطقة تتواجد حالياً؟';
+        }
+        return name
+          ? `Gladly, ${name} — we are happy to help individual visitors too (please note that viewing product prices requires business details).\n\nWhich city or area are you located in?`
+          : 'Gladly — which city or area are you located in?';
+      }
+      if (isAr) {
+        return biz
+          ? `ممتاز، حيا الله ${biz}.\n\nفي أي مدينة أو منطقة يقع نشاطكم التجاري؟`
+          : 'ممتاز.\n\nفي أي مدينة أو منطقة يقع نشاطكم التجاري؟';
+      }
+      return biz
+        ? `Wonderful, welcome ${biz}.\n\nWhich city or area is your business located in?`
+        : 'Wonderful.\n\nWhich city or area is your business located in?';
+
+    case 'awaiting_business_activity':
+      if (isAr) {
+        return loc
+          ? `تمام، سجلنا موقعكم في ${loc}.\n\nما نوع النشاط التجاري لمحلكم أو مؤسستكم؟ (مثلاً: بقالة، مكتبة، قرطاسية، تجارة عامة)`
+          : 'تمام.\n\nما نوع النشاط التجاري لمحلكم أو مؤسستكم؟ (مثلاً: بقالة، مكتبة، قرطاسية، تجارة عامة)';
+      }
+      return loc
+        ? `Got it, we noted your location in ${loc}.\n\nWhat is your business type or activity? (for example: grocery store, stationery, office supplies, general trading)`
+        : 'Got it.\n\nWhat is your business type or activity?';
+
+    case 'awaiting_purchasing_type':
+      return isAr
+        ? 'جميل جداً.\n\nهل طبيعة شرائكم غالباً بالجملة أم بالتجزئة؟'
+        : 'Great.\n\nDo you usually purchase wholesale or retail?';
+
+    case 'awaiting_offers_permission':
+      if (state.customerType === 'individual') {
+        if (isAr) {
+          return 'تم تسجيل بياناتك بنجاح. نظراً لأن سياسة الأسعار مخصصة للأنشطة التجارية، يمكنك تصفح المنتجات ومواصفاتها بدون أسعار.\n\nتحب أعرض لك المنتجات المتوفرة حالياً؟';
+        }
+        return 'Your details are noted. Since pricing is currently gated to registered business details, you can browse products and specifications without prices.\n\nWould you like me to show you our available products?';
+      }
+      if (isAr) {
+        return 'تمام، اكتملت بيانات نشاطكم.\n\nتحب أعرض لك الآن المنتجات المتوفرة وأسعارها؟';
+      }
+      return 'Great, your business details are complete.\n\nWould you like me to show you our available products and prices now?';
+
+    case 'onboarding_completed':
+    default:
+      return isAr ? 'كيف أقدر أساعدك اليوم؟' : 'How can I help you today?';
+  }
+}
+
+const GREETING_RE =
+  /^(?:مرحبا+|مرحبًا|اهلا+|أهلا+|اهلين|أهلين|السلام عليكم(?: ورحمة الله(?: وبركاته)?)?|وعليكم السلام|هلا+|هلا والله|حياك|صباح الخير|مساء الخير|hi|hello|hey|good morning|good evening|greetings)[!.،؟?\s]*$/i;
+
+const INDIVIDUAL_RE =
+  /^(?:لا\s*يوجد|لا\s*امثل|لا\s*أمثل|ما\s*عندي(?:\s*محل|\s*نشاط|\s*شركة)?|بدون(?:\s*محل|\s*شركة)?|فردي|عميل\s*فردي|شخصي|استخدام\s*شخصي|حساب\s*شخصي|لنفسي|انا\s*فرد|أنا\s*فرد|no\s*business|not\s*a\s*business|individual|personal(?:\s*use)?|just\s*me|none|skip|تخطي)[!.،؟?\s]*$/i;
+
+const SKIP_RE = /^(?:تخطي|لاحقا|لاحقاً|لا\s*ارغب|لا\s*أرغب|skip|later|pass|none|n\/a)[!.،؟?\s]*$/i;
+
+const AFFIRMATIVE_RE =
+  /^(?:نعم|ايوه|أيوه|أيوة|ايوة|اكيد|أكيد|طبعا|طبعاً|تفضل|اعرض|أعرض|اعرضها|وريني|ورني|هات|موافق|تمام|اوكي|أوكي|ok|okay|yes|yeah|yep|sure|please|go\s*ahead|show\s*me|of\s*course|definitely)[!.،؟?\s]*/i;
+
+const NEGATIVE_RE =
+  /^(?:لا|لأ|لا\s*شكرا|لا\s*شكراً|ما\s*احتاج|ما\s*أحتاج|بعدين|لاحقا|لاحقاً|ليس\s*الان|ليس\s*الآن|مش\s*الحين|مش\s*الآن|no|no\s*thanks|nope|not\s*now|later|decline)[!.،؟?\s]*$/i;
+
+const PRODUCT_INTENT_RE =
+  /(?:منتج|منتجات|عروض|سعر|اسعار|أسعار|أقلام|اقلام|دفاتر|ورق|أدوات|ادوات|مكتبية|طلب|سلة|كتالوج|بحث|متوفر|توصيل|خصم|products?|catalog|offers?|prices?|pens?|notebooks?|paper|office\s*supplies|cart|order|delivery|discount|buy|search)/i;
+
+function isUnclearText(raw: string): boolean {
+  const t = raw.trim();
+  if (!t || t.length < 2) return true;
+  if (/^[\d\s\p{P}\p{S}]+$/u.test(t)) return true;
+  if (/^(?:نعم|لا|اوكي|ok|yes|no|\?+|؟+)$/i.test(t)) return true;
+  return false;
+}
+
+function cleanCustomerName(raw: string): string | null {
+  const s = raw
+    .trim()
+    .replace(/^(?:اسمي(?:\s+الكريم)?|أنا|انا|معك|معكم|الاسم|my\s+name\s+is|i\s+am|i'm|this\s+is|name\s*:?)\s+/i, '')
+    .replace(/[.،,!؟?]+$/g, '')
+    .trim();
+  if (!s || s.length < 2 || s.length > 60) return null;
+  if (PRODUCT_INTENT_RE.test(s) || GREETING_RE.test(s) || INDIVIDUAL_RE.test(s)) return null;
+  if (/^[\d\s\p{P}\p{S}]+$/u.test(s)) return null;
+  return s;
+}
+
+function cleanBusinessName(raw: string): string | null {
+  const s = raw
+    .trim()
+    .replace(
+      /^(?:اسمه|اسمها|اسم\s+المحل|اسم\s+الشركة|اسم\s+المؤسسة|أمثل|امثل|نحن|نعمل\s+في|the\s+business\s+name\s+is|business\s+name\s+is|company\s+name\s+is|we\s+are|i\s+represent|it's|its)\s+/i,
+      '',
+    )
+    .replace(/[.،,!؟?]+$/g, '')
+    .trim();
+  if (!s || s.length < 2 || s.length > 90) return null;
+  if (GREETING_RE.test(s) || isUnclearText(s)) return null;
+  if (PRODUCT_INTENT_RE.test(s) && s.split(/\s+/).length > 5) return null;
+  return s;
+}
+
+function cleanLocation(raw: string): string | null {
+  const s = raw
+    .trim()
+    .replace(/^(?:في|بمدينة|مدينة|منطقة|محافظة|نتواجد\s+في|يقع\s+في|موقعنا\s+في|located\s+in|we\s+are\s+in|in|from|city\s*:?)\s+/i, '')
+    .replace(/[.،,!؟?]+$/g, '')
+    .trim();
+  if (!s || s.length < 2 || s.length > 80) return null;
+  if (GREETING_RE.test(s) || isUnclearText(s) || PRODUCT_INTENT_RE.test(s)) return null;
+  return s;
+}
+
+function cleanBusinessActivity(raw: string): string | null {
+  const s = raw
+    .trim()
+    .replace(/^(?:نشاطنا|النشاط|مجالنا|نعمل\s+في|our\s+business\s+is|activity\s+is|we\s+sell|type\s*:?)\s+/i, '')
+    .replace(/[.،,!؟?]+$/g, '')
+    .trim();
+  if (!s || s.length < 2 || s.length > 80) return null;
+  if (GREETING_RE.test(s) || isUnclearText(s)) return null;
+  return s;
+}
+
+function parsePurchasingType(raw: string): PurchasingType | null {
+  const t = raw.trim().toLowerCase();
+  if (/(?:جملة|بالجملة|توريد|wholesale|bulk)/i.test(t)) return 'wholesale';
+  if (/(?:تجزئة|بالتجزئة|مفرق|قطاعي|retail)/i.test(t)) return 'retail';
+  if (/(?:شخصي|فردي|استخدام\s*شخصي|personal|individual)/i.test(t)) return 'personal';
+  return null;
+}
+
+function detectExplicitCorrection(
+  raw: string,
+): { field: 'customerName' | 'businessName' | 'businessLocation' | 'businessActivity'; value: string } | null {
+  const t = raw.trim();
+
+  const nameMatch =
+    t.match(/^(?:اسمي\s+الصحيح|تصحيح\s+الاسم|تعديل\s+الاسم|غير\s+اسمي\s+(?:إلى|الى)|actually\s+my\s+name\s+is|change\s+my\s+name\s+to|correct\s+my\s+name\s+to)\s+(.+)$/i);
+  if (nameMatch?.[1]) {
+    const val = cleanCustomerName(nameMatch[1]);
+    if (val) return { field: 'customerName', value: val };
+  }
+
+  const bizMatch =
+    t.match(/^(?:اسم\s+المحل\s+الصحيح|اسم\s+المؤسسة\s+الصحيح|اسم\s+الشركة\s+الصحيح|تعديل\s+اسم\s+(?:المحل|الشركة|المؤسسة)|غير\s+اسم\s+(?:المحل|الشركة|المؤسسة)\s+(?:إلى|الى)|actually\s+(?:the\s+)?(?:business|company|shop)\s+name\s+is|change\s+(?:the\s+)?(?:business|company|shop)\s+name\s+to)\s+(.+)$/i);
+  if (bizMatch?.[1]) {
+    const val = cleanBusinessName(bizMatch[1]);
+    if (val) return { field: 'businessName', value: val };
+  }
+
+  const locMatch =
+    t.match(/^(?:الموقع\s+الصحيح|المدينة\s+الصحيحة|تعديل\s+(?:الموقع|المدينة)|غير\s+(?:الموقع|المدينة)\s+(?:إلى|الى)|actually\s+(?:the\s+)?(?:location|city)\s+is|change\s+(?:the\s+)?(?:location|city)\s+to)\s+(.+)$/i);
+  if (locMatch?.[1]) {
+    const val = cleanLocation(locMatch[1]);
+    if (val) return { field: 'businessLocation', value: val };
+  }
+
+  const actMatch =
+    t.match(/^(?:النشاط\s+الصحيح|تعديل\s+النشاط|غير\s+النشاط\s+(?:إلى|الى)|actually\s+(?:the\s+)?(?:business\s+)?activity\s+is)\s+(.+)$/i);
+  if (actMatch?.[1]) {
+    const val = cleanBusinessActivity(actMatch[1]);
+    if (val) return { field: 'businessActivity', value: val };
+  }
+
+  return null;
+}
+
+export function processOnboardingTurn(params: {
+  message: string;
+  lang: Lang;
+  state: StorefrontOnboardingState;
+  isFirstTurn: boolean;
+}): OnboardingStepResult {
+  const { message, lang, isFirstTurn } = params;
+  const trimmed = message.trim();
+  const isAr = lang === 'ar';
+  const next: StorefrontOnboardingState = { ...params.state };
+
+  const correction = detectExplicitCorrection(trimmed);
+  if (correction) {
+    let profileUpdated = false;
+    if (correction.field === 'customerName') {
+      next.customerName = correction.value;
+      profileUpdated = true;
+    } else if (correction.field === 'businessName') {
+      next.businessName = correction.value;
+      next.customerType = 'business';
+      profileUpdated = true;
+    } else if (correction.field === 'businessLocation') {
+      next.businessLocation = correction.value;
+      profileUpdated = true;
+    } else if (correction.field === 'businessActivity') {
+      next.businessActivity = correction.value;
+      profileUpdated = true;
+    }
+
+    next.businessQualified = computeBusinessQualified(next);
+
+    if (next.stage === 'onboarding_completed') {
+      const ack = isAr
+        ? `تم تحديث بياناتك بكل سرور${next.customerName ? ` أستاذ ${next.customerName}` : ''}. كيف أقدر أساعدك الآن؟`
+        : `Updated your details${next.customerName ? `, ${next.customerName}` : ''}. How can I help you next?`;
+      return { nextState: next, handled: true, replyText: ack, profileUpdated };
+    }
+
+    next.stage = nextMissingOnboardingStage(next);
+    return {
+      nextState: next,
+      handled: true,
+      replyText: buildStepPrompt(next.stage, lang, next),
+      profileUpdated,
+    };
+  }
+
+  switch (next.stage) {
+    case 'awaiting_customer_name': {
+      if (isFirstTurn && GREETING_RE.test(trimmed)) {
+        return {
+          nextState: next,
+          handled: true,
+          replyText: buildStepPrompt('awaiting_customer_name', lang, next),
+        };
+      }
+      const extracted = cleanCustomerName(trimmed);
+      if (!extracted) {
+        return {
+          nextState: next,
+          handled: true,
+          replyText: isAr
+            ? 'على عيني يا غالي، يسعدني أخدمك! بس خلينا نتعرف عليك أولاً: ما اسمك الكريم؟'
+            : "I'd be happy to help you! Let's start with a quick introduction — what is your name?",
+        };
+      }
+      next.customerName = extracted;
+      next.stage = nextMissingOnboardingStage(next);
+      next.businessQualified = computeBusinessQualified(next);
+      return {
+        nextState: next,
+        handled: true,
+        replyText: buildStepPrompt(next.stage, lang, next),
+        profileUpdated: true,
+      };
+    }
+
+    case 'awaiting_business_name': {
+      if (INDIVIDUAL_RE.test(trimmed)) {
+        next.customerType = 'individual';
+        next.purchasingType = 'personal';
+        next.businessName = undefined;
+        next.businessActivity = undefined;
+        next.businessQualified = false;
+        next.stage = nextMissingOnboardingStage(next);
+        return {
+          nextState: next,
+          handled: true,
+          replyText: buildStepPrompt(next.stage, lang, next),
+          profileUpdated: true,
+        };
+      }
+      const extracted = cleanBusinessName(trimmed);
+      if (!extracted) {
+        return {
+          nextState: next,
+          handled: true,
+          replyText: isAr
+            ? 'قبل عرض الأسعار نحتاج فقط اسم المحل التجاري أو البقالة أو المؤسسة التي تمثلها (أو اكتب "شخصي" للاستخدام الفردي).'
+            : 'Before showing prices, please share the name of the shop, store, or organization you represent (or type "personal" for individual use).',
+        };
+      }
+      next.customerType = 'business';
+      next.businessName = extracted;
+      next.stage = nextMissingOnboardingStage(next);
+      next.businessQualified = computeBusinessQualified(next);
+      return {
+        nextState: next,
+        handled: true,
+        replyText: buildStepPrompt(next.stage, lang, next),
+        profileUpdated: true,
+      };
+    }
+
+    case 'awaiting_business_location': {
+      if (SKIP_RE.test(trimmed)) {
+        if (next.customerType === 'individual') {
+          next.businessLocation = undefined;
+          next.stage = 'awaiting_offers_permission';
+          next.businessQualified = false;
+          return {
+            nextState: next,
+            handled: true,
+            replyText: buildStepPrompt('awaiting_offers_permission', lang, next),
+          };
+        }
+        return {
+          nextState: next,
+          handled: true,
+          replyText: isAr
+            ? 'لفتح الأسعار نحتاج فقط معرفة المدينة أو المنطقة التي يقع فيها نشاطكم التجاري.'
+            : 'To unlock pricing, we just need the city or area where your business is located.',
+        };
+      }
+      const extracted = cleanLocation(trimmed);
+      if (!extracted) {
+        return {
+          nextState: next,
+          handled: true,
+          replyText: isAr
+            ? 'ممكن تذكر لي فقط المدينة أو المنطقة التي تتواجدون فيها؟ (مثلاً: عدن أو صنعاء أو المكلا)'
+            : 'Could you share the city or area you are located in? (for example: Aden, Sanaa, or Mukalla)',
+        };
+      }
+      next.businessLocation = extracted;
+      next.stage = nextMissingOnboardingStage(next);
+      next.businessQualified = computeBusinessQualified(next);
+      return {
+        nextState: next,
+        handled: true,
+        replyText: buildStepPrompt(next.stage, lang, next),
+        profileUpdated: true,
+      };
+    }
+
+    case 'awaiting_business_activity': {
+      if (INDIVIDUAL_RE.test(trimmed)) {
+        next.customerType = 'individual';
+        next.purchasingType = 'personal';
+        next.businessName = undefined;
+        next.businessActivity = undefined;
+        next.businessQualified = false;
+        next.stage = 'awaiting_offers_permission';
+        return {
+          nextState: next,
+          handled: true,
+          replyText: buildStepPrompt('awaiting_offers_permission', lang, next),
+          profileUpdated: true,
+        };
+      }
+      const extracted = cleanBusinessActivity(trimmed);
+      if (!extracted) {
+        return {
+          nextState: next,
+          handled: true,
+          replyText: isAr
+            ? 'ما نوع النشاط التجاري لمحلكم؟ (مثلاً: بقالة، مكتبة، قرطاسية، مطعم، تجارة عامة)'
+            : 'What type of business activity do you run? (e.g., grocery store, stationery, office supplies)',
+        };
+      }
+      next.businessActivity = extracted;
+      next.stage = nextMissingOnboardingStage(next);
+      next.businessQualified = computeBusinessQualified(next);
+      return {
+        nextState: next,
+        handled: true,
+        replyText: buildStepPrompt(next.stage, lang, next),
+        profileUpdated: true,
+      };
+    }
+
+    case 'awaiting_purchasing_type': {
+      const parsed = parsePurchasingType(trimmed);
+      if (!parsed) {
+        return {
+          nextState: next,
+          handled: true,
+          replyText: isAr
+            ? 'هل طبيعة شرائكم غالباً بالجملة أم بالتجزئة؟'
+            : 'Do you usually purchase wholesale or retail?',
+        };
+      }
+      next.purchasingType = parsed;
+      if (parsed === 'personal') {
+        next.customerType = 'individual';
+        next.businessQualified = false;
+      } else {
+        next.customerType = 'business';
+        next.businessQualified = computeBusinessQualified(next);
+      }
+      next.stage = 'awaiting_offers_permission';
+      return {
+        nextState: next,
+        handled: true,
+        replyText: buildStepPrompt('awaiting_offers_permission', lang, next),
+        profileUpdated: true,
+      };
+    }
+
+    case 'awaiting_offers_permission': {
+      if (NEGATIVE_RE.test(trimmed)) {
+        next.offersPermission = false;
+        next.offersDeclined = true;
+        next.stage = 'onboarding_completed';
+        next.businessQualified = computeBusinessQualified(next);
+        const declineReply = isAr
+          ? `على راحتك${next.customerName ? ` أستاذ ${next.customerName}` : ''}، نحترم قرارك بكل سرور. كيف أقدر أساعدك اليوم؟`
+          : `No problem at all${next.customerName ? `, ${next.customerName}` : ''} — we completely respect your preference. How can I help you today?`;
+        return {
+          nextState: next,
+          handled: true,
+          replyText: declineReply,
+          shouldStartDiscovery: false,
+        };
+      }
+
+      if (AFFIRMATIVE_RE.test(trimmed) || PRODUCT_INTENT_RE.test(trimmed)) {
+        next.offersPermission = true;
+        next.offersDeclined = false;
+        next.stage = 'onboarding_completed';
+        next.businessQualified = computeBusinessQualified(next);
+        return {
+          nextState: next,
+          handled: false,
+          shouldStartDiscovery: true,
+        };
+      }
+
+      return {
+        nextState: next,
+        handled: true,
+        replyText: next.businessQualified
+          ? isAr
+            ? 'تمام، اكتملت بيانات نشاطكم. تحب أعرض لك المنتجات المتوفرة وأسعارها الآن؟'
+            : 'Your business details are complete. Would you like me to show you our available products and prices now?'
+          : isAr
+            ? 'تحب أعرض لك المنتجات المتوفرة حالياً (بدون أسعار حتى تسجيل بيانات نشاط تجاري)؟'
+            : 'Would you like me to show you our available products right now (without prices until business details are registered)?',
+      };
+    }
+
+    case 'onboarding_completed':
+    default:
+      next.businessQualified = computeBusinessQualified(next);
+      return {
+        nextState: next,
+        handled: false,
+      };
+  }
+}

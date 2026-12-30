@@ -19,9 +19,10 @@ export interface StorefrontProductCard {
   slug: string;
   name: string;
   shortDescription: string;
-  price: string;
+  price: string | null;
   discountPrice: string | null;
-  finalPrice: string;
+  finalPrice: string | null;
+  priceHidden: boolean;
   currency: string;
   inStock: boolean;
   availableQuantity: number;
@@ -34,7 +35,7 @@ export interface StorefrontProductCard {
     title: string;
     type: string;
     value: string;
-    finalPrice: string;
+    finalPrice: string | null;
     availableQuantity: number;
     inStock: boolean;
   }>;
@@ -93,6 +94,7 @@ export interface WebsiteToolContext {
   conversationId: string;
   customerId: string | null;
   lang: Lang;
+  pricesUnlocked: boolean;
   allowOrderConfirmation: boolean;
   discoveredProducts: Map<string, StorefrontProductCard>;
   draftCheckout: StorefrontDraftCheckout;
@@ -280,6 +282,17 @@ export class StorefrontToolsService {
       };
     }
 
+    if (STOREFRONT_ORDER_TOOLS.has(name) && name !== 'get_order_status' && !ctx.pricesUnlocked) {
+      return {
+        ok: false,
+        errorCode: 'BUSINESS_QUALIFICATION_REQUIRED',
+        message:
+          ctx.lang === 'ar'
+            ? 'سجّل بيانات نشاطك التجاري أولاً لمعرفة الأسعار وإتمام الطلب.'
+            : 'Complete your business information first to view prices and place an order.',
+      };
+    }
+
     switch (name) {
       case 'search_products':
         return this.searchProducts(args, ctx);
@@ -304,17 +317,19 @@ export class StorefrontToolsService {
     }
   }
 
-  private toCard(raw: ReturnType<ProductsPublicService['toCard']>): StorefrontProductCard {
+  private toCard(raw: ReturnType<ProductsPublicService['toCard']>, pricesUnlocked: boolean): StorefrontProductCard {
     const unitVariant = raw.variants.find((v) => v.value)?.value ?? null;
+    const hide = !pricesUnlocked || Boolean(raw.priceHidden);
     return {
       productId: raw.id,
       sku: raw.sku,
       slug: raw.slug,
       name: raw.name ?? raw.sku,
       shortDescription: raw.shortDescription ?? '',
-      price: raw.price ?? '0.00',
-      discountPrice: raw.discountPrice,
-      finalPrice: raw.finalPrice ?? raw.price ?? '0.00',
+      price: hide ? null : raw.price ?? null,
+      discountPrice: hide ? null : raw.discountPrice,
+      finalPrice: hide ? null : raw.finalPrice ?? raw.price ?? null,
+      priceHidden: hide,
       currency: BASE_CURRENCY,
       inStock: raw.inStock,
       availableQuantity: raw.availableQuantity,
@@ -327,7 +342,7 @@ export class StorefrontToolsService {
         title: v.title ?? v.value,
         type: v.type,
         value: v.value,
-        finalPrice: v.finalPrice ?? raw.finalPrice ?? '0.00',
+        finalPrice: hide ? null : v.finalPrice ?? raw.finalPrice ?? null,
         availableQuantity: v.availableQuantity,
         inStock: v.inStock,
       })),
@@ -337,7 +352,8 @@ export class StorefrontToolsService {
   async searchProducts(args: Record<string, unknown>, ctx: WebsiteToolContext): Promise<Record<string, unknown>> {
     const query = typeof args.query === 'string' ? args.query.trim() : '';
     const category = typeof args.category === 'string' ? args.category.trim() : undefined;
-    const maxPrice = typeof args.maxPrice === 'number' && Number.isFinite(args.maxPrice) ? args.maxPrice : undefined;
+    const maxPrice =
+      ctx.pricesUnlocked && typeof args.maxPrice === 'number' && Number.isFinite(args.maxPrice) ? args.maxPrice : undefined;
     const inStockOnly = typeof args.inStockOnly === 'boolean' ? args.inStockOnly : true;
     const limit = Math.min(6, Math.max(1, Math.trunc(typeof args.limit === 'number' ? args.limit : 4)));
 
@@ -414,24 +430,31 @@ export class StorefrontToolsService {
 
     const cards: StorefrontProductCard[] = [];
     for (const row of rows) {
-      const card = this.toCard(this.productsPublic.toCard(row as never, ctx.lang, true));
+      const card = this.toCard(this.productsPublic.toCard(row as never, ctx.lang, ctx.pricesUnlocked), ctx.pricesUnlocked);
       if (inStockOnly && !card.inStock) continue;
       ctx.discoveredProducts.set(card.productId, card);
       cards.push(card);
       if (cards.length >= limit) break;
     }
 
-    return { ok: true, currency: BASE_CURRENCY, count: cards.length, products: cards };
+    return {
+      ok: true,
+      currency: BASE_CURRENCY,
+      pricesHidden: !ctx.pricesUnlocked,
+      count: cards.length,
+      products: cards,
+    };
   }
 
   async getProductDetails(args: Record<string, unknown>, ctx: WebsiteToolContext): Promise<Record<string, unknown>> {
     const idOrSlug = typeof args.productIdOrSlug === 'string' ? args.productIdOrSlug.trim() : '';
     if (!idOrSlug) return { ok: false, errorCode: 'INVALID_ARGS', message: 'productIdOrSlug is required' };
-    const detail = await this.productsPublic.get(idOrSlug, ctx.lang, true);
-    const card = this.toCard(detail as never);
+    const detail = await this.productsPublic.get(idOrSlug, ctx.lang, ctx.pricesUnlocked);
+    const card = this.toCard(detail as never, ctx.pricesUnlocked);
     ctx.discoveredProducts.set(card.productId, card);
     return {
       ok: true,
+      pricesHidden: !ctx.pricesUnlocked,
       product: {
         ...card,
         description: detail.description ?? '',
@@ -551,6 +574,18 @@ export class StorefrontToolsService {
   async buildAuthoritativeSummary(ctx: WebsiteToolContext): Promise<Record<string, unknown>> {
     if (!ctx.customerId) {
       return { ok: false, errorCode: 'AUTH_REQUIRED', message: 'Authentication required' };
+    }
+    if (!ctx.pricesUnlocked) {
+      return {
+        ok: false,
+        errorCode: 'BUSINESS_QUALIFICATION_REQUIRED',
+        priceHidden: true,
+        message:
+          ctx.lang === 'ar'
+            ? 'سجّل بيانات نشاطك التجاري لمعرفة الأسعار وإتمام الطلب.'
+            : 'Complete your business information to view prices and place an order.',
+        summary: null,
+      };
     }
     const cartView = await this.cart.get(ctx.customerId, ctx.lang);
     const [deliveryMethods, pickupPointsRes, paymentMethods] = await Promise.all([

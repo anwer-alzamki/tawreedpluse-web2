@@ -56,19 +56,21 @@ export const STOREFRONT_COPY: Record<
     addedConfirmation: string;
     currencyLabel: string;
     noImageAlt: string;
+    priceHiddenNotice: string;
   }
 > = {
   ar: {
     brandTitle: "توريد بلس",
     brandSubtitle: "مساعد المبيعات الذكي",
-    welcomeMessage: "يا مرحبا بك في توريد بلس 🌹\nحياك الله! إيش المنتجات اللي تبحث عنها اليوم؟",
+    welcomeMessage:
+      "يا مرحبا بك في توريد بلس 🌹\n\nحياك الله ونورتنا! يسعدني أساعدك تحصل على أفضل المنتجات والعروض المناسبة لاحتياجك.\n\nخلينا نتعرف عليك أولاً، ما اسمك الكريم؟",
     starters: [
       "أبحث عن منتجات بسعر الجملة لمتجري",
       "ما هي المنتجات المتوفرة حالياً؟",
       "اعرض لي ملخص الطلب الحالي",
       "أريد متابعة حالة طلبي",
     ],
-    composerPlaceholder: "اكتب طلبك هنا… مثلاً: أبحث عن ورق A4 أو أضف 5 كراتين",
+    composerPlaceholder: "اكتب ردك أو طلبك هنا…",
     send: "إرسال",
     typing: "مستشار المبيعات يكتب الرد…",
     retry: "إعادة المحاولة",
@@ -117,18 +119,20 @@ export const STOREFRONT_COPY: Record<
     addedConfirmation: "تمام، أضفت لك {qty} من {name}. تحب تضيف شيء ثاني؟",
     currencyLabel: "ر.ي",
     noImageAlt: "صورة منتج غير متوفرة",
+    priceHiddenNotice: "سجّل بيانات نشاطك التجاري لمعرفة الأسعار.",
   },
   en: {
     brandTitle: "Tawreed Plus",
     brandSubtitle: "AI Sales Consultant",
-    welcomeMessage: "Welcome to Tawreed Plus!\nWhat products are you looking for today?",
+    welcomeMessage:
+      "Welcome to Tawreed Plus! 🌹\n\nI'm glad you're here and would be happy to help you find the best products and offers for your needs.\n\nLet's get to know you first — what is your name?",
     starters: [
       "I am looking for wholesale products for my store",
       "What products are currently available?",
       "Show me my current order summary",
       "Check my recent order status",
     ],
-    composerPlaceholder: "Type your message… e.g. Show me A4 paper or add 5 boxes",
+    composerPlaceholder: "Type your reply or request here…",
     send: "Send",
     typing: "Sales consultant is typing…",
     retry: "Retry",
@@ -177,5 +181,6 @@ export const STOREFRONT_COPY: Record<
     addedConfirmation: "Done, added {qty} of {name} to your order. Would you like to add anything else?",
     currencyLabel: "YER",
     noImageAlt: "Product image unavailable",
+    priceHiddenNotice: "Complete your business information to view product prices.",
   },
 };

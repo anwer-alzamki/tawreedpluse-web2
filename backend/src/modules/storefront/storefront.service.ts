@@ -1,4 +1,5 @@
-import { BadRequestException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
+import { WholesaleQualificationStatus } from '@prisma/client';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 import { CacheService } from '../../common/cache/cache.service';
@@ -10,12 +11,19 @@ import { GeminiAiClient } from '../ai-assistant/gemini-ai.client';
 import { CartService } from '../cart/cart.service';
 import { OrdersService } from '../orders/orders.service';
 import { ProductsPublicService } from '../products/products-public.service';
+import { PrismaService } from '../../database/prisma.service';
 import {
   COMMERCE_SYSTEM_PROMPT,
   detectMessageLanguage,
   inferLastKnownLanguage,
   isExplicitConfirmationMessage,
 } from '../whatsapp/gemini-commerce.service';
+import {
+  buildInitialOnboardingState,
+  computeBusinessQualified,
+  processOnboardingTurn,
+  type StorefrontOnboardingState,
+} from './storefront-onboarding';
 import {
   STOREFRONT_READ_ONLY_TOOLS,
   STOREFRONT_TOOL_DEFINITIONS,
@@ -49,6 +57,7 @@ export interface StorefrontConversationState {
   id: string;
   ownerKey: string;
   language: Lang;
+  onboarding?: StorefrontOnboardingState;
   draftCheckout: StorefrontDraftCheckout;
   recentProducts: StorefrontProductCard[];
   turns: StorefrontTurn[];
@@ -63,7 +72,9 @@ const WEBSITE_ADDENDUM = `
 WEBSITE CONVERSATIONAL STOREFRONT CONTEXT:
 - You are chatting directly with a customer on the Tawreed Plus (tawreedpluse.ye) website storefront.
 - Keep replies concise, warm, and natural in the customer's language (Adeni-touched Yemeni white Arabic by default, or professional English).
-- When the customer asks about products, call \`search_products\` or \`get_product_details\` and list matching \`productIdsToShow\` so rich product cards render inline.
+- Onboarding is already completed. Do not re-ask for the customer's name, business name, or city; address them naturally when helpful.
+- When the customer asks about products or offers, call \`search_products\` or \`get_product_details\` and list matching \`productIdsToShow\` so rich product cards render inline.
+- Never invent products, prices, stock, discounts, or offers that were not returned by a catalog tool.
 - If an order tool returns \`errorCode: "AUTH_REQUIRED"\`, politely invite the customer to sign in or create an account in the storefront so you can save their order.
 - Never claim an order is confirmed unless \`confirm_order\` returned \`ok: true\` with a real \`orderNumber\`.`;
 
@@ -79,6 +90,7 @@ export class StorefrontService {
     private readonly productsPublic: ProductsPublicService,
     @Optional() private readonly cart?: CartService,
     @Optional() private readonly orders?: OrdersService,
+    @Optional() private readonly prisma?: PrismaService,
   ) {}
 
   resolveOwnerKey(customerId: string | null, guestSessionId?: string): { ownerKey: string; guestSessionId?: string } {
@@ -91,21 +103,69 @@ export class StorefrontService {
     ownerKey: string,
     conversationId?: string,
     defaultLang: Lang = 'ar',
+    customerId: string | null = null,
   ): Promise<StorefrontConversationState> {
     if (conversationId) {
       const existing = await this.cache.get<StorefrontConversationState>(convCacheKey(ownerKey, conversationId));
       if (!existing) throw new NotFoundException('Conversation not found');
+      if (!existing.onboarding) {
+        existing.onboarding = {
+          stage: existing.turns.length > 0 ? 'onboarding_completed' : 'awaiting_customer_name',
+          businessQualified: false,
+        };
+      }
       return existing;
     }
+
+    let onboarding: StorefrontOnboardingState = buildInitialOnboardingState();
+    if (customerId && this.prisma) {
+      try {
+        const profile = await this.prisma.customer.findUnique({
+          where: { id: customerId },
+          select: { fullName: true, businessName: true, city: true, isWholesaleBuyer: true },
+        });
+        if (profile) onboarding = buildInitialOnboardingState(profile);
+      } catch {
+        // Ignore profile lookup errors and fall back to default onboarding
+      }
+    }
+
     return {
       id: randomUUID(),
       ownerKey,
       language: defaultLang,
+      onboarding,
       draftCheckout: {},
       recentProducts: [],
       turns: [],
       updatedAt: new Date().toISOString(),
     };
+  }
+
+  private async persistOnboardingProfile(customerId: string | null, onboarding: StorefrontOnboardingState): Promise<void> {
+    if (!customerId || !this.prisma) return;
+    try {
+      const data: {
+        fullName?: string;
+        businessName?: string | null;
+        city?: string;
+        isWholesaleBuyer?: boolean;
+      } = {};
+      if (onboarding.customerName) data.fullName = onboarding.customerName;
+      if (onboarding.customerType === 'individual') {
+        data.isWholesaleBuyer = false;
+        data.businessName = null;
+      } else if (onboarding.customerType === 'business') {
+        data.isWholesaleBuyer = true;
+        if (onboarding.businessName) data.businessName = onboarding.businessName;
+      }
+      if (onboarding.businessLocation) data.city = onboarding.businessLocation;
+      if (Object.keys(data).length > 0) {
+        await this.prisma.customer.update({ where: { id: customerId }, data });
+      }
+    } catch {
+      // Do not fail chat turn if optional profile sync fails
+    }
   }
 
   private async saveConversation(conv: StorefrontConversationState): Promise<void> {
@@ -115,15 +175,42 @@ export class StorefrontService {
     await this.cache.set(convCacheKey(conv.ownerKey, conv.id), conv, CONV_TTL_SECONDS);
   }
 
+  private async isBusinessQualified(
+    customerId: string | null,
+    conversationId?: string,
+    guestSessionId?: string,
+  ): Promise<boolean> {
+    if (conversationId) {
+      const { ownerKey } = this.resolveOwnerKey(customerId, guestSessionId);
+      const conv = await this.cache.get<StorefrontConversationState>(convCacheKey(ownerKey, conversationId));
+      if (!conv) return false;
+      if (computeBusinessQualified(conv.onboarding ?? {})) return true;
+    }
+    if (customerId && this.prisma) {
+      try {
+        const customer = await this.prisma.customer.findUnique({
+          where: { id: customerId },
+          select: { qualificationStatus: true },
+        });
+        if (customer?.qualificationStatus === WholesaleQualificationStatus.ELIGIBLE) return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
   async getConversation(ownerKey: string, conversationId: string, customerId: string | null) {
     const conv = await this.cache.get<StorefrontConversationState>(convCacheKey(ownerKey, conversationId));
     if (!conv) throw new NotFoundException('Conversation not found');
+    const pricesUnlocked = computeBusinessQualified(conv.onboarding ?? {});
     let orderSummary: StorefrontOrderSummaryView | null = null;
-    if (customerId) {
+    if (customerId && pricesUnlocked) {
       const ctx: WebsiteToolContext = {
         conversationId: conv.id,
         customerId,
         lang: conv.language,
+        pricesUnlocked,
         allowOrderConfirmation: false,
         discoveredProducts: new Map(),
         draftCheckout: conv.draftCheckout,
@@ -131,12 +218,12 @@ export class StorefrontService {
       const res = await this.tools.buildAuthoritativeSummary(ctx);
       if (res.ok === true && res.summary) orderSummary = res.summary as StorefrontOrderSummaryView;
     }
-    return { ...conv, orderSummary };
+    return { ...conv, pricesUnlocked, orderSummary };
   }
 
   async chat(customerId: string | null, customerName: string | null, dto: StorefrontChatDto) {
     const { ownerKey, guestSessionId } = this.resolveOwnerKey(customerId, dto.guestSessionId);
-    const conv = await this.loadOrCreateConversation(ownerKey, dto.conversationId, dto.language ?? 'ar');
+    const conv = await this.loadOrCreateConversation(ownerKey, dto.conversationId, dto.language ?? 'ar', customerId);
 
     const lastKnownLang = inferLastKnownLanguage(
       conv.turns.map((t) => ({ direction: t.role === 'user' ? 'INBOUND' : 'OUTBOUND', textBody: t.text })),
@@ -145,16 +232,19 @@ export class StorefrontService {
     const lang: Lang = dto.language ?? detectMessageLanguage(dto.message, lastKnownLang);
     conv.language = lang;
 
-    const allowOrderConfirmation = Boolean(conv.draftCheckout.confirmationHash) && isExplicitConfirmationMessage(dto.message);
-
-    const ctx: WebsiteToolContext = {
-      conversationId: conv.id,
-      customerId,
+    const currentOnboarding = conv.onboarding ?? buildInitialOnboardingState({ fullName: customerName });
+    const onboardingOutcome = processOnboardingTurn({
+      message: dto.message,
       lang,
-      allowOrderConfirmation,
-      discoveredProducts: new Map(conv.recentProducts.map((p) => [p.productId, p])),
-      draftCheckout: { ...(conv.draftCheckout ?? {}) },
-    };
+      state: currentOnboarding,
+      isFirstTurn: conv.turns.length === 0,
+    });
+    conv.onboarding = onboardingOutcome.nextState;
+    const pricesUnlocked = computeBusinessQualified(conv.onboarding);
+
+    if (onboardingOutcome.profileUpdated) {
+      await this.persistOnboardingProfile(customerId, conv.onboarding);
+    }
 
     const userTurn: StorefrontTurn = {
       id: randomUUID(),
@@ -163,6 +253,56 @@ export class StorefrontService {
       language: lang,
       createdAt: new Date().toISOString(),
     };
+
+    if (onboardingOutcome.handled && onboardingOutcome.replyText) {
+      const assistantTurn: StorefrontTurn = {
+        id: randomUUID(),
+        role: 'assistant',
+        text: onboardingOutcome.replyText,
+        language: lang,
+        orderSummary: null,
+        createdOrder: null,
+        createdAt: new Date().toISOString(),
+      };
+      conv.turns.push(userTurn, assistantTurn);
+      await this.saveConversation(conv);
+
+      return {
+        conversationId: conv.id,
+        guestSessionId,
+        language: lang,
+        usedFallback: false,
+        pricesUnlocked,
+        onboarding: conv.onboarding,
+        turn: assistantTurn,
+        recentProducts: conv.recentProducts,
+        orderSummary: null,
+        createdOrder: null,
+      };
+    }
+
+    const allowOrderConfirmation =
+      pricesUnlocked && Boolean(conv.draftCheckout.confirmationHash) && isExplicitConfirmationMessage(dto.message);
+
+    const ctx: WebsiteToolContext = {
+      conversationId: conv.id,
+      customerId,
+      lang,
+      pricesUnlocked,
+      allowOrderConfirmation,
+      discoveredProducts: new Map(conv.recentProducts.map((p) => [p.productId, p])),
+      draftCheckout: { ...(conv.draftCheckout ?? {}) },
+    };
+
+    const effectiveMessage = onboardingOutcome.shouldStartDiscovery
+      ? pricesUnlocked
+        ? lang === 'ar'
+          ? 'تمام، اكتملت بيانات نشاطكم. اعرض لي الآن المنتجات المتوفرة وأسعارها في الكتالوج'
+          : 'Great, business details are complete. Show me the available products and their prices in the catalog'
+        : lang === 'ar'
+          ? 'اعرض لي المنتجات المتوفرة حالياً بدون أسعار لأنني عميل فردي'
+          : 'Show me available products without prices since business details are not registered'
+      : dto.message;
 
     const waCfg = this.config.get<AppConfig['whatsapp']>('whatsapp');
     const model = waCfg?.geminiModel || this.gemini.model || 'gemini-flash-lite-latest';
@@ -175,7 +315,7 @@ export class StorefrontService {
     let authRequired = false;
 
     if (!this.gemini.enabled) {
-      const fb = await this.deterministicFallback(dto.message, ctx);
+      const fb = await this.deterministicFallback(onboardingOutcome.shouldStartDiscovery ? '' : effectiveMessage, ctx);
       replyText = fb.replyText;
       productIdsToShow = fb.cards.map((c) => c.productId);
       usedFallback = true;
@@ -187,20 +327,34 @@ export class StorefrontService {
 
       const stateSummary = JSON.stringify({
         authenticated: Boolean(customerId),
-        customerName: customerName || undefined,
+        pricesUnlocked,
+        customerName: conv.onboarding.customerName || customerName || undefined,
+        businessName: conv.onboarding.businessName || undefined,
+        businessLocation: conv.onboarding.businessLocation || undefined,
+        businessActivity: conv.onboarding.businessActivity || undefined,
+        purchasingType: conv.onboarding.purchasingType || undefined,
+        customerType: conv.onboarding.customerType || undefined,
+        offersDeclined: Boolean(conv.onboarding.offersDeclined),
         preferredLanguage: lang,
         hasPendingConfirmation: Boolean(ctx.draftCheckout.confirmationHash),
         draftCheckout: ctx.draftCheckout,
       });
 
-      const activeTools = customerId
+      const activeTools = customerId && pricesUnlocked
         ? STOREFRONT_TOOL_DEFINITIONS
         : STOREFRONT_TOOL_DEFINITIONS.filter((t) => STOREFRONT_READ_ONLY_TOOLS.has(t.name));
 
+      const priceLockInstruction = pricesUnlocked
+        ? '- Business qualification is complete (`pricesUnlocked=true`). You may discuss verified YER prices returned by catalog tools.'
+        : '- PRICES ARE LOCKED (`pricesUnlocked=false`). Do NOT state, estimate, or invent any product price or discount. Explain politely that registering business details is required to view prices.';
+
       const messages: ChatCompletionMessage[] = [
-        { role: 'system', content: `${COMMERCE_SYSTEM_PROMPT}\n${WEBSITE_ADDENDUM}\n\nCURRENT_SESSION_STATE:\n${stateSummary}` },
+        {
+          role: 'system',
+          content: `${COMMERCE_SYSTEM_PROMPT}\n${WEBSITE_ADDENDUM}\n${priceLockInstruction}\n\nCURRENT_SESSION_STATE:\n${stateSummary}`,
+        },
         ...history,
-        { role: 'user', content: defangTags(dto.message) },
+        { role: 'user', content: defangTags(effectiveMessage) },
       ];
 
       try {
@@ -222,7 +376,7 @@ export class StorefrontService {
         productIdsToShow = parsed.productIdsToShow;
       } catch (err) {
         this.logger.warn(`Storefront Gemini failed (${(err as Error).message}); using catalog fallback.`);
-        const fb = await this.deterministicFallback(dto.message, ctx);
+        const fb = await this.deterministicFallback(onboardingOutcome.shouldStartDiscovery ? '' : effectiveMessage, ctx);
         replyText = fb.replyText;
         productIdsToShow = fb.cards.map((c) => c.productId);
         usedFallback = true;
@@ -278,6 +432,8 @@ export class StorefrontService {
       guestSessionId,
       language: lang,
       usedFallback,
+      pricesUnlocked,
+      onboarding: conv.onboarding,
       turn: assistantTurn,
       recentProducts: conv.recentProducts,
       orderSummary: ctx.latestOrderSummary ?? null,
@@ -285,17 +441,26 @@ export class StorefrontService {
     };
   }
 
-  async getProductDetail(idOrSlug: string, lang: Lang) {
-    return this.productsPublic.get(idOrSlug, lang, true);
+  async getProductDetail(
+    idOrSlug: string,
+    lang: Lang,
+    customerId: string | null = null,
+    conversationId?: string,
+    guestSessionId?: string,
+  ) {
+    const pricesUnlocked = await this.isBusinessQualified(customerId, conversationId, guestSessionId);
+    return this.productsPublic.get(idOrSlug, lang, pricesUnlocked);
   }
 
   async getCartSummary(customerId: string, lang: Lang, conversationId?: string) {
     const ownerKey = `cust:${customerId}`;
     const conv = conversationId ? await this.cache.get<StorefrontConversationState>(convCacheKey(ownerKey, conversationId)) : null;
+    const pricesUnlocked = await this.isBusinessQualified(customerId, conversationId);
     const ctx: WebsiteToolContext = {
       conversationId: conv?.id ?? randomUUID(),
       customerId,
       lang,
+      pricesUnlocked,
       allowOrderConfirmation: false,
       discoveredProducts: new Map(),
       draftCheckout: conv?.draftCheckout ?? {},
@@ -305,12 +470,26 @@ export class StorefrontService {
 
   async addToCart(customerId: string, dto: StorefrontCartAddDto, lang: Lang) {
     if (!this.cart) throw new BadRequestException('Cart service unavailable');
+    const pricesUnlocked = await this.isBusinessQualified(customerId, dto.conversationId);
+    if (!pricesUnlocked) {
+      throw new ForbiddenException(
+        lang === 'ar'
+          ? 'سجّل بيانات نشاطك التجاري لمعرفة الأسعار وإضافة المنتجات للطلب.'
+          : 'Complete your business information to view prices and add items to your order.',
+      );
+    }
     await this.cart.add(customerId, dto.productId, dto.variantId, dto.quantity, lang);
     return this.refreshSummaryForCustomer(customerId, lang, dto.conversationId, true);
   }
 
   async updateCartItem(customerId: string, itemId: string, dto: StorefrontCartUpdateDto, lang: Lang) {
     if (!this.cart) throw new BadRequestException('Cart service unavailable');
+    const pricesUnlocked = await this.isBusinessQualified(customerId, dto.conversationId);
+    if (!pricesUnlocked) {
+      throw new ForbiddenException(
+        lang === 'ar' ? 'سجّل بيانات نشاطك التجاري لمعرفة الأسعار.' : 'Complete your business information to view prices.',
+      );
+    }
     await this.cart.update(customerId, itemId, dto.quantity, lang);
     return this.refreshSummaryForCustomer(customerId, lang, dto.conversationId, true);
   }
@@ -327,11 +506,18 @@ export class StorefrontService {
       ? await this.cache.get<StorefrontConversationState>(convCacheKey(ownerKey, dto.conversationId))
       : null;
     if (dto.conversationId && !conv) throw new NotFoundException('Conversation not found');
+    const pricesUnlocked = await this.isBusinessQualified(customerId, dto.conversationId);
+    if (!pricesUnlocked) {
+      throw new ForbiddenException(
+        lang === 'ar' ? 'سجّل بيانات نشاطك التجاري لمعرفة الأسعار.' : 'Complete your business information to view prices.',
+      );
+    }
 
     const ctx: WebsiteToolContext = {
       conversationId: conv?.id ?? randomUUID(),
       customerId,
       lang,
+      pricesUnlocked,
       allowOrderConfirmation: false,
       discoveredProducts: new Map(),
       draftCheckout: conv?.draftCheckout ?? {},
@@ -353,11 +539,18 @@ export class StorefrontService {
       ? await this.cache.get<StorefrontConversationState>(convCacheKey(ownerKey, dto.conversationId))
       : null;
     if (dto.conversationId && !conv) throw new NotFoundException('Conversation not found');
+    const pricesUnlocked = await this.isBusinessQualified(customerId, dto.conversationId);
+    if (!pricesUnlocked) {
+      throw new ForbiddenException(
+        lang === 'ar' ? 'سجّل بيانات نشاطك التجاري لمعرفة الأسعار وتأكيد الطلب.' : 'Complete your business information before confirming an order.',
+      );
+    }
 
     const ctx: WebsiteToolContext = {
       conversationId: conv?.id ?? randomUUID(),
       customerId,
       lang,
+      pricesUnlocked,
       allowOrderConfirmation: true,
       discoveredProducts: new Map(),
       draftCheckout: { ...(conv?.draftCheckout ?? {}), confirmationHash: dto.quoteHash },
@@ -390,6 +583,7 @@ export class StorefrontService {
     const conv = conversationId
       ? await this.cache.get<StorefrontConversationState>(convCacheKey(ownerKey, conversationId))
       : null;
+    const pricesUnlocked = await this.isBusinessQualified(customerId, conversationId);
     const draft = { ...(conv?.draftCheckout ?? {}) };
     if (invalidateQuote) {
       draft.confirmationHash = undefined;
@@ -399,6 +593,7 @@ export class StorefrontService {
       conversationId: conv?.id ?? randomUUID(),
       customerId,
       lang,
+      pricesUnlocked,
       allowOrderConfirmation: false,
       discoveredProducts: new Map(),
       draftCheckout: draft,
@@ -421,9 +616,13 @@ export class StorefrontService {
 
     if (found.length > 0) {
       return {
-        replyText: isAr
-          ? 'حياك الله! هذه المنتجات المتوفرة حالياً والمطابقة لطلبك. اضغط على صورة أي منتج لعرض التفاصيل أو إضافته لطلبك:'
-          : 'Welcome to Tawreed Plus! Here are available products matching your request. Tap any product image for details or to add it to your order:',
+        replyText: ctx.pricesUnlocked
+          ? isAr
+            ? 'تمام، اكتملت بيانات نشاطكم. هذه المنتجات المتوفرة حالياً وأسعارها بالريال اليمني. اضغط على صورة أي منتج لعرض التفاصيل أو إضافته لطلبك:'
+            : 'Great, your business details are complete. Here are available products and their prices in YER. Tap any product image for details or to add it to your order:'
+          : isAr
+            ? 'هذه المنتجات المتوفرة حالياً (سجّل بيانات نشاطك التجاري لمعرفة الأسعار):'
+            : 'Here are currently available products (complete your business information to view product prices):',
         cards: found,
       };
     }
@@ -432,8 +631,8 @@ export class StorefrontService {
     const popularCards = Array.isArray(popular.products) ? (popular.products as StorefrontProductCard[]) : [];
     return {
       replyText: isAr
-        ? 'يا مرحبا بك في توريد بلس 🌹 اكتب لي اسم المنتج الذي تبحث عنه أو ميزانيتك بالريال اليمني وسأعرض لك المتوفر فوراً.'
-        : 'Welcome to Tawreed Plus! Tell me the product you are looking for or your budget in YER and I will help you right away.',
+        ? 'يا مرحبا بك في توريد بلس 🌹 اكتب لي اسم المنتج الذي تبحث عنه وسأعرض لك المتوفر فوراً.'
+        : 'Welcome to Tawreed Plus! Tell me the product you are looking for and I will help you right away.',
       cards: popularCards,
     };
   }
