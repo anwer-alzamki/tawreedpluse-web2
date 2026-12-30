@@ -505,17 +505,7 @@ export function WhatsAppInboxView() {
   const selectedDetail = detailQuery.data;
   const activeUnreadCount = selectedDetail?.unreadCount ?? selectedSummary?.unreadCount ?? 0;
 
-  const isDisplayNameBlocked = useMemo(
-    () =>
-      Boolean(controls?.displayNameBlocked) ||
-      orderedMessages.some(
-        (m) =>
-          m.direction === "OUTBOUND" &&
-          m.status === "FAILED" &&
-          (m.errorCode === "131037" || m.errorMessage === "meta_131037_display_name_unapproved"),
-      ),
-    [controls?.displayNameBlocked, orderedMessages],
-  );
+  const isDisplayNameBlocked = Boolean(controls?.displayNameBlocked);
 
   const isWindowExpired = useMemo(() => {
     const latestInbound = [...orderedMessages]

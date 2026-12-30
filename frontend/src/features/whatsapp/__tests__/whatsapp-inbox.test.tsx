@@ -516,4 +516,45 @@ describe("WhatsApp Inbox helpers & views", () => {
 
     expect(html).toContain("Meta requires Display Name approval in WhatsApp Manager");
   });
+
+  it("does not show Meta Display Name approval banner for historical #131037 messages when controls.displayNameBlocked is false", () => {
+    const convPage: Paginated<WhatsAppConversationSummary> = {
+      data: [CONV_1],
+      meta: { page: 1, limit: 20, total: 1, totalPages: 1 },
+    };
+    const msgPage: Paginated<WhatsAppMessageItem> = {
+      data: [
+        ...MESSAGES,
+        {
+          id: "msg-old-131037",
+          conversationId: CONV_1.id,
+          direction: "OUTBOUND",
+          type: "TEXT",
+          body: "Old failed reply",
+          status: "FAILED",
+          errorCode: "131037",
+          errorMessage: "meta_131037_display_name_unapproved",
+          createdAt: "2026-12-30T10:00:00.000Z",
+        } as WhatsAppMessageItem,
+      ],
+      meta: { page: 1, limit: 30, total: 3, totalPages: 1 },
+    };
+    const html = renderWithQueryClient(<WhatsAppInboxView />, (qc) => {
+      qc.setQueryData(["whatsapp", "controls"], {
+        manualSendEnabled: true,
+        autoReplyEnabled: true,
+        effectiveManualSendEnabled: true,
+        effectiveAutoReplyEnabled: true,
+        displayNameBlocked: false,
+        outboundConfigured: true,
+        approvedTemplates: [],
+        envFlags: { whatsappEnabled: true, autoReplyEnabled: true, sandboxMode: false },
+      });
+      qc.setQueryData(["whatsapp", "conversations", { page: 1, limit: 20 }], convPage);
+      qc.setQueryData(["whatsapp", "conversation", CONV_1.id], CONV_1_DETAIL);
+      qc.setQueryData(["whatsapp", "conversation", CONV_1.id, "messages", 1], msgPage);
+    });
+
+    expect(html).not.toContain("Meta requires Display Name approval in WhatsApp Manager");
+  });
 });
