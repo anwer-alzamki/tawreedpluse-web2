@@ -1,6 +1,6 @@
-import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { ApiPropertyOptional } from '@nestjs/swagger';
 import { WhatsAppConversationStatus } from '@prisma/client';
-import { IsBoolean, IsEnum, IsIn, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { IsBoolean, IsEnum, IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
 import { PaginationDto, ToBoolean } from '../../../common/dto/pagination.dto';
 
 export class WhatsAppConversationQueryDto extends PaginationDto {
@@ -41,12 +41,3 @@ export class WhatsAppAiDraftDto {
   @IsIn(['ar', 'en'])
   language?: 'ar' | 'en';
 }
-
-export class WhatsAppTestSendDto {
-  @ApiProperty({ example: '+967771918046' })
-  @IsString()
-  @MinLength(8)
-  @MaxLength(32)
-  recipient!: string;
-}
-
