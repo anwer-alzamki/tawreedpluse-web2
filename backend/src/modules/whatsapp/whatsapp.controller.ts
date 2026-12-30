@@ -1,9 +1,10 @@
-import { Body, Controller, Get, Headers, HttpCode, Param, ParseIntPipe, ParseUUIDPipe, Patch, Post, Query, Req, Res, StreamableFile } from '@nestjs/common';
+import { Body, Controller, ForbiddenException, Get, Headers, HttpCode, HttpStatus, Param, ParseIntPipe, ParseUUIDPipe, Patch, Post, Query, Req, Res, StreamableFile } from '@nestjs/common';
 import { ApiBody, ApiHeader, ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { SkipThrottle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
-import { AdminApi, Public, RawResponse, RequirePermissions } from '../../common/decorators';
-import { WhatsAppAiDraftDto, WhatsAppConversationQueryDto, WhatsAppMessageQueryDto } from './dto/whatsapp-inbox.dto';
+import { AdminApi, CurrentUser, Public, RawResponse, RequirePermissions } from '../../common/decorators';
+import type { AdminPrincipal } from '../../common/types/principal';
+import { WhatsAppAiDraftDto, WhatsAppConversationQueryDto, WhatsAppMessageQueryDto, WhatsAppTestSendDto } from './dto/whatsapp-inbox.dto';
 import { InvoicePdfService } from './invoice-pdf.service';
 import { WhatsAppService } from './whatsapp.service';
 import type { MetaWebhookPayload } from './whatsapp.types';
@@ -100,6 +101,17 @@ export class AdminWhatsAppController {
   @ApiOperation({ summary: 'Inspect WhatsApp Cloud API sandbox/TEST MODE status without exposing credentials' })
   getSandboxStatus() {
     return this.whatsapp.getSandboxStatus();
+  }
+
+  @Post('test-send')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions('whatsapp:view')
+  @ApiOperation({ summary: 'Temporary controlled single-message WhatsApp Cloud API test (SUPER_ADMIN only)' })
+  sendControlledTest(@CurrentUser() user: AdminPrincipal, @Body() dto: WhatsAppTestSendDto) {
+    if (!user?.isSuperAdmin && !user?.roles?.includes('SUPER_ADMIN')) {
+      throw new ForbiddenException('SUPER_ADMIN role required');
+    }
+    return this.whatsapp.sendControlledTestMessage(dto.recipient);
   }
 
   @Get('conversations')

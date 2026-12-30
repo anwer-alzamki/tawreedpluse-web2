@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -1162,6 +1163,41 @@ export class WhatsAppService implements OnModuleInit {
       hasAccessToken: Boolean(s.accessToken),
       hasAppSecret: Boolean(s.appSecret),
       hasVerifyToken: Boolean(s.verifyToken),
+    };
+  }
+
+  private testSendExecuted = false;
+
+  async sendControlledTestMessage(recipient: string) {
+    const ALLOWED_RECIPIENT = '+967771918046';
+    const TEST_MESSAGE =
+      'مرحباً! هذه رسالة اختبار من توريد بلس للتأكد من نجاح الربط مع WhatsApp. لا يلزمك الرد على هذه الرسالة.';
+    const GUARD_KEY = 'whatsapp:controlled-test-send:executed';
+
+    if (recipient.trim() !== ALLOWED_RECIPIENT) {
+      throw new BadRequestException('Recipient is not authorized for controlled test');
+    }
+
+    if (this.testSendExecuted || (await this.cache.get<boolean>(GUARD_KEY))) {
+      throw new ConflictException('Controlled single-send test has already been executed');
+    }
+
+    if (!this.waClient.canSend) {
+      throw new BadRequestException('WhatsApp Cloud API outbound is disabled or unconfigured');
+    }
+
+    // One-time server-side execution guard set before calling Meta to prevent duplicate retries.
+    this.testSendExecuted = true;
+    await this.cache.set(GUARD_KEY, true, 3600);
+
+    const res = await this.waClient.sendText(ALLOWED_RECIPIENT, TEST_MESSAGE);
+    return {
+      accepted: res.status === 'SENT',
+      status: res.status,
+      externalMessageId: res.externalMessageId,
+      errorCode: res.errorCode ?? null,
+      errorMessage: res.errorMessage ?? null,
+      recipient: ALLOWED_RECIPIENT,
     };
   }
 }
