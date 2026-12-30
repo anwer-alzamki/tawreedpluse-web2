@@ -6,8 +6,6 @@ import {
   CheckCircle2,
   Globe,
   Loader2,
-  LogIn,
-  LogOut,
   Minus,
   Package,
   Plus,
@@ -25,6 +23,7 @@ import { Input } from "@/components/ui/input";
 import { useCustomerAuthStore } from "@/store/customer-auth-store";
 import { storefrontService } from "@/services/storefront.service";
 import type {
+  StorefrontChoice,
   StorefrontCreatedOrder,
   StorefrontOnboardingStage,
   StorefrontOrderSummary,
@@ -32,7 +31,13 @@ import type {
   StorefrontTurn,
 } from "@/types/storefront";
 import { STOREFRONT_COPY, type StorefrontLang } from "./storefront-i18n";
-import { clampOrderQuantity, formatYer, isValidProductImageUrl } from "./storefront-helpers";
+import {
+  clampOrderQuantity,
+  COUNTRY_CALLING_CODES,
+  formatInternationalPhoneInput,
+  formatYer,
+  isValidProductImageUrl,
+} from "./storefront-helpers";
 
 function ProductThumbnail({
   src,
@@ -62,22 +67,21 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
   const copy = STOREFRONT_COPY[lang];
   const {
     accessToken,
-    customer,
     guestSessionId,
     conversationId: persistedConversationId,
-    setCustomerSession,
     setGuestSessionId,
     setConversationId: persistConversationId,
-    clearCustomerSession,
   } = useCustomerAuthStore();
 
   const [conversationId, setConversationId] = useState<string | undefined>(persistedConversationId ?? undefined);
   const [onboardingStage, setOnboardingStage] = useState<StorefrontOnboardingStage>("awaiting_customer_name");
   const [pricesUnlocked, setPricesUnlocked] = useState(false);
   const [turns, setTurns] = useState<StorefrontTurn[]>([]);
+  const [selectedChoices, setSelectedChoices] = useState<Record<string, string>>({});
   const [recentProducts, setRecentProducts] = useState<StorefrontProductCard[]>([]);
   const [orderSummary, setOrderSummary] = useState<StorefrontOrderSummary | null>(null);
   const [inputText, setInputText] = useState("");
+  const [countryCode, setCountryCode] = useState("967");
   const [isSending, setIsSending] = useState(false);
   const [lastFailedMessage, setLastFailedMessage] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -87,17 +91,6 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
   const [detailVariantId, setDetailVariantId] = useState<string | undefined>(undefined);
   const [detailQty, setDetailQty] = useState<number>(1);
   const [isMutatingOrder, setIsMutatingOrder] = useState(false);
-
-  // Customer auth modal
-  const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [authTab, setAuthTab] = useState<"login" | "register">("login");
-  const [authIdentifier, setAuthIdentifier] = useState("");
-  const [authFullName, setAuthFullName] = useState("");
-  const [authPhone, setAuthPhone] = useState("");
-  const [authCity, setAuthCity] = useState("");
-  const [authPassword, setAuthPassword] = useState("");
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [isAuthenticating, setIsAuthenticating] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -138,7 +131,11 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
   };
 
   const handleSendMessage = async (textOverride?: string) => {
-    const text = (textOverride ?? inputText).trim();
+    const rawText = (textOverride ?? inputText).trim();
+    const text =
+      !textOverride && onboardingStage === "awaiting_returning_phone"
+        ? formatInternationalPhoneInput(countryCode, rawText)
+        : rawText;
     if (!text || isSending) return;
 
     setErrorBanner(null);
@@ -177,9 +174,6 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
       setTurns((prev) => [...prev.slice(0, -1), optimisticUser, res.turn]);
       if (res.recentProducts?.length) setRecentProducts(res.recentProducts);
       if (res.orderSummary !== undefined) setOrderSummary(res.orderSummary);
-      if (res.turn.authRequired && !accessToken) {
-        setAuthModalOpen(true);
-      }
     } catch (err) {
       setTurns((prev) => prev.filter((t) => t.id !== optimisticUser.id));
       setLastFailedMessage(text);
@@ -189,15 +183,27 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
     }
   };
 
+  const handleChoiceSelect = (turnId: string, choice: StorefrontChoice) => {
+    if (isSending || selectedChoices[turnId]) return;
+    setSelectedChoices((prev) => ({ ...prev, [turnId]: choice.value }));
+    void handleSendMessage(choice.value);
+  };
+
   const handleAddProductToOrder = async (product: StorefrontProductCard, quantity: number, variantId?: string) => {
-    if (!accessToken) {
-      setAuthModalOpen(true);
-      return;
-    }
     const maxAvail = variantId
       ? product.variants.find((v) => v.id === variantId)?.availableQuantity ?? product.availableQuantity
       : product.availableQuantity;
     const validQty = clampOrderQuantity(quantity, maxAvail);
+
+    if (!accessToken) {
+      setDetailProduct(null);
+      const orderMsg =
+        lang === "ar"
+          ? `أريد طلب ${validQty} من ${product.name}`
+          : `I want to order ${validQty} of ${product.name}`;
+      void handleSendMessage(orderMsg);
+      return;
+    }
 
     setIsMutatingOrder(true);
     setErrorBanner(null);
@@ -255,10 +261,7 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
   };
 
   const handleConfirmOrder = async (quoteHash: string) => {
-    if (!accessToken) {
-      setAuthModalOpen(true);
-      return;
-    }
+    if (!accessToken) return;
     setIsMutatingOrder(true);
     setErrorBanner(null);
     try {
@@ -290,35 +293,6 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
     }
   };
 
-  const handleAuthSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAuthError(null);
-    setIsAuthenticating(true);
-    try {
-      const result =
-        authTab === "login"
-          ? await storefrontService.loginCustomer({ identifier: authIdentifier.trim(), password: authPassword }, lang)
-          : await storefrontService.registerCustomer(
-              {
-                fullName: authFullName.trim(),
-                phone: authPhone.trim(),
-                password: authPassword,
-                ...(authCity.trim() ? { city: authCity.trim() } : {}),
-              },
-              lang,
-            );
-      setCustomerSession(result.accessToken, result.customer);
-      setAuthModalOpen(false);
-      setAuthPassword("");
-      const cartRes = await storefrontService.getCart(lang, conversationId).catch(() => null);
-      if (cartRes?.summary) setOrderSummary(cartRes.summary);
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : copy.errorTitle);
-    } finally {
-      setIsAuthenticating(false);
-    }
-  };
-
   return (
     <div
       dir={lang === "ar" ? "rtl" : "ltr"}
@@ -347,20 +321,6 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
             <Globe className="h-4 w-4" aria-hidden />
             <span>{copy.switchLang}</span>
           </Button>
-          {customer ? (
-            <div className="flex items-center gap-2">
-              <span className="hidden text-xs font-medium sm:inline">{customer.fullName}</span>
-              <Button type="button" variant="outline" size="sm" onClick={clearCustomerSession}>
-                <LogOut className="h-3.5 w-3.5" aria-hidden />
-                <span className="hidden sm:inline">{copy.signOut}</span>
-              </Button>
-            </div>
-          ) : (
-            <Button type="button" variant="outline" size="sm" onClick={() => setAuthModalOpen(true)}>
-              <LogIn className="h-3.5 w-3.5" aria-hidden />
-              <span>{copy.signIn}</span>
-            </Button>
-          )}
         </div>
       </header>
 
@@ -377,6 +337,30 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
                   <span>{copy.brandTitle}</span>
                 </div>
                 <p className="whitespace-pre-line text-sm leading-relaxed">{copy.welcomeMessage}</p>
+                {turns.length === 0 && onboardingStage === "awaiting_customer_name" && (
+                  <div className="mt-3 flex flex-wrap gap-2" role="group" aria-label={copy.brandTitle}>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={isSending}
+                      onClick={() => void handleSendMessage(copy.welcomeReturningChoice)}
+                      className="min-h-10 flex-1 basis-[calc(50%-0.25rem)] sm:flex-initial"
+                    >
+                      {copy.welcomeReturningChoice}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={isSending}
+                      onClick={() => void handleSendMessage(copy.welcomeNewChoice)}
+                      className="min-h-10 flex-1 basis-[calc(50%-0.25rem)] sm:flex-initial"
+                    >
+                      {copy.welcomeNewChoice}
+                    </Button>
+                  </div>
+                )}
                 {turns.length === 0 && onboardingStage === "onboarding_completed" && (
                   <div className="mt-3 flex flex-wrap gap-2">
                     {copy.starters.map((starter) => (
@@ -394,22 +378,62 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
               </div>
 
               {/* Conversation Turns */}
-              {turns.map((turn) => (
-                <div
-                  key={turn.id}
-                  className={cn("flex flex-col gap-2", turn.role === "user" ? "items-end" : "items-start")}
-                >
+              {turns.map((turn, turnIdx) => {
+                const selectedVal = selectedChoices[turn.id];
+                const showChoices =
+                  turn.role === "assistant" &&
+                  Array.isArray(turn.choices) &&
+                  turn.choices.length === 2 &&
+                  !turn.productCards?.length &&
+                  (turnIdx === turns.length - 1 || (isSending && Boolean(selectedVal)));
+
+                return (
                   <div
-                    dir={turn.language === "ar" ? "rtl" : "ltr"}
-                    className={cn(
-                      "max-w-[88%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed shadow-sm sm:max-w-[80%]",
-                      turn.role === "user"
-                        ? "bg-primary text-primary-foreground"
-                        : "border border-border bg-card text-card-foreground",
-                    )}
+                    key={turn.id}
+                    className={cn("flex flex-col gap-2", turn.role === "user" ? "items-end" : "items-start")}
                   >
-                    <p className="whitespace-pre-line">{turn.text}</p>
-                  </div>
+                    <div
+                      dir={turn.language === "ar" ? "rtl" : "ltr"}
+                      className={cn(
+                        "max-w-[88%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed shadow-sm sm:max-w-[80%]",
+                        turn.role === "user"
+                          ? "bg-primary text-primary-foreground"
+                          : "border border-border bg-card text-card-foreground",
+                      )}
+                    >
+                      <p className="whitespace-pre-line">{turn.text}</p>
+                    </div>
+
+                    {showChoices && turn.choices && (
+                      <div
+                        role="group"
+                        aria-label={turn.language === "ar" ? "خيارات الرد السريع" : "Quick reply choices"}
+                        className="flex w-full max-w-[88%] flex-wrap gap-2 sm:max-w-[80%]"
+                      >
+                        {turn.choices.map((choice) => {
+                          const isChosen = selectedVal === choice.value;
+                          const isDisabled = isSending || Boolean(selectedVal);
+                          return (
+                            <Button
+                              key={choice.value}
+                              type="button"
+                              variant={isChosen ? "default" : "outline"}
+                              size="sm"
+                              disabled={isDisabled}
+                              aria-pressed={isChosen}
+                              aria-label={choice.label}
+                              onClick={() => handleChoiceSelect(turn.id, choice)}
+                              className={cn(
+                                "min-h-10 flex-1 basis-[calc(50%-0.25rem)] sm:flex-initial",
+                                isChosen && "ring-2 ring-primary ring-offset-1",
+                              )}
+                            >
+                              {choice.label}
+                            </Button>
+                          );
+                        })}
+                      </div>
+                    )}
 
                   {/* Inline Product Cards */}
                   {turn.productCards && turn.productCards.length > 0 && (
@@ -512,7 +536,8 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
                     </div>
                   )}
                 </div>
-              ))}
+                );
+              })}
 
               {/* Typing / Loading Indicator */}
               {isSending && (
@@ -559,11 +584,37 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
             className="shrink-0 border-t border-border bg-card px-3 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6"
           >
             <div className="mx-auto flex max-w-3xl items-center gap-2">
+              {onboardingStage === "awaiting_returning_phone" && (
+                <select
+                  value={countryCode}
+                  onChange={(e) => setCountryCode(e.target.value)}
+                  aria-label={copy.countryCodeLabel}
+                  disabled={isSending}
+                  dir="ltr"
+                  className="h-10 shrink-0 rounded-md border border-input bg-background px-2 text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  {COUNTRY_CALLING_CODES.map((opt) => (
+                    <option key={opt.code} value={opt.code}>
+                      {lang === "ar" ? opt.labelAr : opt.labelEn}
+                    </option>
+                  ))}
+                </select>
+              )}
               <Input
+                type={onboardingStage === "awaiting_returning_phone" ? "tel" : "text"}
+                dir={onboardingStage === "awaiting_returning_phone" ? "ltr" : undefined}
                 value={inputText}
                 onChange={(e) => setInputText(e.target.value)}
-                placeholder={copy.composerPlaceholder}
-                aria-label={copy.composerPlaceholder}
+                placeholder={
+                  onboardingStage === "awaiting_returning_phone"
+                    ? copy.returningPhonePlaceholder
+                    : copy.composerPlaceholder
+                }
+                aria-label={
+                  onboardingStage === "awaiting_returning_phone"
+                    ? copy.returningPhonePlaceholder
+                    : copy.composerPlaceholder
+                }
                 disabled={isSending}
                 className="flex-1"
               />
@@ -750,97 +801,6 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
                     : copy.addToOrder}
               </Button>
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* Customer Sign-In / Register Modal */}
-      {authModalOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="storefront-auth-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-        >
-          <div className="w-full max-w-md rounded-2xl border border-border bg-card p-5 shadow-xl">
-            <div className="mb-3 flex items-start justify-between gap-2">
-              <div>
-                <h2 id="storefront-auth-title" className="text-base font-bold">
-                  {copy.signInPromptTitle}
-                </h2>
-                <p className="text-xs text-muted-foreground">{copy.signInPromptDesc}</p>
-              </div>
-              <Button type="button" variant="ghost" size="sm" onClick={() => setAuthModalOpen(false)} aria-label={copy.close}>
-                <X className="h-4 w-4" aria-hidden />
-              </Button>
-            </div>
-
-            <div className="mb-3 flex gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant={authTab === "login" ? "default" : "outline"}
-                onClick={() => setAuthTab("login")}
-              >
-                {copy.loginTab}
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={authTab === "register" ? "default" : "outline"}
-                onClick={() => setAuthTab("register")}
-              >
-                {copy.registerTab}
-              </Button>
-            </div>
-
-            {authError && (
-              <div role="alert" className="mb-3 rounded-lg border border-destructive/30 bg-destructive/10 p-2 text-xs text-destructive">
-                {authError}
-              </div>
-            )}
-
-            <form onSubmit={(e) => void handleAuthSubmit(e)} className="space-y-3">
-              {authTab === "login" ? (
-                <Input
-                  value={authIdentifier}
-                  onChange={(e) => setAuthIdentifier(e.target.value)}
-                  placeholder={copy.phoneOrEmailLabel}
-                  required
-                />
-              ) : (
-                <>
-                  <Input
-                    value={authFullName}
-                    onChange={(e) => setAuthFullName(e.target.value)}
-                    placeholder={copy.fullNameLabel}
-                    required
-                  />
-                  <Input
-                    value={authPhone}
-                    onChange={(e) => setAuthPhone(e.target.value)}
-                    placeholder={copy.phoneLabel}
-                    required
-                  />
-                  <Input
-                    value={authCity}
-                    onChange={(e) => setAuthCity(e.target.value)}
-                    placeholder={copy.cityLabel}
-                  />
-                </>
-              )}
-              <Input
-                type="password"
-                value={authPassword}
-                onChange={(e) => setAuthPassword(e.target.value)}
-                placeholder={copy.passwordLabel}
-                required
-              />
-              <Button type="submit" className="w-full" disabled={isAuthenticating}>
-                {isAuthenticating ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : null}
-                <span>{authTab === "login" ? copy.submitLogin : copy.submitRegister}</span>
-              </Button>
-            </form>
           </div>
         </div>
       )}

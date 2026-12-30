@@ -1,7 +1,11 @@
 import type { Lang } from '../../common/decorators';
+import { normalizeStorefrontPhone } from './storefront-phone';
 
 export type OnboardingStage =
   | 'awaiting_customer_name'
+  | 'awaiting_returning_name'
+  | 'awaiting_returning_phone'
+  | 'awaiting_returning_retry'
   | 'awaiting_business_name'
   | 'awaiting_business_location'
   | 'awaiting_business_activity'
@@ -14,6 +18,8 @@ export type PurchasingType = 'wholesale' | 'retail' | 'personal';
 export interface StorefrontOnboardingState {
   stage: OnboardingStage;
   customerName?: string;
+  returningCandidateName?: string;
+  returningCandidatePhone?: string;
   businessName?: string;
   businessLocation?: string;
   businessActivity?: string;
@@ -24,12 +30,57 @@ export interface StorefrontOnboardingState {
   offersDeclined?: boolean;
 }
 
+export interface StorefrontChoice {
+  label: string;
+  value: string;
+}
+
 export interface OnboardingStepResult {
   nextState: StorefrontOnboardingState;
   handled: boolean;
   replyText?: string;
+  choices?: StorefrontChoice[];
+  lookupReturningCustomer?: { name: string; normalizedPhone: string };
   shouldStartDiscovery?: boolean;
   profileUpdated?: boolean;
+}
+
+export function buildStepChoices(stage: OnboardingStage, lang: Lang): StorefrontChoice[] | undefined {
+  const isAr = lang === 'ar';
+  switch (stage) {
+    case 'awaiting_returning_retry':
+      return isAr
+        ? [
+            { label: 'تسجيل عميل جديد', value: 'تسجيل عميل جديد' },
+            { label: 'إعادة إدخال البيانات', value: 'إعادة إدخال البيانات' },
+          ]
+        : [
+            { label: 'Register as new customer', value: 'Register as new customer' },
+            { label: 'Re-enter details', value: 'Re-enter details' },
+          ];
+    case 'awaiting_purchasing_type':
+      return isAr
+        ? [
+            { label: 'جملة', value: 'جملة' },
+            { label: 'تجزئة', value: 'تجزئة' },
+          ]
+        : [
+            { label: 'Wholesale', value: 'Wholesale' },
+            { label: 'Retail', value: 'Retail' },
+          ];
+    case 'awaiting_offers_permission':
+      return isAr
+        ? [
+            { label: 'نعم، اعرض المنتجات والعروض', value: 'نعم، اعرض المنتجات والعروض' },
+            { label: 'لا، شكراً', value: 'لا، شكراً' },
+          ]
+        : [
+            { label: 'Yes, show products and offers', value: 'Yes, show products and offers' },
+            { label: 'No, thanks', value: 'No, thanks' },
+          ];
+    default:
+      return undefined;
+  }
 }
 
 export function computeBusinessQualified(state: Partial<StorefrontOnboardingState>): boolean {
@@ -119,6 +170,21 @@ export function buildStepPrompt(stage: OnboardingStage, lang: Lang, state: Store
       return isAr
         ? 'يا مرحبا بك في توريد بلس 🌹\n\nحياك الله ونورتنا! يسعدني أساعدك تحصل على أفضل المنتجات والعروض المناسبة لاحتياجك.\n\nخلينا نتعرف عليك أولاً، ما اسمك الكريم؟'
         : "Welcome to Tawreed Plus! 🌹\n\nI'm glad you're here and would be happy to help you find the best products and offers for your needs.\n\nLet's get to know you first — what is your name?";
+
+    case 'awaiting_returning_name':
+      return isAr
+        ? 'يا مرحبا بعودتك في توريد بلس 🌹\n\nإذا سبق وتعاملت معنا، ما اسمك الكريم المسجل لدينا؟'
+        : 'Welcome back to Tawreed Plus! 🌹\n\nWhat is your registered full name?';
+
+    case 'awaiting_returning_phone':
+      return isAr
+        ? `شكراً أستاذ ${state.returningCandidateName ?? ''} 🌹\n\nالرجاء إدخال رقم هاتفك مع رمز الدولة (الافتراضي لليمن 967+):`
+        : `Thank you, ${state.returningCandidateName ?? ''} 🌹\n\nPlease enter your mobile phone number with country code (default for Yemen +967):`;
+
+    case 'awaiting_returning_retry':
+      return isAr
+        ? 'لم نعثر على سجل عميل مطابق للبيانات المدخلة.\n\nهل تفضل تسجيل عميل جديد أم إعادة إدخال البيانات؟'
+        : 'We could not find a matching customer record for the details provided.\n\nWould you like to register as a new customer or re-enter your details?';
 
     case 'awaiting_business_name':
       if (isAr) {
@@ -348,9 +414,24 @@ export function processOnboardingTurn(params: {
     };
   }
 
+  const RETURNING_INTENT_RE =
+    /^(?:عميل\s*حالي|عميل\s*سابق|سبق\s*وتعاملت(?:\s*معكم)?|لدي\s*حساب|عندي\s*متجر\s*مسجل|returning\s*customer|existing\s*customer|i\s*am\s*a\s*returning\s*customer)[!.،؟?\s]*$/i;
+  const NEW_CUST_INTENT_RE =
+    /^(?:تسجيل\s*عميل\s*جديد|عميل\s*جديد|register\s*as\s*new\s*customer|new\s*customer)[!.،؟?\s]*$/i;
+  const RETRY_IDENTIFY_RE =
+    /^(?:إعادة\s*إدخال\s*البيانات|اعادة\s*ادخال\s*البيانات|re-enter\s*details|try\s*again)[!.،؟?\s]*$/i;
+
   switch (next.stage) {
     case 'awaiting_customer_name': {
-      if (isFirstTurn && GREETING_RE.test(trimmed)) {
+      if (RETURNING_INTENT_RE.test(trimmed)) {
+        next.stage = 'awaiting_returning_name';
+        return {
+          nextState: next,
+          handled: true,
+          replyText: buildStepPrompt('awaiting_returning_name', lang, next),
+        };
+      }
+      if (NEW_CUST_INTENT_RE.test(trimmed) || (isFirstTurn && GREETING_RE.test(trimmed))) {
         return {
           nextState: next,
           handled: true,
@@ -375,6 +456,89 @@ export function processOnboardingTurn(params: {
         handled: true,
         replyText: buildStepPrompt(next.stage, lang, next),
         profileUpdated: true,
+      };
+    }
+
+    case 'awaiting_returning_name': {
+      if (NEW_CUST_INTENT_RE.test(trimmed)) {
+        next.returningCandidateName = undefined;
+        next.returningCandidatePhone = undefined;
+        next.stage = 'awaiting_customer_name';
+        return {
+          nextState: next,
+          handled: true,
+          replyText: buildStepPrompt('awaiting_customer_name', lang, next),
+        };
+      }
+      const extracted = cleanCustomerName(trimmed);
+      if (!extracted) {
+        return {
+          nextState: next,
+          handled: true,
+          replyText: isAr
+            ? 'الرجاء إدخال اسمك الكريم المسجل لدينا حتى نتمكن من التعرف على متجرك.'
+            : 'Please enter your registered full name so we can look up your store.',
+        };
+      }
+      next.returningCandidateName = extracted;
+      next.stage = 'awaiting_returning_phone';
+      return {
+        nextState: next,
+        handled: true,
+        replyText: buildStepPrompt('awaiting_returning_phone', lang, next),
+      };
+    }
+
+    case 'awaiting_returning_phone': {
+      if (NEW_CUST_INTENT_RE.test(trimmed)) {
+        next.returningCandidateName = undefined;
+        next.returningCandidatePhone = undefined;
+        next.stage = 'awaiting_customer_name';
+        return {
+          nextState: next,
+          handled: true,
+          replyText: buildStepPrompt('awaiting_customer_name', lang, next),
+        };
+      }
+      const normalizedPhone = normalizeStorefrontPhone(trimmed, '967');
+      if (!normalizedPhone) {
+        return {
+          nextState: next,
+          handled: true,
+          replyText: isAr
+            ? 'يرجى إدخال رقم هاتف صحيح (مع رمز الدولة، أو رقم يمني يبدأ بالرقم 7 ليتم اعتماده بـ 967+).'
+            : 'Please enter a valid mobile phone number (with country code, or a local Yemeni number to default to +967).',
+        };
+      }
+      next.returningCandidatePhone = normalizedPhone;
+      return {
+        nextState: next,
+        handled: true,
+        lookupReturningCustomer: {
+          name: next.returningCandidateName ?? '',
+          normalizedPhone,
+        },
+      };
+    }
+
+    case 'awaiting_returning_retry': {
+      if (RETRY_IDENTIFY_RE.test(trimmed)) {
+        next.returningCandidateName = undefined;
+        next.returningCandidatePhone = undefined;
+        next.stage = 'awaiting_returning_name';
+        return {
+          nextState: next,
+          handled: true,
+          replyText: buildStepPrompt('awaiting_returning_name', lang, next),
+        };
+      }
+      next.returningCandidateName = undefined;
+      next.returningCandidatePhone = undefined;
+      next.stage = 'awaiting_customer_name';
+      return {
+        nextState: next,
+        handled: true,
+        replyText: buildStepPrompt('awaiting_customer_name', lang, next),
       };
     }
 

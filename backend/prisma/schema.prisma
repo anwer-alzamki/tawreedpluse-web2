@@ -577,8 +577,11 @@ enum WholesaleQualificationStatus {
 model Customer {
   id                  String                       @id @default(uuid())
   fullName            String
-  phone               String                       @unique
-  /// Optional. Phone is the primary identifier. Postgres allows many NULLs under a unique index.
+  /// Optional for guest storefront customers; E.164 real phone when provided. Postgres allows many NULLs under a unique index.
+  phone               String?                      @unique
+  /// Separate guest storefront session identifier (never stored in phone).
+  guestSessionId      String?                      @unique
+  /// Optional. Postgres allows many NULLs under a unique index.
   email               String?                      @unique
   passwordHash        String
   avatar              String?

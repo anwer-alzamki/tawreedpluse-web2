@@ -57,13 +57,17 @@ export const STOREFRONT_COPY: Record<
     currencyLabel: string;
     noImageAlt: string;
     priceHiddenNotice: string;
+    welcomeReturningChoice: string;
+    welcomeNewChoice: string;
+    countryCodeLabel: string;
+    returningPhonePlaceholder: string;
   }
 > = {
   ar: {
     brandTitle: "توريد بلس",
     brandSubtitle: "مساعد المبيعات الذكي",
     welcomeMessage:
-      "يا مرحبا بك في توريد بلس 🌹\n\nحياك الله ونورتنا! يسعدني أساعدك تحصل على أفضل المنتجات والعروض المناسبة لاحتياجك.\n\nخلينا نتعرف عليك أولاً، ما اسمك الكريم؟",
+      "يا مرحبا بك في توريد بلس 🌹\n\nحياك الله ونورتنا! إذا سبق وتعاملت معنا اختر «عميل حالي» عشان نتعرف عليك ونرجع بيانات متجرك، أو اكتب اسمك الكريم للبدء كعميل جديد.",
     starters: [
       "أبحث عن منتجات بسعر الجملة لمتجري",
       "ما هي المنتجات المتوفرة حالياً؟",
@@ -120,12 +124,16 @@ export const STOREFRONT_COPY: Record<
     currencyLabel: "ر.ي",
     noImageAlt: "صورة منتج غير متوفرة",
     priceHiddenNotice: "سجّل بيانات نشاطك التجاري لمعرفة الأسعار.",
+    welcomeReturningChoice: "عميل حالي",
+    welcomeNewChoice: "تسجيل عميل جديد",
+    countryCodeLabel: "رمز الدولة",
+    returningPhonePlaceholder: "أدخل رقم الجوال (مثال: 771234567)",
   },
   en: {
     brandTitle: "Tawreed Plus",
     brandSubtitle: "AI Sales Consultant",
     welcomeMessage:
-      "Welcome to Tawreed Plus! 🌹\n\nI'm glad you're here and would be happy to help you find the best products and offers for your needs.\n\nLet's get to know you first — what is your name?",
+      "Welcome to Tawreed Plus! 🌹\n\nIf you have shopped with us before, choose \"Returning customer\" so we can recognize your store profile, or enter your name to start as a new customer.",
     starters: [
       "I am looking for wholesale products for my store",
       "What products are currently available?",
@@ -182,5 +190,9 @@ export const STOREFRONT_COPY: Record<
     currencyLabel: "YER",
     noImageAlt: "Product image unavailable",
     priceHiddenNotice: "Complete your business information to view product prices.",
+    welcomeReturningChoice: "Returning customer",
+    welcomeNewChoice: "New customer",
+    countryCodeLabel: "Country code",
+    returningPhonePlaceholder: "Enter mobile number (e.g. 771234567)",
   },
 };

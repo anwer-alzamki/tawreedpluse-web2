@@ -67,11 +67,17 @@ export interface StorefrontCreatedOrder {
   currency: string;
 }
 
+export interface StorefrontChoice {
+  label: string;
+  value: string;
+}
+
 export interface StorefrontTurn {
   id: string;
   role: "user" | "assistant";
   text: string;
   language: "ar" | "en";
+  choices?: StorefrontChoice[];
   productCards?: StorefrontProductCard[];
   orderSummary?: StorefrontOrderSummary | null;
   createdOrder?: StorefrontCreatedOrder | null;
@@ -86,6 +92,9 @@ export type StorefrontOnboardingStage =
   | "awaiting_business_activity"
   | "awaiting_purchasing_type"
   | "awaiting_offers_permission"
+  | "awaiting_returning_name"
+  | "awaiting_returning_phone"
+  | "awaiting_returning_retry"
   | "onboarding_completed";
 
 export interface StorefrontOnboardingState {

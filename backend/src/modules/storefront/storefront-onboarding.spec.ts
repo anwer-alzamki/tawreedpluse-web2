@@ -12,6 +12,9 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
   let service: StorefrontService;
   let searchSpy: jest.Mock;
   let geminiChatSpy: jest.Mock;
+  let customerUpsertSpy: jest.Mock;
+  let customerUpdateSpy: jest.Mock;
+  let customerFindFirstSpy: jest.Mock;
   const cacheMap = new Map<string, unknown>();
 
   const makeCard = (pricesUnlocked: boolean) => ({
@@ -46,6 +49,9 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
         productIdsToShow: ['prod-1'],
       }),
     }));
+    customerUpsertSpy = jest.fn(async () => ({ id: 'cust-persisted-1' }));
+    customerUpdateSpy = jest.fn(async () => ({ id: 'cust-persisted-1' }));
+    customerFindFirstSpy = jest.fn(async () => null);
 
     const moduleRef = await Test.createTestingModule({
       providers: [
@@ -56,6 +62,9 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
             get: jest.fn(async (k: string) => cacheMap.get(k) ?? null),
             set: jest.fn(async (k: string, v: unknown) => {
               cacheMap.set(k, v);
+            }),
+            del: jest.fn(async (k: string) => {
+              cacheMap.delete(k);
             }),
           },
         },
@@ -87,7 +96,9 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
           useValue: {
             customer: {
               findUnique: jest.fn(async () => null),
-              update: jest.fn(async () => ({})),
+              findFirst: customerFindFirstSpy,
+              upsert: customerUpsertSpy,
+              update: customerUpdateSpy,
             },
           },
         },
@@ -282,5 +293,189 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
     const res2 = processOnboardingTurn({ message: '؟؟؟', lang: 'ar', state: s4, isFirstTurn: false });
     expect(res2.nextState.stage).toBe('awaiting_purchasing_type');
     expect(res2.nextState.businessQualified).toBe(false);
+  });
+
+  it('13. Returns structured two-option choices at purchasing type and offers permission stages', async () => {
+    const r1 = await service.chat(null, null, { message: 'مرحبا', language: 'ar' });
+    expect(r1.turn.choices).toBeUndefined();
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'نبيل', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'مكتبة عدن', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'عدن', language: 'ar' });
+    const r5 = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'قرطاسية', language: 'ar' });
+    expect(r5.onboarding.stage).toBe('awaiting_purchasing_type');
+    expect(r5.turn.choices).toEqual([
+      { label: 'جملة', value: 'جملة' },
+      { label: 'تجزئة', value: 'تجزئة' },
+    ]);
+
+    const r6 = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'جملة', language: 'ar' });
+    expect(r6.onboarding.stage).toBe('awaiting_offers_permission');
+    expect(r6.turn.choices).toEqual([
+      { label: 'نعم، اعرض المنتجات والعروض', value: 'نعم، اعرض المنتجات والعروض' },
+      { label: 'لا، شكراً', value: 'لا، شكراً' },
+    ]);
+  });
+
+  it('14. Persists exactly one customer per guest session and updates on correction without duplicates', async () => {
+    const r1 = await service.chat(null, null, { message: 'مرحبا', language: 'ar' });
+    expect(customerUpsertSpy).not.toHaveBeenCalled();
+
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'نبيل', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'مكتبة عدن', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'عدن', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'قرطاسية', language: 'ar' });
+    expect(customerUpsertSpy).not.toHaveBeenCalled();
+
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'جملة', language: 'ar' });
+    expect(customerUpsertSpy).toHaveBeenCalledTimes(1);
+    expect(customerUpsertSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { guestSessionId: r1.guestSessionId },
+        create: expect.objectContaining({
+          fullName: 'نبيل',
+          phone: null,
+          guestSessionId: r1.guestSessionId,
+          businessName: 'مكتبة عدن',
+          city: 'عدن',
+          isWholesaleBuyer: true,
+          qualificationStatus: 'ELIGIBLE',
+        }),
+      }),
+    );
+
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'اسمي الصحيح طارق', language: 'ar' });
+    expect(customerUpsertSpy).toHaveBeenCalledTimes(1);
+    expect(customerUpdateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'cust-persisted-1' },
+        data: expect.objectContaining({ fullName: 'طارق' }),
+      }),
+    );
+  });
+
+  it('15. Recognizes returning business customer by normalized Yemeni phone + case-insensitive name without duplicating', async () => {
+    customerFindFirstSpy.mockResolvedValueOnce({
+      id: 'cust-ret-1',
+      fullName: 'Nabil Saleh',
+      businessName: 'Aden Stationery',
+      city: 'Aden',
+      isWholesaleBuyer: true,
+      qualificationNotes: JSON.stringify({ businessActivity: 'Stationery', purchasingType: 'wholesale' }),
+    });
+
+    const r1 = await service.chat(null, null, { message: 'Returning customer', language: 'en' });
+    expect(r1.onboarding.stage).toBe('awaiting_returning_name');
+
+    const r2 = await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: 'nabil saleh',
+      language: 'en',
+    });
+    expect(r2.onboarding.stage).toBe('awaiting_returning_phone');
+
+    const r3 = await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: '771234567',
+      language: 'en',
+    });
+    expect(customerFindFirstSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { phone: '+967771234567', deletedAt: null },
+      }),
+    );
+    expect(customerUpsertSpy).not.toHaveBeenCalled();
+    expect(r3.onboarding.stage).toBe('onboarding_completed');
+    expect(r3.pricesUnlocked).toBe(true);
+    expect(r3.turn.text).toContain('Aden Stationery');
+  });
+
+  it('16. Returns identical neutral retry prompt on name mismatch or missing phone without exposing store info', async () => {
+    customerFindFirstSpy.mockResolvedValueOnce({
+      id: 'cust-ret-2',
+      fullName: 'أحمد محمد',
+      businessName: 'متجر السر',
+      city: 'صنعاء',
+      isWholesaleBuyer: true,
+      qualificationNotes: JSON.stringify({ businessActivity: 'قرطاسية', purchasingType: 'wholesale' }),
+    });
+
+    const r1 = await service.chat(null, null, { message: 'عميل حالي', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'خالد محمد', language: 'ar' });
+    const mismatchRes = await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: '0771234567',
+      language: 'ar',
+    });
+
+    expect(mismatchRes.onboarding.stage).toBe('awaiting_returning_retry');
+    expect(mismatchRes.pricesUnlocked).toBe(false);
+    expect(mismatchRes.turn.text).not.toContain('متجر السر');
+    expect(mismatchRes.turn.choices).toHaveLength(2);
+
+    // Miss case produces identical neutral text
+    customerFindFirstSpy.mockResolvedValueOnce(null);
+    const r2 = await service.chat(null, null, { message: 'عميل حالي', language: 'ar' });
+    await service.chat(null, null, { conversationId: r2.conversationId, guestSessionId: r2.guestSessionId, message: 'خالد محمد', language: 'ar' });
+    const missRes = await service.chat(null, null, {
+      conversationId: r2.conversationId,
+      guestSessionId: r2.guestSessionId,
+      message: '0779999999',
+      language: 'ar',
+    });
+    expect(missRes.turn.text).toBe(mismatchRes.turn.text);
+  });
+
+  it('17. Rate-limits returning-customer identification after 5 failed attempts', async () => {
+    const r1 = await service.chat(null, null, { message: 'عميل حالي', language: 'ar' });
+    const convId = r1.conversationId;
+    const guestId = r1.guestSessionId!;
+    await service.chat(null, null, { conversationId: convId, guestSessionId: guestId, message: 'طارق', language: 'ar' });
+
+    for (let i = 0; i < 5; i += 1) {
+      await service.chat(null, null, { conversationId: convId, guestSessionId: guestId, message: '771111111', language: 'ar' });
+      await service.chat(null, null, { conversationId: convId, guestSessionId: guestId, message: 'إعادة إدخال البيانات', language: 'ar' });
+      await service.chat(null, null, { conversationId: convId, guestSessionId: guestId, message: 'طارق', language: 'ar' });
+    }
+    expect(customerFindFirstSpy).toHaveBeenCalledTimes(5);
+
+    const blocked = await service.chat(null, null, { conversationId: convId, guestSessionId: guestId, message: '771111111', language: 'ar' });
+    expect(customerFindFirstSpy).toHaveBeenCalledTimes(5);
+    expect(blocked.pricesUnlocked).toBe(false);
+    expect(blocked.onboarding.stage).toBe('awaiting_returning_retry');
+  });
+
+  it('18. Isolates guest sessions, persists customer-conversation link across refresh, and keeps individual customers price-locked', async () => {
+    const r1 = await service.chat(null, null, { message: 'مرحبا', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'سالم', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'استخدام شخصي', language: 'ar' });
+    const r4 = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'المكلا', language: 'ar' });
+
+    expect(r4.onboarding.stage).toBe('awaiting_offers_permission');
+    expect(r4.pricesUnlocked).toBe(false);
+    expect(customerUpsertSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        create: expect.objectContaining({
+          fullName: 'سالم',
+          businessName: null,
+          isWholesaleBuyer: false,
+          qualificationStatus: 'NEW',
+        }),
+      }),
+    );
+
+    // Refresh restoration returns persistedCustomerId and onboarding state
+    const restored = await service.getConversation(`guest:${r1.guestSessionId}`, r1.conversationId, null);
+    expect(restored.persistedCustomerId).toBe('cust-persisted-1');
+    expect(restored.onboarding?.customerName).toBe('سالم');
+    expect(restored.pricesUnlocked).toBe(false);
+
+    // Different guest session cannot access this conversation or customer record
+    await expect(service.getConversation('guest:other-session-id', r1.conversationId, null)).rejects.toThrow('Conversation not found');
+    await expect(
+      service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: 'other-session-id', message: 'مرحبا', language: 'ar' }),
+    ).rejects.toThrow('Conversation not found');
   });
 });

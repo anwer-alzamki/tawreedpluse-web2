@@ -20,10 +20,14 @@ import {
 } from '../whatsapp/gemini-commerce.service';
 import {
   buildInitialOnboardingState,
+  buildStepChoices,
+  buildStepPrompt,
   computeBusinessQualified,
   processOnboardingTurn,
+  type StorefrontChoice,
   type StorefrontOnboardingState,
 } from './storefront-onboarding';
+import { normalizeStorefrontPhone } from './storefront-phone';
 import {
   STOREFRONT_READ_ONLY_TOOLS,
   STOREFRONT_TOOL_DEFINITIONS,
@@ -46,6 +50,7 @@ export interface StorefrontTurn {
   role: 'user' | 'assistant';
   text: string;
   language: Lang;
+  choices?: StorefrontChoice[];
   productCards?: StorefrontProductCard[];
   orderSummary?: StorefrontOrderSummaryView | null;
   createdOrder?: { id: string; orderNumber: string; status: string; totalAmount: string; currency: string } | null;
@@ -57,6 +62,7 @@ export interface StorefrontConversationState {
   id: string;
   ownerKey: string;
   language: Lang;
+  persistedCustomerId?: string;
   onboarding?: StorefrontOnboardingState;
   draftCheckout: StorefrontDraftCheckout;
   recentProducts: StorefrontProductCard[];
@@ -142,29 +148,84 @@ export class StorefrontService {
     };
   }
 
-  private async persistOnboardingProfile(customerId: string | null, onboarding: StorefrontOnboardingState): Promise<void> {
-    if (!customerId || !this.prisma) return;
+  private isReadyForCustomerPersistence(onboarding: StorefrontOnboardingState): boolean {
+    if (!onboarding.customerName?.trim()) return false;
+    if (onboarding.stage !== 'awaiting_offers_permission' && onboarding.stage !== 'onboarding_completed') {
+      return false;
+    }
+    return onboarding.customerType === 'individual' || computeBusinessQualified(onboarding);
+  }
+
+  private async persistOnboardingProfile(
+    customerId: string | null,
+    guestSessionId: string | undefined,
+    conv: StorefrontConversationState,
+  ): Promise<void> {
+    const onboarding = conv.onboarding;
+    if (!onboarding || !this.prisma) return;
+    const isComplete = this.isReadyForCustomerPersistence(onboarding);
+    const existingTargetId = customerId ?? conv.persistedCustomerId;
+    if (!isComplete && !existingTargetId) return;
+
     try {
-      const data: {
-        fullName?: string;
-        businessName?: string | null;
-        city?: string;
-        isWholesaleBuyer?: boolean;
-      } = {};
-      if (onboarding.customerName) data.fullName = onboarding.customerName;
-      if (onboarding.customerType === 'individual') {
-        data.isWholesaleBuyer = false;
-        data.businessName = null;
-      } else if (onboarding.customerType === 'business') {
-        data.isWholesaleBuyer = true;
-        if (onboarding.businessName) data.businessName = onboarding.businessName;
+      const qualified = computeBusinessQualified(onboarding);
+      const notes = JSON.stringify({
+        source: 'storefront_chat',
+        conversationId: conv.id,
+        customerType: onboarding.customerType ?? null,
+        businessActivity: onboarding.businessActivity ?? null,
+        purchasingType: onboarding.purchasingType ?? null,
+        preferredLanguage: conv.language,
+      });
+
+      const sharedData = {
+        ...(onboarding.customerName ? { fullName: onboarding.customerName } : {}),
+        ...(onboarding.customerType === 'individual'
+          ? { isWholesaleBuyer: false, businessName: null, qualificationStatus: WholesaleQualificationStatus.NEW }
+          : onboarding.customerType === 'business'
+            ? {
+                isWholesaleBuyer: true,
+                ...(onboarding.businessName ? { businessName: onboarding.businessName } : {}),
+                qualificationStatus: qualified
+                  ? WholesaleQualificationStatus.ELIGIBLE
+                  : WholesaleQualificationStatus.NEW,
+              }
+            : {}),
+        ...(onboarding.businessLocation ? { city: onboarding.businessLocation } : {}),
+        qualificationNotes: notes,
+      };
+
+      if (existingTargetId) {
+        await this.prisma.customer.update({
+          where: { id: existingTargetId },
+          data: sharedData,
+        });
+        return;
       }
-      if (onboarding.businessLocation) data.city = onboarding.businessLocation;
-      if (Object.keys(data).length > 0) {
-        await this.prisma.customer.update({ where: { id: customerId }, data });
+
+      if (guestSessionId && onboarding.customerName) {
+        const row = await this.prisma.customer.upsert({
+          where: { guestSessionId },
+          create: {
+            fullName: onboarding.customerName,
+            phone: null,
+            guestSessionId,
+            passwordHash: `!guest-unusable-${randomUUID()}`,
+            city: onboarding.businessLocation ?? null,
+            businessName: onboarding.customerType === 'business' ? (onboarding.businessName ?? null) : null,
+            isWholesaleBuyer: onboarding.customerType === 'business',
+            qualificationStatus: qualified
+              ? WholesaleQualificationStatus.ELIGIBLE
+              : WholesaleQualificationStatus.NEW,
+            qualificationNotes: notes,
+          },
+          update: sharedData,
+          select: { id: true },
+        });
+        conv.persistedCustomerId = row.id;
       }
     } catch {
-      // Do not fail chat turn if optional profile sync fails
+      // Do not fail chat turn if optional customer persistence fails
     }
   }
 
@@ -240,11 +301,7 @@ export class StorefrontService {
       isFirstTurn: conv.turns.length === 0,
     });
     conv.onboarding = onboardingOutcome.nextState;
-    const pricesUnlocked = computeBusinessQualified(conv.onboarding);
-
-    if (onboardingOutcome.profileUpdated) {
-      await this.persistOnboardingProfile(customerId, conv.onboarding);
-    }
+    let pricesUnlocked = computeBusinessQualified(conv.onboarding);
 
     const userTurn: StorefrontTurn = {
       id: randomUUID(),
@@ -254,12 +311,52 @@ export class StorefrontService {
       createdAt: new Date().toISOString(),
     };
 
+    if (onboardingOutcome.lookupReturningCustomer) {
+      const lookupResult = await this.handleReturningCustomerLookup(
+        conv,
+        lang,
+        onboardingOutcome.lookupReturningCustomer,
+      );
+      pricesUnlocked = lookupResult.pricesUnlocked;
+      const assistantTurn: StorefrontTurn = {
+        id: randomUUID(),
+        role: 'assistant',
+        text: lookupResult.replyText,
+        language: lang,
+        ...(lookupResult.choices?.length === 2 ? { choices: lookupResult.choices } : {}),
+        orderSummary: null,
+        createdOrder: null,
+        createdAt: new Date().toISOString(),
+      };
+      conv.turns.push(userTurn, assistantTurn);
+      await this.saveConversation(conv);
+
+      return {
+        conversationId: conv.id,
+        guestSessionId,
+        language: lang,
+        usedFallback: false,
+        pricesUnlocked,
+        onboarding: conv.onboarding,
+        turn: assistantTurn,
+        recentProducts: conv.recentProducts,
+        orderSummary: null,
+        createdOrder: null,
+      };
+    }
+
+    if (onboardingOutcome.profileUpdated || this.isReadyForCustomerPersistence(conv.onboarding)) {
+      await this.persistOnboardingProfile(customerId, guestSessionId, conv);
+    }
+
     if (onboardingOutcome.handled && onboardingOutcome.replyText) {
+      const choices = onboardingOutcome.choices ?? buildStepChoices(conv.onboarding.stage, lang);
       const assistantTurn: StorefrontTurn = {
         id: randomUUID(),
         role: 'assistant',
         text: onboardingOutcome.replyText,
         language: lang,
+        ...(choices?.length === 2 ? { choices } : {}),
         orderSummary: null,
         createdOrder: null,
         createdAt: new Date().toISOString(),
@@ -604,6 +701,137 @@ export class StorefrontService {
       await this.saveConversation(conv);
     }
     return res;
+  }
+
+  private async handleReturningCustomerLookup(
+    conv: StorefrontConversationState,
+    lang: Lang,
+    lookup: { name: string; normalizedPhone: string },
+  ): Promise<{ replyText: string; pricesUnlocked: boolean; choices?: StorefrontChoice[] }> {
+    const attemptKey = `storefront:id-attempt:${conv.ownerKey}`;
+    const attempts = (await this.cache.get<number>(attemptKey)) ?? 0;
+
+    if (attempts >= 5) {
+      const nextState: StorefrontOnboardingState = {
+        ...(conv.onboarding ?? {}),
+        stage: 'awaiting_returning_retry',
+        businessQualified: false,
+      };
+      conv.onboarding = nextState;
+      return {
+        replyText:
+          lang === 'ar'
+            ? 'تم تجاوز الحد المسموح لمحاولات التحقق مؤقتاً. يمكنك المحاولة لاحقاً أو التسجيل كعميل جديد.'
+            : 'Too many identification attempts. Please try again later or register as a new customer.',
+        pricesUnlocked: false,
+        choices: buildStepChoices('awaiting_returning_retry', lang),
+      };
+    }
+
+    await this.cache.set(attemptKey, attempts + 1, 15 * 60);
+
+    const normalizedPhone = normalizeStorefrontPhone(lookup.normalizedPhone);
+    const existingCustomer =
+      normalizedPhone && this.prisma
+        ? await this.prisma.customer.findFirst({
+            where: { phone: normalizedPhone, deletedAt: null },
+            select: {
+              id: true,
+              fullName: true,
+              businessName: true,
+              city: true,
+              isWholesaleBuyer: true,
+              qualificationNotes: true,
+            },
+          })
+        : null;
+
+    const nameMatches =
+      Boolean(existingCustomer) &&
+      existingCustomer!.fullName.trim().toLowerCase() === lookup.name.trim().toLowerCase();
+
+    if (!existingCustomer || !nameMatches) {
+      const nextState: StorefrontOnboardingState = {
+        ...(conv.onboarding ?? {}),
+        stage: 'awaiting_returning_retry',
+        businessQualified: false,
+      };
+      conv.onboarding = nextState;
+      return {
+        replyText: buildStepPrompt('awaiting_returning_retry', lang, nextState),
+        pricesUnlocked: false,
+        choices: buildStepChoices('awaiting_returning_retry', lang),
+      };
+    }
+
+    let notesBusinessActivity: string | undefined;
+    let notesPurchasingType: 'wholesale' | 'retail' | 'personal' | undefined;
+    if (existingCustomer.qualificationNotes) {
+      try {
+        const parsed = JSON.parse(existingCustomer.qualificationNotes) as Record<string, unknown>;
+        if (typeof parsed.businessActivity === 'string' && parsed.businessActivity.trim()) {
+          notesBusinessActivity = parsed.businessActivity.trim();
+        }
+        if (
+          parsed.purchasingType === 'wholesale' ||
+          parsed.purchasingType === 'retail' ||
+          parsed.purchasingType === 'personal'
+        ) {
+          notesPurchasingType = parsed.purchasingType;
+        }
+      } catch {
+        // Ignore non-JSON legacy qualification notes
+      }
+    }
+
+    const customerType: 'business' | 'individual' | undefined =
+      existingCustomer.businessName?.trim() || existingCustomer.isWholesaleBuyer === true
+        ? 'business'
+        : existingCustomer.isWholesaleBuyer === false
+          ? 'individual'
+          : undefined;
+
+    const purchasingType: 'wholesale' | 'retail' | 'personal' | undefined =
+      notesPurchasingType ??
+      (existingCustomer.isWholesaleBuyer === true
+        ? 'wholesale'
+        : existingCustomer.isWholesaleBuyer === false
+          ? 'personal'
+          : undefined);
+
+    const restoredState: StorefrontOnboardingState = {
+      stage: 'onboarding_completed',
+      customerName: existingCustomer.fullName.trim(),
+      businessName: existingCustomer.businessName?.trim() || undefined,
+      businessLocation: existingCustomer.city?.trim() || undefined,
+      businessActivity: notesBusinessActivity,
+      customerType,
+      purchasingType,
+      businessQualified: false,
+      offersPermission: true,
+      offersDeclined: false,
+    };
+    restoredState.businessQualified = computeBusinessQualified(restoredState);
+
+    conv.persistedCustomerId = existingCustomer.id;
+    conv.onboarding = restoredState;
+    await this.cache.del(attemptKey);
+
+    const pricesUnlocked = Boolean(restoredState.businessQualified);
+    const bizLabel = restoredState.businessName ? ` (${restoredState.businessName})` : '';
+    const replyText =
+      lang === 'ar'
+        ? pricesUnlocked
+          ? `يا مرحبا بعودتك أستاذ ${restoredState.customerName} 🌹\n\nتم التعرف على بيانات متجرك${bizLabel} وتفعيل عرض الأسعار لك. تفضل، كيف أقدر أساعدك اليوم؟`
+          : `يا مرحبا بعودتك أستاذ ${restoredState.customerName} 🌹\n\nتم التعرف على بياناتك بنجاح. كيف أقدر أساعدك اليوم؟`
+        : pricesUnlocked
+          ? `Welcome back, ${restoredState.customerName} 🌹\n\nWe recognized your store profile${bizLabel} and unlocked product prices for this session. How can I help you today?`
+          : `Welcome back, ${restoredState.customerName} 🌹\n\nWe recognized your profile. How can I help you today?`;
+
+    return {
+      replyText,
+      pricesUnlocked,
+    };
   }
 
   private async deterministicFallback(

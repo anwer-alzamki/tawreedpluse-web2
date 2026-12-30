@@ -222,7 +222,7 @@ export class CustomersService {
       [
         { header: 'Full name', value: (c) => c.fullName, width: 24 },
         { header: 'Email', value: (c) => c.email ?? '', width: 28 },
-        { header: 'Phone', value: (c) => c.phone, width: 16 },
+        { header: 'Phone', value: (c) => c.phone ?? '', width: 16 },
         { header: 'City', value: (c) => c.city },
         { header: 'Status', value: (c) => c.status },
         { header: 'Segment', value: (c) => segmentOf(c) },

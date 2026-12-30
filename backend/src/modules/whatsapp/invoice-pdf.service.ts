@@ -231,7 +231,7 @@ async function renderInvoicePdf(input: {
     shippingAddress: Prisma.JsonValue;
     customer: {
       fullName: string;
-      phone: string;
+      phone: string | null;
       email: string | null;
       businessName: string | null;
       businessAddress: string | null;
