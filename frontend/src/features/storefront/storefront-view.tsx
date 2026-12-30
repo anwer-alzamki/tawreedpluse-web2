@@ -83,7 +83,7 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
   const [inputText, setInputText] = useState("");
   const [countryCode, setCountryCode] = useState("967");
   const [isSending, setIsSending] = useState(false);
-  const [lastFailedMessage, setLastFailedMessage] = useState<string | null>(null);
+  const [lastFailedAttempt, setLastFailedAttempt] = useState<{ text: string; clientMessageId: string } | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   // Product detail bottom-sheet / modal
@@ -130,16 +130,25 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
     setDetailQty(1);
   };
 
-  const handleSendMessage = async (textOverride?: string) => {
+  const isPhoneInputStage =
+    onboardingStage === "awaiting_returning_phone" || onboardingStage === "awaiting_customer_phone";
+
+  const handleSendMessage = async (textOverride?: string, retryClientMessageId?: string) => {
     const rawText = (textOverride ?? inputText).trim();
     const text =
-      !textOverride && onboardingStage === "awaiting_returning_phone"
+      !textOverride && isPhoneInputStage
         ? formatInternationalPhoneInput(countryCode, rawText)
         : rawText;
     if (!text || isSending) return;
 
+    const clientMessageId =
+      retryClientMessageId ??
+      (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `msg-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+
     setErrorBanner(null);
-    setLastFailedMessage(null);
+    setLastFailedAttempt(null);
     if (!textOverride) setInputText("");
 
     const optimisticUser: StorefrontTurn = {
@@ -159,6 +168,7 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
           conversationId,
           guestSessionId: guestSessionId ?? undefined,
           language: lang,
+          clientMessageId,
         },
         lang,
       );
@@ -176,8 +186,10 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
       if (res.orderSummary !== undefined) setOrderSummary(res.orderSummary);
     } catch (err) {
       setTurns((prev) => prev.filter((t) => t.id !== optimisticUser.id));
-      setLastFailedMessage(text);
-      setErrorBanner(err instanceof Error && err.message ? err.message : copy.errorTitle);
+      setLastFailedAttempt({ text, clientMessageId });
+      const rawMsg = err instanceof Error ? err.message.trim() : "";
+      const isRawNetworkErr = /^(load failed|failed to fetch|networkerror)/i.test(rawMsg);
+      setErrorBanner(rawMsg && !isRawNetworkErr ? rawMsg : copy.errorTitle);
     } finally {
       setIsSending(false);
     }
@@ -557,12 +569,12 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
                     <AlertCircle className="h-4 w-4 shrink-0" aria-hidden />
                     <span>{errorBanner}</span>
                   </div>
-                  {lastFailedMessage && (
+                  {lastFailedAttempt && (
                     <Button
                       type="button"
                       size="sm"
                       variant="outline"
-                      onClick={() => void handleSendMessage(lastFailedMessage)}
+                      onClick={() => void handleSendMessage(lastFailedAttempt.text, lastFailedAttempt.clientMessageId)}
                     >
                       <RefreshCw className="h-3.5 w-3.5" aria-hidden />
                       <span>{copy.retry}</span>
@@ -584,7 +596,7 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
             className="shrink-0 border-t border-border bg-card px-3 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6"
           >
             <div className="mx-auto flex max-w-3xl items-center gap-2">
-              {onboardingStage === "awaiting_returning_phone" && (
+              {isPhoneInputStage && (
                 <select
                   value={countryCode}
                   onChange={(e) => setCountryCode(e.target.value)}
@@ -601,17 +613,17 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
                 </select>
               )}
               <Input
-                type={onboardingStage === "awaiting_returning_phone" ? "tel" : "text"}
-                dir={onboardingStage === "awaiting_returning_phone" ? "ltr" : undefined}
+                type={isPhoneInputStage ? "tel" : "text"}
+                dir={isPhoneInputStage ? "ltr" : undefined}
                 value={inputText}
                 onChange={(e) => setInputText(e.target.value)}
                 placeholder={
-                  onboardingStage === "awaiting_returning_phone"
+                  isPhoneInputStage
                     ? copy.returningPhonePlaceholder
                     : copy.composerPlaceholder
                 }
                 aria-label={
-                  onboardingStage === "awaiting_returning_phone"
+                  isPhoneInputStage
                     ? copy.returningPhonePlaceholder
                     : copy.composerPlaceholder
                 }

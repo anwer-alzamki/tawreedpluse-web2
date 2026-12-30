@@ -23,6 +23,7 @@ import {
   buildStepChoices,
   buildStepPrompt,
   computeBusinessQualified,
+  nextMissingOnboardingStage,
   processOnboardingTurn,
   type StorefrontChoice,
   type StorefrontOnboardingState,
@@ -51,6 +52,7 @@ export interface StorefrontTurn {
   role: 'user' | 'assistant';
   text: string;
   language: Lang;
+  clientMessageId?: string;
   choices?: StorefrontChoice[];
   productCards?: StorefrontProductCard[];
   orderSummary?: StorefrontOrderSummaryView | null;
@@ -71,18 +73,46 @@ export interface StorefrontConversationState {
   updatedAt: string;
 }
 
+export interface StorefrontChatResult {
+  conversationId: string;
+  guestSessionId?: string;
+  language: Lang;
+  usedFallback: boolean;
+  pricesUnlocked: boolean;
+  onboarding: StorefrontOnboardingState;
+  turn: StorefrontTurn;
+  recentProducts: StorefrontProductCard[];
+  orderSummary: StorefrontOrderSummaryView | null;
+  createdOrder: { id: string; orderNumber: string; status: string; totalAmount: string; currency: string } | null;
+}
+
 const CONV_TTL_SECONDS = 60 * 60 * 24;
+const IDEM_TTL_SECONDS = 60 * 10;
 const MAX_STORED_TURNS = 30;
 const convCacheKey = (ownerKey: string, conversationId: string) => `storefront:conv:${ownerKey}:${conversationId}`;
+const idemCacheKey = (ownerKey: string, clientMessageId: string) => `storefront:idem:${ownerKey}:${clientMessageId}`;
+
+const GENERIC_NAMES = new Set(['customer', 'guest', 'user', 'عميل', 'زائر', 'مستخدم']);
+function sanitizeCustomerDisplayName(raw?: string | null): string | undefined {
+  const name = raw?.trim();
+  if (!name) return undefined;
+  if (GENERIC_NAMES.has(name.toLowerCase())) return undefined;
+  if (/^\+?\d[\d\s-]{5,}$/.test(name)) return undefined;
+  return name;
+}
 
 const WEBSITE_ADDENDUM = `
 WEBSITE CONVERSATIONAL STOREFRONT CONTEXT:
 - You are chatting directly with a customer on the Tawreed Plus (tawreedpluse.ye) website storefront.
 - Keep replies concise, warm, and natural in the customer's language (Adeni-touched Yemeni white Arabic by default, or professional English).
 - Onboarding is already completed. Do not re-ask for the customer's name, business name, or city; address them naturally when helpful.
-- When the customer asks about products or offers, call \`search_products\` or \`get_product_details\` and list matching \`productIdsToShow\` so rich product cards render inline.
-- Never invent products, prices, stock, discounts, or offers that were not returned by a catalog tool.
-- If an order tool returns \`errorCode: "AUTH_REQUIRED"\`, politely invite the customer to sign in or create an account in the storefront so you can save their order.
+- When the customer asks about products or offers, ALWAYS call \`search_products\` (or \`get_product_details\`) first and list matching \`productIdsToShow\` so rich product cards render inline.
+- If the customer asks for multiple product types in one message (e.g., "أقلام ودفاتر" or "pens and notebooks"), search each requested product type separately (or with \`limit: 6\`) before concluding anything is unavailable. If one category has results and another does not, show the available ones and report the other accurately.
+- Never claim a product is unavailable based on a single narrow query. Inspect \`availabilityStatus\` (\`AVAILABLE\`, \`OUT_OF_STOCK\`, \`UNPUBLISHED\`, \`NOT_FOUND\`): distinguish out-of-stock or unpublished items from nonexistent ones without exposing unpublished product details.
+- Always prioritize the customer's explicit current request. Use \`businessName\` / \`businessActivity\` ONLY as supplementary context when relevant; NEVER suggest unrelated categories (like groceries, food, or detergents) merely because the customer's registered business is a grocery store.
+- If no relevant products are found or the request is ambiguous, ask one brief clarifying question. Only suggest alternatives that actually appeared in \`search_products\` results.
+- Never use a phone number or generic placeholder as the customer's name; if \`customerName\` is omitted in \`CURRENT_SESSION_STATE\`, omit the name naturally.
+- Never invent products, prices, stock, discounts, or offers that were not returned by a catalog tool, and respect backend price-gating (\`pricesHidden: true\`).
 - Never claim an order is confirmed unless \`confirm_order\` returned \`ok: true\` with a real \`orderNumber\`.`;
 
 @Injectable()
@@ -130,7 +160,7 @@ export class StorefrontService {
       try {
         const profile = await this.prisma.customer.findUnique({
           where: { id: customerId },
-          select: { fullName: true, businessName: true, city: true, isWholesaleBuyer: true },
+          select: { fullName: true, phone: true, businessName: true, city: true, isWholesaleBuyer: true },
         });
         if (profile) onboarding = buildInitialOnboardingState(profile);
       } catch {
@@ -152,6 +182,7 @@ export class StorefrontService {
 
   private isReadyForCustomerPersistence(onboarding: StorefrontOnboardingState): boolean {
     if (!onboarding.customerName?.trim()) return false;
+    if (!onboarding.customerPhone?.trim()) return false;
     if (onboarding.stage !== 'awaiting_offers_permission' && onboarding.stage !== 'onboarding_completed') {
       return false;
     }
@@ -178,6 +209,7 @@ export class StorefrontService {
         businessActivity: onboarding.businessActivity ?? null,
         purchasingType: onboarding.purchasingType ?? null,
         preferredLanguage: conv.language,
+        phoneVerified: Boolean(onboarding.phoneVerified),
       });
 
       const sharedData = {
@@ -205,12 +237,12 @@ export class StorefrontService {
         return;
       }
 
-      if (guestSessionId && onboarding.customerName) {
+      if (guestSessionId && onboarding.customerName && onboarding.customerPhone) {
         const row = await this.prisma.customer.upsert({
           where: { guestSessionId },
           create: {
             fullName: onboarding.customerName,
-            phone: null,
+            phone: onboarding.customerPhone,
             guestSessionId,
             passwordHash: `!guest-unusable-${randomUUID()}`,
             city: onboarding.businessLocation ?? null,
@@ -227,7 +259,7 @@ export class StorefrontService {
         conv.persistedCustomerId = row.id;
       }
     } catch {
-      // Do not fail chat turn if optional customer persistence fails
+      // Do not fail chat turn if optional customer persistence or unique phone conflict occurs
     }
   }
 
@@ -284,9 +316,33 @@ export class StorefrontService {
     return { ...conv, pricesUnlocked, orderSummary };
   }
 
-  async chat(customerId: string | null, customerName: string | null, dto: StorefrontChatDto) {
+  async chat(customerId: string | null, customerName: string | null, dto: StorefrontChatDto): Promise<StorefrontChatResult> {
     const { ownerKey, guestSessionId } = this.resolveOwnerKey(customerId, dto.guestSessionId);
+    const clientMessageId = dto.clientMessageId?.trim() || undefined;
+    if (clientMessageId) {
+      const cachedReply = await this.cache.get<StorefrontChatResult>(idemCacheKey(ownerKey, clientMessageId));
+      if (cachedReply) return cachedReply;
+    }
+
     const conv = await this.loadOrCreateConversation(ownerKey, dto.conversationId, dto.language ?? 'ar', customerId);
+    if (clientMessageId) {
+      const dupIdx = conv.turns.findIndex((t) => t.role === 'user' && t.clientMessageId === clientMessageId);
+      if (dupIdx !== -1 && conv.turns[dupIdx + 1]?.role === 'assistant') {
+        const existingTurn = conv.turns[dupIdx + 1];
+        return {
+          conversationId: conv.id,
+          guestSessionId,
+          language: conv.language,
+          usedFallback: false,
+          pricesUnlocked: computeBusinessQualified(conv.onboarding ?? {}),
+          onboarding: conv.onboarding ?? buildInitialOnboardingState(),
+          turn: existingTurn,
+          recentProducts: conv.recentProducts,
+          orderSummary: existingTurn.orderSummary ?? null,
+          createdOrder: existingTurn.createdOrder ?? null,
+        };
+      }
+    }
 
     const lastKnownLang = inferLastKnownLanguage(
       conv.turns.map((t) => ({ direction: t.role === 'user' ? 'INBOUND' : 'OUTBOUND', textBody: t.text })),
@@ -310,16 +366,19 @@ export class StorefrontService {
       role: 'user',
       text: dto.message.trim(),
       language: lang,
+      ...(clientMessageId ? { clientMessageId } : {}),
       createdAt: new Date().toISOString(),
     };
 
-    const returningAction = onboardingOutcome.lookupReturningCustomer
-      ? await this.handleReturningCustomerLookup(conv, lang, onboardingOutcome.lookupReturningCustomer)
-      : onboardingOutcome.verifyReturningOtp
-        ? await this.handleReturningOtpVerify(conv, lang, onboardingOutcome.verifyReturningOtp.otpCode)
-        : onboardingOutcome.resendReturningOtp
-          ? await this.handleReturningOtpResend(conv, lang)
-          : null;
+    const returningAction = onboardingOutcome.checkNewCustomerPhone
+      ? await this.handleNewCustomerPhoneCheck(conv, lang, onboardingOutcome.checkNewCustomerPhone.normalizedPhone)
+      : onboardingOutcome.lookupReturningCustomer
+        ? await this.handleReturningCustomerLookup(conv, lang, onboardingOutcome.lookupReturningCustomer)
+        : onboardingOutcome.verifyReturningOtp
+          ? await this.handleReturningOtpVerify(conv, lang, onboardingOutcome.verifyReturningOtp.otpCode)
+          : onboardingOutcome.resendReturningOtp
+            ? await this.handleReturningOtpResend(conv, lang)
+            : null;
 
     if (returningAction) {
       pricesUnlocked = returningAction.pricesUnlocked;
@@ -408,7 +467,7 @@ export class StorefrontService {
 
     const waCfg = this.config.get<AppConfig['whatsapp']>('whatsapp');
     const model = waCfg?.geminiModel || this.gemini.model || 'gemini-flash-lite-latest';
-    const timeoutMs = waCfg?.geminiTimeoutMs ?? 18_000;
+    const timeoutMs = Math.min(waCfg?.geminiTimeoutMs ?? 12_000, 12_000);
     const maxTokens = waCfg?.geminiMaxTokens ?? 1400;
 
     let replyText = '';
@@ -427,10 +486,11 @@ export class StorefrontService {
         content: t.text.slice(0, 1000),
       }));
 
+      const verifiedName = sanitizeCustomerDisplayName(conv.onboarding.customerName) ?? sanitizeCustomerDisplayName(customerName);
       const stateSummary = JSON.stringify({
         authenticated: Boolean(customerId),
         pricesUnlocked,
-        customerName: conv.onboarding.customerName || customerName || undefined,
+        customerName: verifiedName,
         businessName: conv.onboarding.businessName || undefined,
         businessLocation: conv.onboarding.businessLocation || undefined,
         businessActivity: conv.onboarding.businessActivity || undefined,
@@ -466,7 +526,7 @@ export class StorefrontService {
           maxTokens,
           temperature: 0.25,
           tools: activeTools,
-          maxToolRounds: 5,
+          maxToolRounds: 3,
           executeTool: async (name, args) => {
             const res = await this.tools.executeTool(name, args, ctx);
             if (res.errorCode === 'AUTH_REQUIRED') authRequired = true;
@@ -529,7 +589,7 @@ export class StorefrontService {
     conv.turns.push(userTurn, assistantTurn);
     await this.saveConversation(conv);
 
-    return {
+    const response = {
       conversationId: conv.id,
       guestSessionId,
       language: lang,
@@ -541,6 +601,10 @@ export class StorefrontService {
       orderSummary: ctx.latestOrderSummary ?? null,
       createdOrder: ctx.createdOrder ?? null,
     };
+    if (clientMessageId) {
+      await this.cache.set(idemCacheKey(ownerKey, clientMessageId), response, IDEM_TTL_SECONDS);
+    }
+    return response;
   }
 
   async getProductDetail(
@@ -708,15 +772,70 @@ export class StorefrontService {
     return res;
   }
 
+  private async handleNewCustomerPhoneCheck(
+    conv: StorefrontConversationState,
+    lang: Lang,
+    normalizedPhone: string,
+  ): Promise<{ replyText: string; pricesUnlocked: boolean; choices?: StorefrontChoice[] }> {
+    const existingCustomer =
+      normalizedPhone && typeof this.prisma?.customer?.findFirst === 'function'
+        ? await this.prisma.customer.findFirst({
+            where: { phone: normalizedPhone, deletedAt: null },
+            select: { id: true, fullName: true },
+          })
+        : null;
+
+    if (existingCustomer) {
+      // Existing customer detected: pause new registration and initiate WhatsApp OTP
+      // without disclosing whether the phone belongs to an existing customer.
+      if (this.whatsAppOtp) {
+        await this.whatsAppOtp.issueAndSendOtp({
+          ownerKey: conv.ownerKey,
+          conversationId: conv.id,
+          customerId: existingCustomer.id,
+          phone: normalizedPhone,
+        });
+      }
+      const nextState: StorefrontOnboardingState = {
+        ...(conv.onboarding ?? {}),
+        stage: 'awaiting_returning_otp',
+        returningCandidateName: conv.onboarding?.customerName,
+        returningCandidatePhone: normalizedPhone,
+        businessQualified: false,
+      };
+      conv.onboarding = nextState;
+      return {
+        replyText: buildStepPrompt('awaiting_returning_otp', lang, nextState),
+        pricesUnlocked: false,
+        choices: buildStepChoices('awaiting_returning_otp', lang),
+      };
+    }
+
+    const nextState: StorefrontOnboardingState = {
+      ...(conv.onboarding ?? {}),
+      customerPhone: normalizedPhone,
+      phoneVerified: false,
+      businessQualified: false,
+      stage: 'awaiting_customer_type',
+    };
+    nextState.stage = nextMissingOnboardingStage(nextState);
+    conv.onboarding = nextState;
+    return {
+      replyText: buildStepPrompt(nextState.stage, lang, nextState),
+      pricesUnlocked: false,
+      choices: buildStepChoices(nextState.stage, lang),
+    };
+  }
+
   private async handleReturningCustomerLookup(
     conv: StorefrontConversationState,
     lang: Lang,
     lookup: { name: string; normalizedPhone: string },
   ): Promise<{ replyText: string; pricesUnlocked: boolean; choices?: StorefrontChoice[] }> {
     const attemptKey = `storefront:id-attempt:${conv.ownerKey}`;
-    const attempts = (await this.cache.get<number>(attemptKey)) ?? 0;
+    const attempts = await this.cache.increment(attemptKey, 15 * 60);
 
-    if (attempts >= 5) {
+    if (attempts > 5) {
       const nextState: StorefrontOnboardingState = {
         ...(conv.onboarding ?? {}),
         stage: 'awaiting_returning_retry',
@@ -732,8 +851,6 @@ export class StorefrontService {
         choices: buildStepChoices('awaiting_returning_retry', lang),
       };
     }
-
-    await this.cache.set(attemptKey, attempts + 1, 15 * 60);
 
     const normalizedPhone = normalizeStorefrontPhone(lookup.normalizedPhone);
     const existingCustomer =
@@ -902,6 +1019,8 @@ export class StorefrontService {
     const restoredState: StorefrontOnboardingState = {
       stage: 'onboarding_completed',
       customerName: existingCustomer.fullName.trim(),
+      customerPhone: verification.normalizedPhone,
+      phoneVerified: true,
       businessName: existingCustomer.businessName?.trim() || undefined,
       businessLocation: existingCustomer.city?.trim() || undefined,
       businessActivity: notesBusinessActivity,
@@ -998,6 +1117,25 @@ export class StorefrontService {
             ? 'هذه المنتجات المتوفرة حالياً (سجّل بيانات نشاطك التجاري لمعرفة الأسعار):'
             : 'Here are currently available products (complete your business information to view product prices):',
         cards: found,
+      };
+    }
+
+    if (message.trim()) {
+      const status = typeof searchRes.availabilityStatus === 'string' ? searchRes.availabilityStatus : 'NOT_FOUND';
+      return {
+        replyText:
+          status === 'OUT_OF_STOCK'
+            ? isAr
+              ? 'المنتج الذي تبحث عنه نفد من المخزون حالياً. هل تود تحديد نوع أو مواصفات بديلة لأبحث لك عنها؟'
+              : 'The product you asked for is currently out of stock. Would you like to specify a type or alternative for me to search?'
+            : status === 'UNPUBLISHED'
+              ? isAr
+                ? 'المنتج المطلوب غير متاح للعرض في المتجر العام حالياً. هل تبحث عن صنف أو مواصفات محددة أخرى؟'
+                : 'The requested product is not currently published in the public storefront. Are you looking for another specific item or specification?'
+              : isAr
+                ? 'لم أجد منتجات مطابقة لطلبك حالياً. ممكن توضح لي اسم المنتج أو المواصفات المطلوبة لأتأكد لك؟'
+                : 'I could not find matching products right now. Could you clarify the product name or specifications you need?',
+        cards: [],
       };
     }
 

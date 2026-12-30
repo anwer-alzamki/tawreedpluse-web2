@@ -46,6 +46,9 @@ jest.mock("@/services/whatsapp.service", () => ({
     markRead: jest.fn(),
     generateAiDraft: jest.fn(),
     getSandboxStatus: jest.fn(),
+    getControls: jest.fn(),
+    updateControls: jest.fn(),
+    sendManualMessage: jest.fn(),
   },
 }));
 
@@ -362,5 +365,127 @@ describe("WhatsApp Inbox helpers & views", () => {
     expect(ar.whatsappInbox.generatingAiDraft).toContain("جارٍ");
     expect(ar.whatsappInbox.aiDraftBadge).toContain("تتطلب مراجعة بشرية");
     expect(ar.whatsappInbox.aiDraftError).toContain("تعذر");
+    expect(en.whatsappInbox.messageStatus.DELIVERED).toBe("Delivered");
+    expect(ar.whatsappInbox.messageStatus.DELIVERED).toBe("تم التسليم");
+    expect(en.whatsappInbox.sendConfirmTitle).toContain("Confirm");
+    expect(ar.whatsappInbox.autoReplyConfirmTitle).toContain("تأكيد");
+  });
+
+  it("renders active composer and independent outbound controls when effectiveManualSendEnabled is true and user has whatsapp:send + settings:update", () => {
+    useAuthStore.setState({
+      user: {
+        ...SUPPORT_ADMIN,
+        permissions: ["whatsapp:view", "whatsapp:send", "customers:view", "orders:view", "settings:update"],
+      },
+    });
+    const convPage: Paginated<WhatsAppConversationSummary> = {
+      data: [CONV_1],
+      meta: { page: 1, limit: 20, total: 1, totalPages: 1 },
+    };
+    const msgPage: Paginated<WhatsAppMessageItem> = {
+      data: MESSAGES,
+      meta: { page: 1, limit: 30, total: 2, totalPages: 1 },
+    };
+    const html = renderWithQueryClient(<WhatsAppInboxView />, (qc) => {
+      qc.setQueryData(["whatsapp", "controls"], {
+        manualSendEnabled: true,
+        autoReplyEnabled: false,
+        effectiveManualSendEnabled: true,
+        effectiveAutoReplyEnabled: false,
+        outboundConfigured: true,
+        approvedTemplates: ["hello_world"],
+        envFlags: {
+          whatsappEnabled: true,
+          autoReplyEnabled: false,
+          sandboxMode: false,
+        },
+      });
+      qc.setQueryData(["whatsapp", "conversations", { page: 1, limit: 20 }], convPage);
+      qc.setQueryData(["whatsapp", "conversation", CONV_1.id], CONV_1_DETAIL);
+      qc.setQueryData(["whatsapp", "conversation", CONV_1.id, "messages", 1], msgPage);
+    });
+
+    expect(html).toContain("Outbound enabled");
+    expect(html).toContain("Manual Inbox Sending");
+    expect(html).toContain("Gemini Automatic Replies");
+    expect(html).not.toContain("Sending is not enabled yet");
+    expect(html).not.toContain("requires the whatsapp:send permission");
+  });
+
+  it("keeps Send disabled and shows view-only notice when user has whatsapp:view without whatsapp:send", () => {
+    useAuthStore.setState({
+      user: SUPPORT_ADMIN,
+    });
+    const convPage: Paginated<WhatsAppConversationSummary> = {
+      data: [CONV_1],
+      meta: { page: 1, limit: 20, total: 1, totalPages: 1 },
+    };
+    const msgPage: Paginated<WhatsAppMessageItem> = {
+      data: MESSAGES,
+      meta: { page: 1, limit: 30, total: 2, totalPages: 1 },
+    };
+    const html = renderWithQueryClient(<WhatsAppInboxView />, (qc) => {
+      qc.setQueryData(["whatsapp", "controls"], {
+        manualSendEnabled: true,
+        autoReplyEnabled: false,
+        effectiveManualSendEnabled: true,
+        effectiveAutoReplyEnabled: false,
+        outboundConfigured: true,
+        approvedTemplates: ["hello_world"],
+        envFlags: {
+          whatsappEnabled: true,
+          autoReplyEnabled: false,
+          sandboxMode: false,
+        },
+      });
+      qc.setQueryData(["whatsapp", "conversations", { page: 1, limit: 20 }], convPage);
+      qc.setQueryData(["whatsapp", "conversation", CONV_1.id], CONV_1_DETAIL);
+      qc.setQueryData(["whatsapp", "conversation", CONV_1.id, "messages", 1], msgPage);
+    });
+
+    expect(html).toContain("Manual sending requires the whatsapp:send permission");
+    expect(html).toContain('aria-disabled="true"');
+  });
+
+  it("calls updateControls and sendManualMessage with idempotency key and confirmation flags", async () => {
+    const { api } = await import("@/lib/api-client");
+    const { whatsappInboxService: realService } = jest.requireActual<typeof import("@/services/whatsapp.service")>(
+      "@/services/whatsapp.service",
+    );
+    const patchSpy = jest.spyOn(api, "patch").mockResolvedValueOnce({
+      manualSendEnabled: true,
+      autoReplyEnabled: true,
+      effectiveManualSendEnabled: true,
+      effectiveAutoReplyEnabled: true,
+    });
+    const postSpy = jest.spyOn(api, "post").mockResolvedValueOnce({
+      messageId: "msg-out-1",
+      externalMessageId: "wamid.out.1",
+      status: "SENT",
+      errorCode: null,
+      errorMessage: null,
+      mode: "MANUAL",
+    });
+
+    await realService.updateControls({ autoReplyEnabled: true, confirmAutoReply: true });
+    expect(patchSpy).toHaveBeenCalledWith("/admin/whatsapp/controls", {
+      autoReplyEnabled: true,
+      confirmAutoReply: true,
+    });
+
+    const sent = await realService.sendManualMessage(CONV_1.id, {
+      text: "حياك الله، تم تأكيد السعر.",
+      clientMessageId: "cid-12345678",
+      confirmed: true,
+    });
+    expect(postSpy).toHaveBeenCalledWith(`/admin/whatsapp/conversations/${CONV_1.id}/send`, {
+      text: "حياك الله، تم تأكيد السعر.",
+      clientMessageId: "cid-12345678",
+      confirmed: true,
+    });
+    expect(sent.status).toBe("SENT");
+
+    patchSpy.mockRestore();
+    postSpy.mockRestore();
   });
 });

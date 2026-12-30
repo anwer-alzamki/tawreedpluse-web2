@@ -22,11 +22,17 @@ import type { Lang } from '../../common/decorators';
 import { QueueService } from '../../common/queue/queue.service';
 import { money } from '../../common/utils/money';
 import { pageArgs, paginated } from '../../common/utils/pagination';
+import type { AdminPrincipal } from '../../common/types/principal';
 import type { AppConfig, WhatsAppConfig } from '../../config/configuration';
 import { PrismaService } from '../../database/prisma.service';
 import { DeliveryService } from '../delivery/delivery.service';
 import { PaymentMethodsService } from '../payment-methods/payment-methods.service';
-import { WhatsAppConversationQueryDto, WhatsAppMessageQueryDto } from './dto/whatsapp-inbox.dto';
+import {
+  WhatsAppControlsUpdateDto,
+  WhatsAppConversationQueryDto,
+  WhatsAppManualSendDto,
+  WhatsAppMessageQueryDto,
+} from './dto/whatsapp-inbox.dto';
 import { GeminiCommerceService, detectMessageLanguage } from './gemini-commerce.service';
 import { InvoicePdfService } from './invoice-pdf.service';
 import { WhatsAppClient } from './whatsapp.client';
@@ -327,7 +333,8 @@ export class WhatsAppService implements OnModuleInit {
         },
       });
 
-      const receiveOnly = !this.canAutoReply();
+      const controls = await this.getStoredControls();
+      const receiveOnly = !(this.canAutoReply() && this.waClient.canSend && controls.autoReplyEnabled);
       this.logger.log(
         JSON.stringify({
           event: 'whatsapp.inbound.received',
@@ -355,14 +362,11 @@ export class WhatsAppService implements OnModuleInit {
 
       await this.waClient.markAsRead(ev.externalMessageId, ev.waId);
 
-      // Per-customer rate limit protection.
+      // Per-customer and per-conversation rate limit + duplicate-loop protection.
       const allowed = await this.checkRateLimit(waCustomer.customerId);
-      if (!allowed) {
-        const msg =
-          lang === 'ar'
-            ? 'وصلت إلى الحد الأقصى للرسائل حالياً. يرجى المحاولة مرة أخرى بعد دقيقة.'
-            : 'You have reached the message rate limit. Please try again in a minute.';
-        await this.sendAndLogText(conversation.id, ev.waId, msg);
+      const convAllowed = await this.checkConversationLoopGuard(conversation.id, ev.textBody);
+      if (!allowed || !convAllowed) {
+        await this.handleRateLimitTriggered(conversation.id, ev.waId, lang, ev.timestampIso);
         await this.markEventProcessed(eventId);
         return {};
       }
@@ -449,6 +453,22 @@ export class WhatsAppService implements OnModuleInit {
         inlineImage,
         lang,
       });
+
+      if (reply.needsHumanReview) {
+        await this.prisma.whatsAppConversation.update({
+          where: { id: conversation.id },
+          data: { status: WhatsAppConversationStatus.ESCALATED },
+        });
+        this.logger.log(
+          JSON.stringify({
+            event: 'whatsapp.auto_reply.escalated',
+            conversationId: conversation.id,
+            reason: reply.escalationReason ?? 'needs_human_review',
+          }),
+        );
+        await this.markEventProcessed(eventId);
+        return {};
+      }
 
       // Send up to N product image cards first.
       for (const card of reply.productCards.slice(0, this.settings.maxProductCards)) {
@@ -1163,6 +1183,394 @@ export class WhatsAppService implements OnModuleInit {
       hasAppSecret: Boolean(s.appSecret),
       hasVerifyToken: Boolean(s.verifyToken),
     };
+  }
+
+  private async checkConversationLoopGuard(conversationId: string, textBody: string): Promise<boolean> {
+    const minBucket = Math.floor(Date.now() / 60_000);
+    const convCount = await this.cache.increment(`wa:conv-rl:${conversationId}:${minBucket}`, 60);
+    const maxPerMinute = Math.max(10, this.settings.rateLimitPerMinute || 10);
+    if (convCount > maxPerMinute) return false;
+
+    const clean = textBody.trim().toLowerCase();
+    if (clean.length >= 2) {
+      const hash = createHash('sha256').update(clean).digest('hex').slice(0, 16);
+      const dupCount = await this.cache.increment(`wa:conv-loop:${conversationId}:${hash}`, 15);
+      if (dupCount > 2) return false;
+    }
+    return true;
+  }
+
+  private async getStoredControls(): Promise<{
+    manualSendEnabled: boolean;
+    autoReplyEnabled: boolean;
+    updatedByUserId: string | null;
+    updatedByName: string | null;
+    updatedAt: string | null;
+  }> {
+    try {
+      const row = await this.prisma.appSetting?.findUnique?.({ where: { key: 'WHATSAPP_CONTROLS' } });
+      const val = (row?.value as Record<string, unknown> | undefined) ?? {};
+      return {
+        manualSendEnabled: val.manualSendEnabled === true,
+        autoReplyEnabled: val.autoReplyEnabled === true,
+        updatedByUserId: typeof val.updatedByUserId === 'string' ? val.updatedByUserId : null,
+        updatedByName: typeof val.updatedByName === 'string' ? val.updatedByName : null,
+        updatedAt: typeof val.updatedAt === 'string' ? val.updatedAt : row?.updatedAt?.toISOString() ?? null,
+      };
+    } catch {
+      return {
+        manualSendEnabled: false,
+        autoReplyEnabled: false,
+        updatedByUserId: null,
+        updatedByName: null,
+        updatedAt: null,
+      };
+    }
+  }
+
+  private getApprovedTemplateNames(): string[] {
+    const s = this.settings;
+    const fromEnv = (process.env.WHATSAPP_APPROVED_TEMPLATES ?? '')
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const list = new Set<string>(fromEnv);
+    if (s.otpTemplateName) list.add(s.otpTemplateName);
+    if (s.sandboxMode) list.add('hello_world');
+    return Array.from(list);
+  }
+
+  async getControls() {
+    const stored = await this.getStoredControls();
+    const s = this.settings;
+    return {
+      manualSendEnabled: stored.manualSendEnabled,
+      autoReplyEnabled: stored.autoReplyEnabled,
+      effectiveManualSendEnabled: this.waClient.canSend && stored.manualSendEnabled,
+      effectiveAutoReplyEnabled: this.canAutoReply() && this.waClient.canSend && stored.autoReplyEnabled,
+      outboundConfigured: Boolean(s.accessToken && s.phoneNumberId && s.apiVersion),
+      approvedTemplates: this.getApprovedTemplateNames(),
+      envFlags: {
+        whatsappEnabled: Boolean(s.enabled),
+        autoReplyEnabled: Boolean(s.autoReplyEnabled),
+        sandboxMode: Boolean(s.sandboxMode),
+      },
+      updatedByUserId: stored.updatedByUserId,
+      updatedByName: stored.updatedByName,
+      updatedAt: stored.updatedAt,
+    };
+  }
+
+  async updateControls(dto: WhatsAppControlsUpdateDto, actor: AdminPrincipal) {
+    const before = await this.getStoredControls();
+    const nextManual = dto.manualSendEnabled ?? before.manualSendEnabled;
+    const nextAuto = dto.autoReplyEnabled ?? before.autoReplyEnabled;
+
+    if (dto.autoReplyEnabled === true && !before.autoReplyEnabled && dto.confirmAutoReply !== true) {
+      throw new BadRequestException(
+        'Explicit administrator confirmation (confirmAutoReply: true) is required to enable Gemini automatic replies',
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const nextValue = {
+      manualSendEnabled: nextManual,
+      autoReplyEnabled: nextAuto,
+      updatedByUserId: actor.id,
+      updatedByName: actor.fullName,
+      updatedAt: nowIso,
+    };
+
+    await this.prisma.appSetting.upsert({
+      where: { key: 'WHATSAPP_CONTROLS' },
+      create: {
+        key: 'WHATSAPP_CONTROLS',
+        value: nextValue as Prisma.InputJsonValue,
+        isPublic: false,
+        description: 'Independent runtime toggles for manual WhatsApp sending and Gemini automatic replies',
+      },
+      update: {
+        value: nextValue as Prisma.InputJsonValue,
+        isPublic: false,
+      },
+    });
+
+    await this.prisma.auditLog.create({
+      data: {
+        userId: actor.id,
+        action: 'whatsapp.controls.updated',
+        entityType: 'AppSetting',
+        entityId: 'WHATSAPP_CONTROLS',
+        oldValues: {
+          manualSendEnabled: before.manualSendEnabled,
+          autoReplyEnabled: before.autoReplyEnabled,
+        } as Prisma.InputJsonValue,
+        newValues: {
+          manualSendEnabled: nextManual,
+          autoReplyEnabled: nextAuto,
+          updatedByName: actor.fullName,
+          updatedAt: nowIso,
+        } as Prisma.InputJsonValue,
+      },
+    });
+
+    this.logger.log(
+      JSON.stringify({
+        event: 'whatsapp.controls.updated',
+        actorUserId: actor.id,
+        manualSendEnabled: nextManual,
+        autoReplyEnabled: nextAuto,
+        updatedAt: nowIso,
+      }),
+    );
+
+    return this.getControls();
+  }
+
+  private async handleRateLimitTriggered(
+    conversationId: string,
+    waId: string,
+    lang: Lang,
+    eventTimestampIso?: string,
+  ): Promise<void> {
+    const WINDOW_MS = 24 * 60 * 60 * 1000;
+    const eventTimeMs = eventTimestampIso ? Date.parse(eventTimestampIso) : Date.now();
+    const within24h = Number.isFinite(eventTimeMs) && Date.now() - eventTimeMs <= WINDOW_MS;
+
+    if (!within24h) {
+      await this.prisma.whatsAppConversation.update({
+        where: { id: conversationId },
+        data: { status: WhatsAppConversationStatus.ESCALATED },
+      });
+      this.logger.warn(
+        JSON.stringify({
+          event: 'whatsapp.rate_limit.escalated_outside_window',
+          conversationId,
+        }),
+      );
+      return;
+    }
+
+    const noticeKey = `wa:rl-notice:sent:${conversationId}`;
+    let shouldSendNotice = false;
+    await this.cache.atomicUpdate<{ sentAt: string }>(noticeKey, 180, (current) => {
+      if (current) {
+        return { next: current };
+      }
+      shouldSendNotice = true;
+      return { next: { sentAt: new Date().toISOString() }, ttlSeconds: 180 };
+    });
+
+    if (!shouldSendNotice) {
+      await this.prisma.whatsAppConversation.update({
+        where: { id: conversationId },
+        data: { status: WhatsAppConversationStatus.ESCALATED },
+      });
+      this.logger.warn(
+        JSON.stringify({
+          event: 'whatsapp.rate_limit.escalated_suppressed_duplicate_notice',
+          conversationId,
+        }),
+      );
+      return;
+    }
+
+    const msg =
+      lang === 'ar'
+        ? 'وصلت إلى الحد الأقصى للرسائل حالياً. يرجى المحاولة مرة أخرى بعد دقيقة.'
+        : 'You have reached the message rate limit. Please try again in a minute.';
+    await this.sendAndLogText(conversationId, waId, msg);
+  }
+
+  async sendManualMessage(conversationId: string, dto: WhatsAppManualSendDto, actor: AdminPrincipal) {
+    if (dto.confirmed !== true) {
+      throw new BadRequestException('Explicit administrator confirmation is required before sending');
+    }
+
+    const controls = await this.getControls();
+    if (!controls.manualSendEnabled) {
+      throw new ForbiddenException('Manual WhatsApp sending is disabled in Admin Controls');
+    }
+    if (!this.waClient.canSend) {
+      throw new BadRequestException('WhatsApp Cloud API outbound is disabled or unconfigured');
+    }
+
+    const conv = await this.prisma.whatsAppConversation.findFirst({
+      where: { id: conversationId, waCustomer: { customer: { deletedAt: null } } },
+      select: {
+        id: true,
+        waCustomer: { select: { waId: true } },
+      },
+    });
+    if (!conv) {
+      throw new NotFoundException('Conversation not found');
+    }
+
+    const latestInbound = await this.prisma.whatsAppMessage.findFirst({
+      where: { conversationId: conv.id, direction: WhatsAppMessageDirection.INBOUND },
+      orderBy: { createdAt: 'desc' },
+      select: { createdAt: true },
+    });
+
+    const WINDOW_MS = 24 * 60 * 60 * 1000;
+    const windowActive = Boolean(latestInbound && Date.now() - latestInbound.createdAt.getTime() <= WINDOW_MS);
+    const templateName = dto.templateName?.trim();
+    const text = dto.text?.trim();
+
+    if (!templateName && !text) {
+      throw new BadRequestException('Message text or an approved templateName is required');
+    }
+
+    if (templateName) {
+      const approved = this.getApprovedTemplateNames();
+      if (!approved.includes(templateName)) {
+        throw new BadRequestException(`Template "${templateName}" is not in the approved WhatsApp template allowlist`);
+      }
+    } else if (!windowActive) {
+      throw new BadRequestException(
+        'MESSAGING_WINDOW_EXPIRED: More than 24 hours have elapsed since the last customer message; an approved WhatsApp template is required.',
+      );
+    }
+
+    type ManualSendIdemRecord = {
+      state: 'PROCESSING' | 'SENT' | 'FAILED' | 'AMBIGUOUS';
+      messageId: string | null;
+      externalMessageId: string | null;
+      status: WhatsAppMessageStatus;
+      errorCode: string | null;
+      errorMessage: string | null;
+      mode: 'MANUAL';
+      claimedAt: string;
+    };
+
+    const idemKey = `wa:manual-send:idem:${conversationId}:${dto.clientMessageId.trim()}`;
+    let claimed = false;
+    let existingRecord: ManualSendIdemRecord | undefined;
+
+    await this.cache.atomicUpdate<ManualSendIdemRecord>(idemKey, 600, (current) => {
+      if (current) {
+        existingRecord = current;
+        return { next: current };
+      }
+      claimed = true;
+      return {
+        next: {
+          state: 'PROCESSING',
+          messageId: null,
+          externalMessageId: null,
+          status: WhatsAppMessageStatus.QUEUED,
+          errorCode: null,
+          errorMessage: null,
+          mode: 'MANUAL',
+          claimedAt: new Date().toISOString(),
+        },
+        ttlSeconds: 600,
+      };
+    });
+
+    if (!claimed && existingRecord) {
+      if (existingRecord.state === 'PROCESSING') {
+        return {
+          messageId: existingRecord.messageId,
+          externalMessageId: null,
+          status: WhatsAppMessageStatus.QUEUED,
+          errorCode: 'IN_PROGRESS',
+          errorMessage: 'Message send is already in progress for this clientMessageId',
+          mode: 'MANUAL' as const,
+          processing: true,
+        };
+      }
+      return {
+        messageId: existingRecord.messageId,
+        externalMessageId: existingRecord.externalMessageId,
+        status: existingRecord.status,
+        errorCode: existingRecord.errorCode,
+        errorMessage: existingRecord.errorMessage,
+        mode: 'MANUAL' as const,
+      };
+    }
+
+    try {
+      let sendRes: { externalMessageId: string | null; status: 'SENT' | 'FAILED'; errorCode?: string; errorMessage?: string };
+      let recordedText: string | undefined = text;
+      const msgType: WhatsAppMessageType = WhatsAppMessageType.TEXT;
+
+      if (templateName) {
+        recordedText = `[Template: ${templateName}]`;
+        sendRes = await this.waClient.sendTemplate(
+          conv.waCustomer.waId,
+          templateName,
+          dto.templateLanguage?.trim() || 'ar',
+        );
+      } else {
+        sendRes = await this.waClient.sendText(conv.waCustomer.waId, text!);
+      }
+
+      const isAmbiguous = sendRes.errorCode === 'AMBIGUOUS_TIMEOUT';
+      const msgStatus = sendRes.status === 'SENT' ? WhatsAppMessageStatus.SENT : WhatsAppMessageStatus.FAILED;
+      const saved = await this.waCustomers.recordOutboundMessage({
+        conversationId: conv.id,
+        externalMessageId: sendRes.externalMessageId,
+        type: msgType,
+        status: msgStatus,
+        textBody: recordedText,
+        errorCode: sendRes.errorCode,
+        errorMessage: sendRes.errorMessage,
+        payload: {
+          mode: 'MANUAL',
+          clientMessageId: dto.clientMessageId.trim(),
+          sentByUserId: actor.id,
+          ...(templateName ? { templateName } : {}),
+          ...(isAmbiguous ? { ambiguousDelivery: true } : {}),
+        },
+      });
+
+      const finalState: ManualSendIdemRecord['state'] = isAmbiguous
+        ? 'AMBIGUOUS'
+        : msgStatus === WhatsAppMessageStatus.SENT
+          ? 'SENT'
+          : 'FAILED';
+      const finalTtl = isAmbiguous ? 86_400 : 600;
+
+      await this.cache.atomicUpdate<ManualSendIdemRecord>(idemKey, finalTtl, () => ({
+        next: {
+          state: finalState,
+          messageId: saved.id,
+          externalMessageId: sendRes.externalMessageId,
+          status: msgStatus,
+          errorCode: sendRes.errorCode ?? null,
+          errorMessage: sendRes.errorMessage ?? null,
+          mode: 'MANUAL',
+          claimedAt: new Date().toISOString(),
+        },
+        ttlSeconds: finalTtl,
+      }));
+
+      return {
+        messageId: saved.id,
+        externalMessageId: sendRes.externalMessageId,
+        status: msgStatus,
+        errorCode: sendRes.errorCode ?? null,
+        errorMessage: sendRes.errorMessage ?? null,
+        mode: 'MANUAL' as const,
+      };
+    } catch (err) {
+      // Never release an in-flight claim after calling Meta: mark AMBIGUOUS for 24h to prevent duplicate sends.
+      await this.cache.atomicUpdate<ManualSendIdemRecord>(idemKey, 86_400, () => ({
+        next: {
+          state: 'AMBIGUOUS',
+          messageId: null,
+          externalMessageId: null,
+          status: WhatsAppMessageStatus.FAILED,
+          errorCode: 'AMBIGUOUS_ERROR',
+          errorMessage: (err as Error).message.slice(0, 300),
+          mode: 'MANUAL',
+          claimedAt: new Date().toISOString(),
+        },
+        ttlSeconds: 86_400,
+      })).catch(() => undefined);
+      throw err;
+    }
   }
 }
 

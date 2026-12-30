@@ -26,6 +26,13 @@ export class StorefrontChatDto {
   @IsOptional()
   @IsIn(['ar', 'en'])
   language?: 'ar' | 'en';
+
+  @ApiPropertyOptional({ description: 'Client-generated idempotency key for safe retries' })
+  @IsOptional()
+  @IsString()
+  @MinLength(8)
+  @MaxLength(64)
+  clientMessageId?: string;
 }
 
 export class StorefrontCartAddDto {

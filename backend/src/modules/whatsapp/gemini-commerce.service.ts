@@ -25,6 +25,8 @@ export interface GeminiCommerceReply {
   draftCheckout: WhatsAppDraftCheckout;
   createdOrderId?: string;
   usedFallback: boolean;
+  needsHumanReview?: boolean;
+  escalationReason?: string;
 }
 
 const CONFIRMATION_INTENT_RE =
@@ -82,6 +84,8 @@ STRICT COMMERCIAL RULES:
    - Only call \`confirm_order\` with \`confirmed: true\` after the customer explicitly confirms the final summary.
 6. Never claim an order is placed unless \`confirm_order\` returned \`ok: true\` with a real \`orderNumber\`.
 7. If an image was sent by the customer, inspect what product they are asking about and call \`search_products\` to find matching items in our catalog.
+8. When a customer asks for multiple product types in one message (e.g., "أقلام ودفاتر" or "pens and notebooks"), search each requested item separately via \`search_products\` before answering availability. Never claim a product is unavailable from one narrow search.
+9. Always prioritize the customer's explicit current request. Use their registered business name or activity ONLY as supplementary context when relevant—NEVER suggest unrelated categories (such as groceries, food, or cleaning supplies) merely because their registered business is a grocery store. If no relevant products are found, state availability accurately and ask one brief clarifying question; suggest alternatives ONLY when they actually appeared in \`search_products\` results.
 
 OUTPUT FORMAT:
 Return a valid JSON object ONLY (no markdown fences) with this exact shape:
@@ -364,6 +368,7 @@ export class GeminiCommerceService {
         draftCheckout: ctx.draftCheckout,
         createdOrderId: ctx.createdOrderId,
         usedFallback: false,
+        ...(parsed.needsHumanReview ? { needsHumanReview: true, escalationReason: 'ai_requested_human_review' } : {}),
       };
     } catch (err) {
       this.logger.warn(`Gemini commerce failed (${(err as Error).message}); using deterministic catalog fallback.`);
@@ -395,7 +400,8 @@ export class GeminiCommerceService {
       }
     }
 
-    // Even when search has no query match, still show featured/popular real products if available.
+    // Even when search has no query match, still show featured/popular real products if available for draft review,
+    // but flag needsHumanReview so auto-reply escalates instead of sending a speculative message.
     const popular = await this.productsPublic.list({ page: 1, limit: maxCards, inStock: true, sort: 'best_selling' } as never, ctx.lang);
     return {
       replyText: isAr
@@ -407,6 +413,8 @@ export class GeminiCommerceService {
       quickAction: 'NONE',
       draftCheckout: ctx.draftCheckout,
       usedFallback: true,
+      needsHumanReview: true,
+      escalationReason: 'fallback_no_catalog_match',
     };
   }
 }
@@ -415,6 +423,7 @@ function parseCommerceOutput(raw: string): {
   replyText: string;
   productIdsToShow: string[];
   quickAction: CommerceQuickAction;
+  needsHumanReview: boolean;
 } {
   const stripped = raw
     .trim()
@@ -426,6 +435,7 @@ function parseCommerceOutput(raw: string): {
       replyText?: unknown;
       productIdsToShow?: unknown;
       quickAction?: unknown;
+      needsHumanReview?: unknown;
     };
     const replyText = typeof obj.replyText === 'string' && obj.replyText.trim() ? obj.replyText.trim() : stripped;
     const productIdsToShow = Array.isArray(obj.productIdsToShow)
@@ -435,9 +445,9 @@ function parseCommerceOutput(raw: string): {
       obj.quickAction === 'CONFIRM_ORDER' || obj.quickAction === 'SELECT_DELIVERY' || obj.quickAction === 'SELECT_PAYMENT'
         ? obj.quickAction
         : 'NONE';
-    return { replyText, productIdsToShow, quickAction: qa };
+    return { replyText, productIdsToShow, quickAction: qa, needsHumanReview: obj.needsHumanReview === true };
   } catch {
-    return { replyText: stripped || '...', productIdsToShow: [], quickAction: 'NONE' };
+    return { replyText: stripped || '...', productIdsToShow: [], quickAction: 'NONE', needsHumanReview: false };
   }
 }
 

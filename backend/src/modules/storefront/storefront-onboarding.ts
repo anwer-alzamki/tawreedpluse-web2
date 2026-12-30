@@ -3,6 +3,8 @@ import { normalizeStorefrontPhone, toAsciiDigits } from './storefront-phone';
 
 export type OnboardingStage =
   | 'awaiting_customer_name'
+  | 'awaiting_customer_phone'
+  | 'awaiting_customer_type'
   | 'awaiting_returning_name'
   | 'awaiting_returning_phone'
   | 'awaiting_returning_otp'
@@ -19,6 +21,8 @@ export type PurchasingType = 'wholesale' | 'retail' | 'personal';
 export interface StorefrontOnboardingState {
   stage: OnboardingStage;
   customerName?: string;
+  customerPhone?: string;
+  phoneVerified?: boolean;
   returningCandidateName?: string;
   returningCandidatePhone?: string;
   businessName?: string;
@@ -42,6 +46,7 @@ export interface OnboardingStepResult {
   replyText?: string;
   choices?: StorefrontChoice[];
   lookupReturningCustomer?: { name: string; normalizedPhone: string };
+  checkNewCustomerPhone?: { normalizedPhone: string };
   verifyReturningOtp?: { otpCode: string };
   resendReturningOtp?: boolean;
   shouldStartDiscovery?: boolean;
@@ -51,6 +56,16 @@ export interface OnboardingStepResult {
 export function buildStepChoices(stage: OnboardingStage, lang: Lang): StorefrontChoice[] | undefined {
   const isAr = lang === 'ar';
   switch (stage) {
+    case 'awaiting_customer_type':
+      return isAr
+        ? [
+            { label: 'نشاط تجاري', value: 'نشاط تجاري' },
+            { label: 'استخدام شخصي', value: 'استخدام شخصي' },
+          ]
+        : [
+            { label: 'Business', value: 'Business' },
+            { label: 'Personal use', value: 'Personal use' },
+          ];
     case 'awaiting_returning_otp':
       return isAr
         ? [
@@ -108,11 +123,13 @@ export function computeBusinessQualified(state: Partial<StorefrontOnboardingStat
 
 export function buildInitialOnboardingState(profile?: {
   fullName?: string | null;
+  phone?: string | null;
   businessName?: string | null;
   city?: string | null;
   isWholesaleBuyer?: boolean | null;
 }): StorefrontOnboardingState {
   const customerName = profile?.fullName?.trim() || undefined;
+  const customerPhone = profile?.phone?.trim() ? normalizeStorefrontPhone(profile.phone) ?? undefined : undefined;
   const businessName = profile?.businessName?.trim() || undefined;
   const businessLocation = profile?.city?.trim() || undefined;
   const customerType: 'business' | 'individual' | undefined =
@@ -131,6 +148,8 @@ export function buildInitialOnboardingState(profile?: {
   const base: StorefrontOnboardingState = {
     stage: 'awaiting_customer_name',
     customerName,
+    customerPhone,
+    phoneVerified: Boolean(customerPhone),
     businessName,
     businessLocation,
     customerType,
@@ -147,6 +166,8 @@ export function buildInitialOnboardingState(profile?: {
 
 export function nextMissingOnboardingStage(state: StorefrontOnboardingState): OnboardingStage {
   if (!state.customerName?.trim()) return 'awaiting_customer_name';
+  if (!state.customerPhone?.trim()) return 'awaiting_customer_phone';
+  if (!state.customerType) return 'awaiting_customer_type';
 
   if (state.customerType === 'individual') {
     if (!state.businessLocation?.trim() && state.stage !== 'awaiting_offers_permission' && state.stage !== 'onboarding_completed') {
@@ -159,10 +180,10 @@ export function nextMissingOnboardingStage(state: StorefrontOnboardingState): On
   }
 
   if (!state.businessName?.trim()) return 'awaiting_business_name';
-  if (!state.businessLocation?.trim() && state.stage !== 'awaiting_business_activity' && state.stage !== 'awaiting_purchasing_type' && state.stage !== 'awaiting_offers_permission' && state.stage !== 'onboarding_completed') {
+  if (!state.businessActivity?.trim()) return 'awaiting_business_activity';
+  if (!state.businessLocation?.trim() && state.stage !== 'awaiting_purchasing_type' && state.stage !== 'awaiting_offers_permission' && state.stage !== 'onboarding_completed') {
     return 'awaiting_business_location';
   }
-  if (!state.businessActivity?.trim()) return 'awaiting_business_activity';
   if (state.purchasingType !== 'wholesale' && state.purchasingType !== 'retail') {
     return 'awaiting_purchasing_type';
   }
@@ -183,6 +204,16 @@ export function buildStepPrompt(stage: OnboardingStage, lang: Lang, state: Store
       return isAr
         ? 'يا مرحبا بك في توريد بلس 🌹\n\nحياك الله ونورتنا! يسعدني أساعدك تحصل على أفضل المنتجات والعروض المناسبة لاحتياجك.\n\nخلينا نتعرف عليك أولاً، ما اسمك الكريم؟'
         : "Welcome to Tawreed Plus! 🌹\n\nI'm glad you're here and would be happy to help you find the best products and offers for your needs.\n\nLet's get to know you first — what is your name?";
+
+    case 'awaiting_customer_phone':
+      return isAr
+        ? `تشرفنا أستاذ ${name ?? ''} 🌹\n\nالرجاء إدخال رقم جوالك مع رمز الدولة (الافتراضي لليمن 967+):`
+        : `Nice to meet you, ${name ?? ''} 🌹\n\nPlease enter your mobile phone number with country code (default for Yemen +967):`;
+
+    case 'awaiting_customer_type':
+      return isAr
+        ? 'هل تشتري لصالح نشاط تجاري أم للاستخدام الشخصي؟'
+        : 'Are you purchasing for a business or for personal use?';
 
     case 'awaiting_returning_name':
       return isAr
@@ -205,14 +236,9 @@ export function buildStepPrompt(stage: OnboardingStage, lang: Lang, state: Store
         : 'We could not find a matching customer record for the details provided.\n\nWould you like to register as a new customer or re-enter your details?';
 
     case 'awaiting_business_name':
-      if (isAr) {
-        return name
-          ? `تشرفنا أستاذ ${name} 🌹 قبل ما أعرض لك الأسعار، خليني أسجل بيانات نشاطك التجاري.\n\nما اسم المحل التجاري أو البقالة أو المؤسسة التي تمثلها؟`
-          : 'حياك الله 🌹 قبل ما أعرض لك الأسعار، خليني أسجل بيانات نشاطك التجاري.\n\nما اسم المحل التجاري أو البقالة أو المؤسسة التي تمثلها؟';
-      }
-      return name
-        ? `Nice to meet you, ${name} 🌹 Before I can unlock product prices, let me record your business details.\n\nWhat is the name of the shop, store, or organization you represent?`
-        : 'Welcome 🌹 Before I can unlock product prices, what is the name of the shop, store, or organization you represent?';
+      return isAr
+        ? 'ما اسم نشاطك التجاري؟\n\nمثلاً: مؤسسة النور، بقالة البركة، مكتبة الأمل، سوبر ماركت الوفاء.'
+        : 'What is your business or shop name?\n\nFor example: Noor Trading, Al Baraka Grocery, Al Amal Bookshop, Al Wafaa Supermarket.';
 
     case 'awaiting_business_location':
       if (state.customerType === 'individual') {
@@ -235,14 +261,9 @@ export function buildStepPrompt(stage: OnboardingStage, lang: Lang, state: Store
         : 'Wonderful.\n\nWhich city or area is your business located in?';
 
     case 'awaiting_business_activity':
-      if (isAr) {
-        return loc
-          ? `تمام، سجلنا موقعكم في ${loc}.\n\nما نوع النشاط التجاري لمحلكم أو مؤسستكم؟ (مثلاً: بقالة، مكتبة، قرطاسية، تجارة عامة)`
-          : 'تمام.\n\nما نوع النشاط التجاري لمحلكم أو مؤسستكم؟ (مثلاً: بقالة، مكتبة، قرطاسية، تجارة عامة)';
-      }
-      return loc
-        ? `Got it, we noted your location in ${loc}.\n\nWhat is your business type or activity? (for example: grocery store, stationery, office supplies, general trading)`
-        : 'Got it.\n\nWhat is your business type or activity?';
+      return isAr
+        ? 'تمام، وما طبيعة المنتجات اللي يوفرها نشاطكم؟'
+        : 'Got it — what kind of products does your business carry?';
 
     case 'awaiting_purchasing_type':
       return isAr
@@ -477,6 +498,58 @@ export function processOnboardingTurn(params: {
       };
     }
 
+    case 'awaiting_customer_phone': {
+      const normalizedPhone = normalizeStorefrontPhone(trimmed, '967');
+      if (!normalizedPhone) {
+        return {
+          nextState: next,
+          handled: true,
+          replyText: isAr
+            ? 'يرجى إدخال رقم جوال صحيح (مع رمز الدولة، أو رقم يمني ليتم اعتماده بـ 967+).'
+            : 'Please enter a valid mobile phone number (with country code, or a local Yemeni number to default to +967).',
+        };
+      }
+      return {
+        nextState: next,
+        handled: true,
+        checkNewCustomerPhone: { normalizedPhone },
+      };
+    }
+
+    case 'awaiting_customer_type': {
+      if (INDIVIDUAL_RE.test(trimmed)) {
+        next.customerType = 'individual';
+        next.purchasingType = 'personal';
+        next.businessName = undefined;
+        next.businessActivity = undefined;
+        next.businessQualified = false;
+        next.stage = nextMissingOnboardingStage(next);
+        return {
+          nextState: next,
+          handled: true,
+          replyText: buildStepPrompt(next.stage, lang, next),
+          profileUpdated: true,
+        };
+      }
+      const BUSINESS_CHOICE_RE =
+        /^(?:نشاط\s*تجاري|تجاري|للتجارة(?:\s*والبيع)?|محل|متجر|مؤسسة|شركة|بقالة|مكتبة|business|commercial|for\s*business|store|shop|company)[!.،؟?\s]*$/i;
+      if (BUSINESS_CHOICE_RE.test(trimmed)) {
+        next.customerType = 'business';
+        next.stage = nextMissingOnboardingStage(next);
+        return {
+          nextState: next,
+          handled: true,
+          replyText: buildStepPrompt(next.stage, lang, next),
+        };
+      }
+      return {
+        nextState: next,
+        handled: true,
+        replyText: buildStepPrompt('awaiting_customer_type', lang, next),
+        choices: buildStepChoices('awaiting_customer_type', lang),
+      };
+    }
+
     case 'awaiting_returning_name': {
       if (NEW_CUST_INTENT_RE.test(trimmed)) {
         next.returningCandidateName = undefined;
@@ -626,6 +699,12 @@ export function processOnboardingTurn(params: {
       }
       next.customerType = 'business';
       next.businessName = extracted;
+      if (!next.businessActivity?.trim()) {
+        const inferred = inferBusinessActivityFromName(extracted, lang);
+        if (inferred) {
+          next.businessActivity = inferred;
+        }
+      }
       next.stage = nextMissingOnboardingStage(next);
       next.businessQualified = computeBusinessQualified(next);
       return {
@@ -791,4 +870,36 @@ export function processOnboardingTurn(params: {
         handled: false,
       };
   }
+}
+
+const BUSINESS_ACTIVITY_RULES: Array<{ re: RegExp; ar: string; en: string }> = [
+  { re: /(?:سوبر\s*ماركت|سوبرماركت|هايبر|supermarket|hypermarket)/i, ar: 'سوبر ماركت', en: 'Supermarket' },
+  { re: /(?:بقالة|بقاله|تموينات|ميني\s*ماركت|grocery|minimarket|mini\s*market)/i, ar: 'بقالة', en: 'Grocery' },
+  {
+    re: /(?:مكتبة|مكتبه|قرطاسية|قرطاسيه|أدوات\s*مكتبية|ادوات\s*مكتبية|bookshop|bookstore|stationery|office\s*supplies)/i,
+    ar: 'مكتبة وقرطاسية',
+    en: 'Stationery / Bookshop',
+  },
+  { re: /(?:صيدلية|صيدليه|pharmacy)/i, ar: 'صيدلية', en: 'Pharmacy' },
+  { re: /(?:مطعم|كافيه|مقهى|بوفيه|restaurant|cafe|coffee)/i, ar: 'مطعم ومقهى', en: 'Restaurant / Cafe' },
+  { re: /(?:مخبز|مخبوزات|أفران|bakery)/i, ar: 'مخبز', en: 'Bakery' },
+  { re: /(?:ملابس|أزياء|ازياء|بوتيك|clothing|fashion|boutique)/i, ar: 'ملابس وأزياء', en: 'Clothing' },
+  { re: /(?:إلكترونيات|الكترونيات|جوالات|هواتف|كمبيوتر|electronics|mobile)/i, ar: 'إلكترونيات', en: 'Electronics' },
+  { re: /(?:تجميل|عطور|cosmetics|beauty|perfume)/i, ar: 'تجميل وعطور', en: 'Cosmetics & Perfumes' },
+  {
+    re: /(?:مؤسسة|مؤسسه|شركة|شركه|تجارة|تجارية|تجاريه|للتجارة|trading|enterprise|company|general\s*trading)/i,
+    ar: 'مؤسسة تجارية / تجارة عامة',
+    en: 'General trading',
+  },
+];
+
+export function inferBusinessActivityFromName(businessName: string, lang: Lang): string | undefined {
+  const clean = businessName.trim();
+  if (!clean) return undefined;
+  for (const rule of BUSINESS_ACTIVITY_RULES) {
+    if (rule.re.test(clean)) {
+      return lang === 'ar' ? rule.ar : rule.en;
+    }
+  }
+  return undefined;
 }
