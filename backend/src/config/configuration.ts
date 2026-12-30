@@ -399,7 +399,10 @@ export default (): AppConfig => {
     },
     whatsapp: {
       enabled: bool(e.WHATSAPP_ENABLED, false),
-      autoReplyEnabled: bool(cleanEnv(e.WHATSAPP_AUTO_REPLY_ENABLED), bool(e.WHATSAPP_ENABLED, false)),
+      autoReplyEnabled: bool(
+        cleanEnv(e.WHATSAPP_AUTO_REPLY_ENABLED) ?? cleanEnv(e.WHATSAPP_AUTOREPLY_ENABLED),
+        bool(e.WHATSAPP_ENABLED, false),
+      ),
       sandboxMode: bool(cleanEnv(e.WHATSAPP_TEST_MODE) || cleanEnv(e.WHATSAPP_SANDBOX_MODE), false),
       testRecipients: parseWaRecipientList(cleanEnv(e.WHATSAPP_TEST_RECIPIENTS)),
       sandboxPhoneNumberIds: [

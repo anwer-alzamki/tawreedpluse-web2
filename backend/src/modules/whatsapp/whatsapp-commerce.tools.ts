@@ -1,4 +1,4 @@
-import { HttpException, Injectable } from '@nestjs/common';
+import { HttpException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DeliveryMethod, PaymentMethod, Prisma, WhatsAppConversationStatus } from '@prisma/client';
 import { createHash } from 'crypto';
@@ -17,6 +17,7 @@ import { OrdersService } from '../orders/orders.service';
 import { computeTotals } from '../orders/order-pricing';
 import { PaymentMethodsService } from '../payment-methods/payment-methods.service';
 import { PRICED, unitPrice } from '../products/pricing';
+import { extractSearchIntents, normalizeSearchText } from '../products/product-search';
 import { ProductsPublicService, VISIBLE } from '../products/products-public.service';
 import { WhatsAppCustomerService } from './whatsapp-customer.service';
 import { WholesaleQualificationService } from './wholesale-qualification.service';
@@ -177,6 +178,8 @@ export const WHATSAPP_READ_ONLY_DRAFT_TOOL_DEFINITIONS: AiToolDefinition[] = WHA
 
 @Injectable()
 export class WhatsAppCommerceToolsService {
+  private readonly logger = new Logger(WhatsAppCommerceToolsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
@@ -352,6 +355,9 @@ export class WhatsAppCommerceToolsService {
     const inStockOnly = args.inStockOnly === undefined ? true : Boolean(args.inStockOnly);
     const limit = Math.min(6, Math.max(1, typeof args.limit === 'number' ? Math.trunc(args.limit) : 4));
 
+    const normalizedQuery = query ? normalizeSearchText(query) : '';
+    const intentTerms = query ? extractSearchIntents(query) : [];
+
     let categoryId: string | undefined;
     if (categoryArg) {
       const cat = await this.prisma.category.findFirst({
@@ -370,28 +376,82 @@ export class WhatsAppCommerceToolsService {
       categoryId = cat?.id;
     }
 
-    const res = await this.productsPublic.list(
-      {
-        page: 1,
-        limit,
-        q: query,
-        categoryId,
-        maxPrice,
-        inStock: inStockOnly ? true : undefined,
-        sort: 'best_selling',
-      } as never,
-      ctx.lang,
-    );
+    try {
+      const res = await this.productsPublic.list(
+        {
+          page: 1,
+          limit,
+          q: query,
+          categoryId,
+          maxPrice,
+          inStock: inStockOnly ? true : undefined,
+          sort: 'best_selling',
+        } as never,
+        ctx.lang,
+      );
 
-    const cards = await Promise.all(res.data.map((item) => this.toProductCard(item as unknown as Record<string, unknown>)));
-    for (const c of cards) ctx.discoveredProducts.set(c.productId, c);
+      const cards = await Promise.all(res.data.map((item) => this.toProductCard(item as unknown as Record<string, unknown>)));
+      for (const c of cards) ctx.discoveredProducts.set(c.productId, c);
 
-    return {
-      ok: true,
-      currency: BASE_CURRENCY,
-      totalMatches: (res.meta as { total?: number } | undefined)?.total ?? cards.length,
-      products: cards,
-    };
+      let availabilityStatus: 'AVAILABLE' | 'OUT_OF_STOCK' | 'NOT_FOUND' = cards.length > 0 ? 'AVAILABLE' : 'NOT_FOUND';
+      if (cards.length === 0 && inStockOnly && query) {
+        const anyStockRes = await this.productsPublic
+          .list(
+            {
+              page: 1,
+              limit: 2,
+              q: query,
+              categoryId,
+              maxPrice,
+              inStock: undefined,
+              sort: 'best_selling',
+            } as never,
+            ctx.lang,
+          )
+          .catch(() => null);
+        if (anyStockRes && anyStockRes.data.length > 0) {
+          availabilityStatus = 'OUT_OF_STOCK';
+        }
+      }
+
+      this.logger.log(
+        JSON.stringify({
+          event: 'whatsapp.product_search',
+          rawQuery: query ?? null,
+          normalizedQuery,
+          intentTerms,
+          filters: { categoryId: categoryId ?? null, maxPrice: maxPrice ?? null, inStockOnly, limit },
+          returnedCount: cards.length,
+          availabilityStatus,
+          topMatches: cards.slice(0, 4).map((c) => ({ productId: c.productId, slug: c.slug, name: c.nameAr || c.nameEn })),
+        }),
+      );
+
+      return {
+        ok: true,
+        currency: BASE_CURRENCY,
+        availabilityStatus,
+        totalMatches: (res.meta as { total?: number } | undefined)?.total ?? cards.length,
+        products: cards,
+      };
+    } catch (err) {
+      this.logger.error(
+        JSON.stringify({
+          event: 'whatsapp.product_search.error',
+          rawQuery: query ?? null,
+          normalizedQuery,
+          intentTerms,
+          message: (err as Error).message,
+        }),
+      );
+      return {
+        ok: false,
+        errorCode: 'SEARCH_ERROR',
+        availabilityStatus: 'SEARCH_ERROR',
+        message: 'Catalog search failed temporarily; do not claim products are out of stock.',
+        products: [],
+      };
+    }
   }
 
   private async getProductDetails(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<Record<string, unknown>> {

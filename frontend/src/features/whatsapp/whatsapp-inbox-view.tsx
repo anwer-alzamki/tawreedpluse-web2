@@ -365,6 +365,7 @@ export function WhatsAppInboxView() {
   const [sendConfirmOpen, setSendConfirmOpen] = useState(false);
   const [autoReplyConfirmOpen, setAutoReplyConfirmOpen] = useState(false);
   const [selectedTemplateName, setSelectedTemplateName] = useState("");
+  const [sendError, setSendError] = useState<string | null>(null);
 
   const rotateClientMessageId = () => {
     setClientMessageId(
@@ -466,9 +467,21 @@ export function WhatsAppInboxView() {
         confirmed: vars.confirmed,
       }),
     {
-      success: t("whatsappInbox.sendSuccess"),
-      invalidate: [["whatsapp", "conversations"], ["whatsapp", "conversation"]],
-      onSuccess: () => {
+      success: (res) => (res.status === "FAILED" ? "" : t("whatsappInbox.sendSuccess")),
+      invalidate: [["whatsapp", "controls"], ["whatsapp", "conversations"], ["whatsapp", "conversation"]],
+      onSuccess: (res) => {
+        if (res.status === "FAILED") {
+          const is131037 =
+            res.errorCode === "131037" || res.errorMessage === "meta_131037_display_name_unapproved";
+          setSendError(
+            is131037
+              ? t("whatsappInbox.displayNameApprovalSendError")
+              : res.errorMessage || t("whatsappInbox.sendError"),
+          );
+          rotateClientMessageId();
+          return;
+        }
+        setSendError(null);
         setDraftText("");
         setDraftMeta(null);
         setSelectedTemplateName("");
@@ -492,6 +505,18 @@ export function WhatsAppInboxView() {
   const selectedDetail = detailQuery.data;
   const activeUnreadCount = selectedDetail?.unreadCount ?? selectedSummary?.unreadCount ?? 0;
 
+  const isDisplayNameBlocked = useMemo(
+    () =>
+      Boolean(controls?.displayNameBlocked) ||
+      orderedMessages.some(
+        (m) =>
+          m.direction === "OUTBOUND" &&
+          m.status === "FAILED" &&
+          (m.errorCode === "131037" || m.errorMessage === "meta_131037_display_name_unapproved"),
+      ),
+    [controls?.displayNameBlocked, orderedMessages],
+  );
+
   const isWindowExpired = useMemo(() => {
     const latestInbound = [...orderedMessages]
       .reverse()
@@ -507,6 +532,7 @@ export function WhatsAppInboxView() {
     setMobilePane("messages");
     setDraftText("");
     setDraftMeta(null);
+    setSendError(null);
     setSelectedTemplateName("");
     rotateClientMessageId();
     generateDraft.reset();
@@ -616,6 +642,16 @@ export function WhatsAppInboxView() {
           </CardContent>
         </Card>
       </Can>
+
+      {isDisplayNameBlocked && (
+        <div
+          role="alert"
+          className="mb-4 flex items-start gap-2.5 rounded-lg border border-warning/50 bg-warning/10 px-3.5 py-2.5 text-xs text-foreground"
+        >
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-warning" aria-hidden />
+          <span>{t("whatsappInbox.displayNameApprovalBanner")}</span>
+        </div>
+      )}
 
       {/* Filter toolbar */}
       <Card className="mb-4">
@@ -967,6 +1003,13 @@ export function WhatsAppInboxView() {
                   <div role="alert" className="mb-2 flex items-center gap-1.5 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
                     <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden />
                     <span>{t("whatsappInbox.aiDraftError")}</span>
+                  </div>
+                )}
+
+                {sendError && (
+                  <div role="alert" className="mb-2 flex items-center gap-1.5 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                    <span>{sendError}</span>
                   </div>
                 )}
 

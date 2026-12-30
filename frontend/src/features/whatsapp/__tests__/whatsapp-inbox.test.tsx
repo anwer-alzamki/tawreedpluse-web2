@@ -488,4 +488,32 @@ describe("WhatsApp Inbox helpers & views", () => {
     patchSpy.mockRestore();
     postSpy.mockRestore();
   });
+
+  it("displays non-technical Meta Display Name approval banner when controls.displayNameBlocked is true", () => {
+    const convPage: Paginated<WhatsAppConversationSummary> = {
+      data: [CONV_1],
+      meta: { page: 1, limit: 20, total: 1, totalPages: 1 },
+    };
+    const msgPage: Paginated<WhatsAppMessageItem> = {
+      data: MESSAGES,
+      meta: { page: 1, limit: 30, total: 2, totalPages: 1 },
+    };
+    const html = renderWithQueryClient(<WhatsAppInboxView />, (qc) => {
+      qc.setQueryData(["whatsapp", "controls"], {
+        manualSendEnabled: true,
+        autoReplyEnabled: true,
+        effectiveManualSendEnabled: true,
+        effectiveAutoReplyEnabled: false,
+        displayNameBlocked: true,
+        outboundConfigured: true,
+        approvedTemplates: [],
+        envFlags: { whatsappEnabled: true, autoReplyEnabled: true, sandboxMode: false },
+      });
+      qc.setQueryData(["whatsapp", "conversations", { page: 1, limit: 20 }], convPage);
+      qc.setQueryData(["whatsapp", "conversation", CONV_1.id], CONV_1_DETAIL);
+      qc.setQueryData(["whatsapp", "conversation", CONV_1.id, "messages", 1], msgPage);
+    });
+
+    expect(html).toContain("Meta requires Display Name approval in WhatsApp Manager");
+  });
 });

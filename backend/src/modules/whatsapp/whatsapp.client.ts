@@ -342,7 +342,7 @@ export class WhatsAppClient {
         });
         const json = (await res.json().catch(() => ({}))) as {
           messages?: Array<{ id?: string }>;
-          error?: { code?: number; message?: string };
+          error?: { code?: number; message?: string; type?: string; error_subcode?: number; fbtrace_id?: string };
         };
         if (res.ok) {
           return {
@@ -350,14 +350,25 @@ export class WhatsAppClient {
             status: 'SENT',
           };
         }
-        const retryable = res.status === 429;
+        const errCode = json.error?.code !== undefined ? String(json.error.code) : String(res.status);
+        const isDisplayNameUnapproved = errCode === '131037';
+        const retryable = res.status === 429 && !isDisplayNameUnapproved;
         if (retryable && attempt === 0) {
           await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
           continue;
         }
-        const errCode = json.error?.code !== undefined ? String(json.error.code) : String(res.status);
-        const errMsg = json.error?.message ?? `WhatsApp Cloud API error HTTP ${res.status}`;
-        this.logger.warn(`WhatsApp send failed: code=${errCode} status=${res.status}`);
+        const errMsg = isDisplayNameUnapproved
+          ? 'meta_131037_display_name_unapproved'
+          : (json.error?.message ?? `WhatsApp Cloud API error HTTP ${res.status}`);
+        this.logger.warn(
+          JSON.stringify({
+            event: 'whatsapp.send.meta_error',
+            status: res.status,
+            errorCode: errCode,
+            reason: isDisplayNameUnapproved ? 'meta_131037_display_name_unapproved' : 'meta_api_error',
+            metaError: json.error ?? json,
+          }),
+        );
         return { externalMessageId: null, status: 'FAILED', errorCode: errCode, errorMessage: errMsg };
       } catch (err) {
         // Never retry automatically on ambiguous network/timeout failures to avoid duplicate WhatsApp messages.

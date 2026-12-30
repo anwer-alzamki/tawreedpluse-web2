@@ -1518,6 +1518,8 @@ const en = {
     windowExpiredNotice: "The 24-hour customer care window has expired; use an approved template.",
     templateModeLabel: "Approved template",
     sendPermissionRequiredNotice: "Your account has view-only access (whatsapp:view). Manual sending requires the whatsapp:send permission.",
+    displayNameApprovalBanner: "Meta requires Display Name approval in WhatsApp Manager for the current phone number before outbound messages can be sent. Inbound messages continue to be saved, and Gemini auto-replies are paused to protect quota.",
+    displayNameApprovalSendError: "Could not send: Meta requires Display Name approval in WhatsApp Manager for the current phone number (#131037).",
     messageStatus: {
       PENDING: "Pending",
       SENT: "Sent",

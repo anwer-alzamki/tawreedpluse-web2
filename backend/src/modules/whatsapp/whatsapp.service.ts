@@ -355,6 +355,19 @@ export class WhatsAppService implements OnModuleInit {
         return { receiveOnly: true };
       }
 
+      if (await this.isDisplayNameBlocked()) {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'whatsapp.auto_reply.circuit_open',
+            eventId,
+            conversationId: conversation.id,
+            reason: 'meta_131037_display_name_unapproved',
+          }),
+        );
+        await this.markEventProcessed(eventId);
+        return { receiveOnly: true };
+      }
+
       if (ev.supported === false) {
         await this.markEventProcessed(eventId);
         return { unsupportedType: ev.rawMessageType ?? 'unknown' };
@@ -470,9 +483,13 @@ export class WhatsAppService implements OnModuleInit {
         return {};
       }
 
-      // Send up to N product image cards first.
+      // Send up to N product image cards first; abort remaining outbound calls immediately on #131037.
       for (const card of reply.productCards.slice(0, this.settings.maxProductCards)) {
-        await this.sendAndLogProductCard(conversation.id, ev.waId, card, lang);
+        const cardRes = await this.sendAndLogProductCard(conversation.id, ev.waId, card, lang);
+        if (cardRes.errorCode === '131037') {
+          await this.markEventProcessed(eventId);
+          return {};
+        }
       }
 
       // Send the main conversational reply (with interactive controls when appropriate).
@@ -528,6 +545,8 @@ export class WhatsAppService implements OnModuleInit {
 
   private async sendAndLogText(conversationId: string, toWaId: string, text: string) {
     const res = await this.waClient.sendText(toWaId, text);
+    const is131037 = res.errorCode === '131037';
+    if (is131037) await this.tripDisplayNameCircuitBreaker();
     await this.waCustomers.recordOutboundMessage({
       conversationId,
       externalMessageId: res.externalMessageId,
@@ -535,8 +554,10 @@ export class WhatsAppService implements OnModuleInit {
       status: res.status === 'SENT' ? WhatsAppMessageStatus.SENT : WhatsAppMessageStatus.FAILED,
       textBody: text,
       errorCode: res.errorCode,
-      errorMessage: res.errorMessage,
+      errorMessage: is131037 ? 'meta_131037_display_name_unapproved' : res.errorMessage,
     });
+    if (res.status === 'SENT') await this.clearDisplayNameCircuitBreaker();
+    return res;
   }
 
   private async sendAndLogProductCard(conversationId: string, toWaId: string, card: WhatsAppProductCard, lang: Lang) {
@@ -544,6 +565,8 @@ export class WhatsAppService implements OnModuleInit {
     const res = card.imageUrl
       ? await this.waClient.sendImage(toWaId, card.imageUrl, caption)
       : await this.waClient.sendText(toWaId, caption);
+    const is131037 = res.errorCode === '131037';
+    if (is131037) await this.tripDisplayNameCircuitBreaker();
     await this.waCustomers.recordOutboundMessage({
       conversationId,
       externalMessageId: res.externalMessageId,
@@ -553,8 +576,10 @@ export class WhatsAppService implements OnModuleInit {
       mediaUrl: card.imageUrl ?? undefined,
       payload: { productId: card.productId, priceYER: card.priceYER },
       errorCode: res.errorCode,
-      errorMessage: res.errorMessage,
+      errorMessage: is131037 ? 'meta_131037_display_name_unapproved' : res.errorMessage,
     });
+    if (res.status === 'SENT') await this.clearDisplayNameCircuitBreaker();
+    return res;
   }
 
   private async deliverInvoiceSafely(orderId: string, customerWaId: string) {
@@ -574,6 +599,8 @@ export class WhatsAppService implements OnModuleInit {
     const res = await this.waClient.sendInteractiveButtons(toWaId, bodyText, buttons, {
       footerText: 'tawreedpluse.ye',
     });
+    const is131037 = res.errorCode === '131037';
+    if (is131037) await this.tripDisplayNameCircuitBreaker();
     await this.waCustomers.recordOutboundMessage({
       conversationId,
       externalMessageId: res.externalMessageId,
@@ -582,8 +609,10 @@ export class WhatsAppService implements OnModuleInit {
       textBody: bodyText,
       payload: { buttons },
       errorCode: res.errorCode,
-      errorMessage: res.errorMessage,
+      errorMessage: is131037 ? 'meta_131037_display_name_unapproved' : res.errorMessage,
     });
+    if (res.status === 'SENT') await this.clearDisplayNameCircuitBreaker();
+    return res;
   }
 
   private async sendAndLogConfirmButtons(
@@ -626,6 +655,8 @@ export class WhatsAppService implements OnModuleInit {
       title: (m.name ?? m.method).slice(0, 20),
     }));
     const res = await this.waClient.sendInteractiveButtons(toWaId, bodyText, buttons);
+    const is131037 = res.errorCode === '131037';
+    if (is131037) await this.tripDisplayNameCircuitBreaker();
     await this.waCustomers.recordOutboundMessage({
       conversationId,
       externalMessageId: res.externalMessageId,
@@ -634,8 +665,10 @@ export class WhatsAppService implements OnModuleInit {
       textBody: bodyText,
       payload: { buttons },
       errorCode: res.errorCode,
-      errorMessage: res.errorMessage,
+      errorMessage: is131037 ? 'meta_131037_display_name_unapproved' : res.errorMessage,
     });
+    if (res.status === 'SENT') await this.clearDisplayNameCircuitBreaker();
+    return res;
   }
 
   private async sendPaymentOptionsOrText(conversationId: string, toWaId: string, bodyText: string, lang: Lang) {
@@ -657,6 +690,8 @@ export class WhatsAppService implements OnModuleInit {
       lang === 'ar' ? 'اختر طريقة الدفع' : 'Select Payment',
       sections,
     );
+    const is131037 = res.errorCode === '131037';
+    if (is131037) await this.tripDisplayNameCircuitBreaker();
     await this.waCustomers.recordOutboundMessage({
       conversationId,
       externalMessageId: res.externalMessageId,
@@ -665,8 +700,10 @@ export class WhatsAppService implements OnModuleInit {
       textBody: bodyText,
       payload: { sections },
       errorCode: res.errorCode,
-      errorMessage: res.errorMessage,
+      errorMessage: is131037 ? 'meta_131037_display_name_unapproved' : res.errorMessage,
     });
+    if (res.status === 'SENT') await this.clearDisplayNameCircuitBreaker();
+    return res;
   }
 
   // ---------------------------------------------------------------- Admin inspection
@@ -1240,14 +1277,65 @@ export class WhatsAppService implements OnModuleInit {
     return Array.from(list);
   }
 
+  private displayNameCircuitKey(): string {
+    return `wa:circuit:131037:${this.settings?.phoneNumberId || 'default'}`;
+  }
+
+  private async isDisplayNameBlocked(): Promise<boolean> {
+    try {
+      const hit = await this.cache.get<{ blocked?: boolean }>(this.displayNameCircuitKey());
+      return Boolean(hit?.blocked);
+    } catch {
+      return false;
+    }
+  }
+
+  private async tripDisplayNameCircuitBreaker(): Promise<void> {
+    try {
+      await this.cache.set(
+        this.displayNameCircuitKey(),
+        {
+          blocked: true,
+          errorCode: '131037',
+          reason: 'meta_131037_display_name_unapproved',
+          phoneNumberId: this.settings?.phoneNumberId || null,
+          trippedAt: new Date().toISOString(),
+        },
+        900,
+      );
+      this.logger.warn(
+        JSON.stringify({
+          event: 'whatsapp.auto_reply.circuit_tripped',
+          errorCode: '131037',
+          reason: 'meta_131037_display_name_unapproved',
+          phoneNumberId: this.settings?.phoneNumberId || null,
+        }),
+      );
+    } catch {
+      /* non-fatal */
+    }
+  }
+
+  private async clearDisplayNameCircuitBreaker(): Promise<void> {
+    try {
+      if (typeof this.cache.del === 'function') {
+        await this.cache.del(this.displayNameCircuitKey());
+      }
+    } catch {
+      /* non-fatal */
+    }
+  }
+
   async getControls() {
     const stored = await this.getStoredControls();
     const s = this.settings;
+    const displayNameBlocked = await this.isDisplayNameBlocked();
     return {
       manualSendEnabled: stored.manualSendEnabled,
       autoReplyEnabled: stored.autoReplyEnabled,
       effectiveManualSendEnabled: this.waClient.canSend && stored.manualSendEnabled,
-      effectiveAutoReplyEnabled: this.canAutoReply() && this.waClient.canSend && stored.autoReplyEnabled,
+      effectiveAutoReplyEnabled: this.canAutoReply() && this.waClient.canSend && stored.autoReplyEnabled && !displayNameBlocked,
+      displayNameBlocked,
       outboundConfigured: Boolean(s.accessToken && s.phoneNumberId && s.apiVersion),
       approvedTemplates: this.getApprovedTemplateNames(),
       envFlags: {
@@ -1506,7 +1594,16 @@ export class WhatsAppService implements OnModuleInit {
         sendRes = await this.waClient.sendText(conv.waCustomer.waId, text!);
       }
 
+      const is131037 = sendRes.errorCode === '131037';
       const isAmbiguous = sendRes.errorCode === 'AMBIGUOUS_TIMEOUT';
+      const normalizedErrorMessage = is131037
+        ? 'meta_131037_display_name_unapproved'
+        : (sendRes.errorMessage ?? null);
+      if (is131037) {
+        await this.tripDisplayNameCircuitBreaker();
+      } else if (sendRes.status === 'SENT') {
+        await this.clearDisplayNameCircuitBreaker();
+      }
       const msgStatus = sendRes.status === 'SENT' ? WhatsAppMessageStatus.SENT : WhatsAppMessageStatus.FAILED;
       const saved = await this.waCustomers.recordOutboundMessage({
         conversationId: conv.id,
@@ -1515,7 +1612,7 @@ export class WhatsAppService implements OnModuleInit {
         status: msgStatus,
         textBody: recordedText,
         errorCode: sendRes.errorCode,
-        errorMessage: sendRes.errorMessage,
+        errorMessage: normalizedErrorMessage ?? undefined,
         payload: {
           mode: 'MANUAL',
           clientMessageId: dto.clientMessageId.trim(),
@@ -1539,7 +1636,7 @@ export class WhatsAppService implements OnModuleInit {
           externalMessageId: sendRes.externalMessageId,
           status: msgStatus,
           errorCode: sendRes.errorCode ?? null,
-          errorMessage: sendRes.errorMessage ?? null,
+          errorMessage: normalizedErrorMessage,
           mode: 'MANUAL',
           claimedAt: new Date().toISOString(),
         },
@@ -1551,7 +1648,7 @@ export class WhatsAppService implements OnModuleInit {
         externalMessageId: sendRes.externalMessageId,
         status: msgStatus,
         errorCode: sendRes.errorCode ?? null,
-        errorMessage: sendRes.errorMessage ?? null,
+        errorMessage: normalizedErrorMessage,
         mode: 'MANUAL' as const,
       };
     } catch (err) {

@@ -730,5 +730,197 @@ describe('WhatsApp Unified Manual & Auto-Reply System', () => {
       expect(h.waClient.sendText).not.toHaveBeenCalled();
       expect(h.conversations.get('conv-1').status).toBe(WhatsAppConversationStatus.ESCALATED);
     });
+
+    it('detects Meta 131037 without retrying, records meta_131037_display_name_unapproved, trips circuit breaker to protect Gemini quota while saving inbound messages, and clears on recovery', async () => {
+      const fetchMock = jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+        ok: false,
+        status: 400,
+        json: async () => ({
+          error: {
+            code: 131037,
+            message: '(#131037) WhatsApp provided number needs display name approval before message can be sent.',
+          },
+        }),
+      } as any);
+      const client = new WhatsAppClient({
+        get: jest.fn((k: string) =>
+          k === 'whatsapp'
+            ? {
+                enabled: true,
+                autoReplyEnabled: true,
+                sandboxMode: false,
+                apiVersion: 'v21.0',
+                phoneNumberId: '1539143442615641',
+                accessToken: 'tok',
+                appSecret: 'sec',
+                verifyToken: 'ver',
+                graphBaseUrl: 'https://graph.facebook.com',
+                testRecipients: [],
+              }
+            : undefined,
+        ),
+      } as unknown as ConfigService);
+
+      const clientRes = await client.sendText('967771918046', 'مرحباً');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(clientRes.status).toBe('FAILED');
+      expect(clientRes.errorCode).toBe('131037');
+      expect(clientRes.errorMessage).toBe('meta_131037_display_name_unapproved');
+      fetchMock.mockRestore();
+
+      const h = buildConcurrentHarness();
+      const geminiRespond = jest.fn(async () => ({
+        replyText: 'أهلاً',
+        lang: 'ar',
+        productCards: [],
+        quickAction: 'NONE',
+      }));
+      const recordOutbound = jest.fn(async (input: any) => ({ id: 'out-131037', ...input }));
+      const recordInbound = jest.fn(async () => ({ created: true, message: { id: 'in-1' } }));
+      const cacheMap = new Map<string, any>();
+      const sharedCache: any = {
+        get: jest.fn(async (k: string) => cacheMap.get(k) ?? null),
+        set: jest.fn(async (k: string, v: any) => cacheMap.set(k, v)),
+        del: jest.fn(async (k: string) => cacheMap.delete(k)),
+        increment: jest.fn(async (k: string) => {
+          const next = (cacheMap.get(k) ?? 0) + 1;
+          cacheMap.set(k, next);
+          return next;
+        }),
+        atomicUpdate: jest.fn(async (k: string, _ttl: number, updater: (c: any) => { next: any }) => {
+          const { next } = updater(cacheMap.get(k));
+          if (next === null) cacheMap.delete(k);
+          else cacheMap.set(k, next);
+          return next;
+        }),
+      };
+
+      const prisma: any = {
+        appSetting: { findUnique: jest.fn(async () => ({ key: 'WHATSAPP_CONTROLS', value: { manualSendEnabled: true, autoReplyEnabled: true } })) },
+        whatsAppConversation: {
+          findFirst: jest.fn(async () => ({ id: 'conv-1', waCustomer: { waId: '967771918046' } })),
+          update: jest.fn(async () => ({})),
+        },
+        whatsAppMessage: { findFirst: jest.fn(async () => ({ createdAt: new Date() })) },
+        whatsAppWebhookEvent: {
+          updateMany: jest.fn(async () => ({ count: 1 })),
+          findUnique: jest.fn(async ({ where }: any) => h.webhookEvents.get(where.id) ?? null),
+          update: jest.fn(async () => ({})),
+        },
+      };
+      const svc = new WhatsAppService(
+        prisma,
+        {
+          get: jest.fn((k: string) =>
+            k === 'whatsapp'
+              ? {
+                  enabled: true,
+                  autoReplyEnabled: true,
+                  sandboxMode: false,
+                  apiVersion: 'v21.0',
+                  phoneNumberId: '1539143442615641',
+                  accessToken: 'tok',
+                  appSecret: 'sec',
+                  verifyToken: 'ver',
+                  rateLimitPerMinute: 12,
+                  rateLimitPerDay: 200,
+                  testRecipients: [],
+                }
+              : undefined,
+          ),
+        } as any,
+        sharedCache,
+        { driver: 'inline', register: jest.fn(), add: jest.fn() } as any,
+        {
+          canSend: true,
+          isSandboxMode: false,
+          markAsRead: jest.fn(async () => undefined),
+          sendText: jest.fn()
+            .mockResolvedValueOnce({ externalMessageId: null, status: 'FAILED', errorCode: '131037', errorMessage: 'meta_131037_display_name_unapproved' })
+            .mockResolvedValueOnce({ externalMessageId: 'wamid.recovered', status: 'SENT' }),
+        } as any,
+        {
+          resolveOrCreate: jest.fn(async () => ({ id: 'wac-1', waId: '967771918046', locale: 'ar', customerId: 'cust-1', customer: { id: 'cust-1', fullName: 'أنور' } })),
+          getOrCreateConversation: jest.fn(async () => ({ id: 'conv-1', status: WhatsAppConversationStatus.ACTIVE, draftCheckout: {} })),
+          updateLocale: jest.fn(async () => undefined),
+          recordInboundMessage: recordInbound,
+          recordOutboundMessage: recordOutbound,
+        } as any,
+        { respond: geminiRespond } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        { handleInboundGate: jest.fn(async () => ({ handled: false })) } as any,
+        {} as any,
+      );
+
+      const actor: any = { id: 'adm-1', fullName: 'Admin', email: 'a@t.ye', isSuperAdmin: true, permissions: [] };
+      const failSend = await svc.sendManualMessage('conv-1', { text: 'اختبار', clientMessageId: 'cid-131037-1', confirmed: true }, actor);
+      expect(failSend.status).toBe(WhatsAppMessageStatus.FAILED);
+      expect(failSend.errorCode).toBe('131037');
+      expect(failSend.errorMessage).toBe('meta_131037_display_name_unapproved');
+      expect(recordOutbound).toHaveBeenCalledWith(
+        expect.objectContaining({ status: WhatsAppMessageStatus.FAILED, errorCode: '131037', errorMessage: 'meta_131037_display_name_unapproved' }),
+      );
+      expect((await svc.getControls()).displayNameBlocked).toBe(true);
+
+      // Subsequent inbound webhook still saves to DB, but skips Gemini to protect quota
+      h.webhookEvents.set('ev-blocked', {
+        id: 'ev-blocked',
+        status: WhatsAppWebhookEventStatus.PENDING,
+        payload: { waId: '967771918046', profileName: 'أنور', externalMessageId: 'wamid.blk.1', messageType: 'TEXT', textBody: 'مرحباً', raw: {} },
+      });
+      const inboundRes = await svc.processInboundEvent('ev-blocked');
+      expect(inboundRes.receiveOnly).toBe(true);
+      expect(recordInbound).toHaveBeenCalledTimes(1);
+      expect(geminiRespond).not.toHaveBeenCalled();
+
+      // Recovery: successful manual send clears the 131037 circuit breaker
+      const okSend = await svc.sendManualMessage('conv-1', { text: 'اختبار بعد الموافقة', clientMessageId: 'cid-131037-2', confirmed: true }, actor);
+      expect(okSend.status).toBe(WhatsAppMessageStatus.SENT);
+      expect((await svc.getControls()).displayNameBlocked).toBe(false);
+    });
+
+    it('returns SEARCH_ERROR on catalog lookup failure and distinguishes OUT_OF_STOCK in WhatsAppCommerceToolsService.searchProducts', async () => {
+      const { WhatsAppCommerceToolsService } = await import('./whatsapp-commerce.tools');
+      const productsPublic: any = {
+        list: jest.fn()
+          .mockRejectedValueOnce(new Error('DB connection timeout'))
+          .mockResolvedValueOnce({ data: [], meta: { total: 0 } })
+          .mockResolvedValueOnce({ data: [{ id: 'p-1', slug: 'pen-1', nameAr: 'قلم حبر', inStock: false }], meta: { total: 1 } }),
+      };
+      const toolsSvc = new WhatsAppCommerceToolsService(
+        {
+          category: { findFirst: jest.fn(async () => null) },
+          aiToolLog: { create: jest.fn(async () => ({})) },
+        } as any,
+        { get: jest.fn(() => undefined) } as any,
+        productsPublic,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        { assertEligible: jest.fn(async () => undefined) } as any,
+      );
+
+      const ctx: any = {
+        conversationId: 'conv-1',
+        customerId: 'cust-1',
+        lang: 'ar',
+        model: 'gemini-flash-lite-latest',
+        allowOrderConfirmation: false,
+        discoveredProducts: new Map(),
+        draftCheckout: {},
+      };
+
+      const errRes = await toolsSvc.executeTool('search_products', { query: 'الأقلام والدفاتر' }, ctx);
+      expect(errRes).toMatchObject({ ok: false, errorCode: 'SEARCH_ERROR', availabilityStatus: 'SEARCH_ERROR', products: [] });
+
+      const oosRes = await toolsSvc.executeTool('search_products', { query: 'أقلام' }, ctx);
+      expect(oosRes).toMatchObject({ ok: true, availabilityStatus: 'OUT_OF_STOCK', products: [] });
+    });
   });
 });

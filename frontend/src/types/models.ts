@@ -940,6 +940,7 @@ export interface WhatsAppControlsState {
   autoReplyEnabled: boolean;
   effectiveManualSendEnabled: boolean;
   effectiveAutoReplyEnabled: boolean;
+  displayNameBlocked?: boolean;
   outboundConfigured: boolean;
   approvedTemplates: string[];
   envFlags: {

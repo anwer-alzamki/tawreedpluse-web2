@@ -1520,6 +1520,8 @@ const ar: Dictionary = {
     windowExpiredNotice: "انتهت نافذة الـ 24 ساعة للرد الحر؛ استخدم قالباً معتمداً لإرسال رسالة جديدة.",
     templateModeLabel: "إرسال قالب معتمد",
     sendPermissionRequiredNotice: "حسابك يملك صلاحية العرض فقط (whatsapp:view). يتطلب الإرسال اليدوي صلاحية whatsapp:send.",
+    displayNameApprovalBanner: "يتطلب واتساب (Meta) موافقة اسم العرض في WhatsApp Manager لرقم الهاتف الحالي قبل إرسال الرسائل الصادرة. ما زالت الرسائل الواردة تُحفظ بشكل طبيعي وتم إيقاف الرد التلقائي مؤقتاً لحماية رصيد Gemini.",
+    displayNameApprovalSendError: "تعذر الإرسال: يتطلب Meta موافقة اسم العرض في WhatsApp Manager لرقم الهاتف الحالي (#131037).",
     messageStatus: {
       PENDING: "قيد الانتظار",
       SENT: "تم الإرسال",
