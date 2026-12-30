@@ -94,6 +94,7 @@ export type StorefrontOnboardingStage =
   | "awaiting_offers_permission"
   | "awaiting_returning_name"
   | "awaiting_returning_phone"
+  | "awaiting_returning_otp"
   | "awaiting_returning_retry"
   | "onboarding_completed";
 

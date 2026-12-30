@@ -37,6 +37,6 @@ import { WholesaleQualificationService } from './wholesale-qualification.service
     GeminiCommerceService,
     WhatsAppService,
   ],
-  exports: [WhatsAppService, WholesaleQualificationService, InvoicePdfService],
+  exports: [WhatsAppService, WhatsAppClient, WholesaleQualificationService, InvoicePdfService],
 })
 export class WhatsAppModule {}

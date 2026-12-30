@@ -4,9 +4,11 @@ import { CacheService } from '../../common/cache/cache.service';
 import { GeminiAiClient } from '../ai-assistant/gemini-ai.client';
 import { ProductsPublicService } from '../products/products-public.service';
 import { PrismaService } from '../../database/prisma.service';
+import { WhatsAppClient } from '../whatsapp/whatsapp.client';
 import { StorefrontService } from './storefront.service';
 import { StorefrontToolsService } from './storefront-tools.service';
 import { buildInitialOnboardingState, computeBusinessQualified, processOnboardingTurn } from './storefront-onboarding';
+import { WhatsAppOtpService } from './whatsapp-otp.service';
 
 describe('Storefront Conversational Onboarding & Business Qualification', () => {
   let service: StorefrontService;
@@ -15,6 +17,7 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
   let customerUpsertSpy: jest.Mock;
   let customerUpdateSpy: jest.Mock;
   let customerFindFirstSpy: jest.Mock;
+  let sendTemplateSpy: jest.Mock;
   const cacheMap = new Map<string, unknown>();
 
   const makeCard = (pricesUnlocked: boolean) => ({
@@ -52,10 +55,19 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
     customerUpsertSpy = jest.fn(async () => ({ id: 'cust-persisted-1' }));
     customerUpdateSpy = jest.fn(async () => ({ id: 'cust-persisted-1' }));
     customerFindFirstSpy = jest.fn(async () => null);
+    sendTemplateSpy = jest.fn(async () => ({ externalMessageId: 'wamid.otp-1', status: 'SENT' }));
 
     const moduleRef = await Test.createTestingModule({
       providers: [
         StorefrontService,
+        WhatsAppOtpService,
+        {
+          provide: WhatsAppClient,
+          useValue: {
+            canSend: true,
+            sendTemplate: sendTemplateSpy,
+          },
+        },
         {
           provide: CacheService,
           useValue: {
@@ -70,7 +82,19 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
         },
         {
           provide: ConfigService,
-          useValue: { get: jest.fn(() => ({})) },
+          useValue: {
+            get: jest.fn((key?: string) =>
+              key === 'whatsapp'
+                ? {
+                    otpTemplateName: 'tawreed_otp_auth',
+                    otpTemplateLanguage: 'ar',
+                    otpTtlSeconds: 300,
+                    otpMaxAttempts: 5,
+                    otpResendCooldownSeconds: 60,
+                  }
+                : {},
+            ),
+          },
         },
         {
           provide: GeminiAiClient,
@@ -353,15 +377,16 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
     );
   });
 
-  it('15. Recognizes returning business customer by normalized Yemeni phone + case-insensitive name without duplicating', async () => {
-    customerFindFirstSpy.mockResolvedValueOnce({
+  it('15. Requires WhatsApp OTP verification before restoring returning business customer and unlocking prices', async () => {
+    const mockCustomer = {
       id: 'cust-ret-1',
       fullName: 'Nabil Saleh',
       businessName: 'Aden Stationery',
       city: 'Aden',
       isWholesaleBuyer: true,
       qualificationNotes: JSON.stringify({ businessActivity: 'Stationery', purchasingType: 'wholesale' }),
-    });
+    };
+    customerFindFirstSpy.mockResolvedValue(mockCustomer);
 
     const r1 = await service.chat(null, null, { message: 'Returning customer', language: 'en' });
     expect(r1.onboarding.stage).toBe('awaiting_returning_name');
@@ -385,13 +410,39 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
         where: { phone: '+967771234567', deletedAt: null },
       }),
     );
+    expect(sendTemplateSpy).toHaveBeenCalledTimes(1);
+    expect(r3.onboarding.stage).toBe('awaiting_returning_otp');
+    expect(r3.pricesUnlocked).toBe(false);
+    expect(r3.turn.text).not.toContain('Aden Stationery');
+
+    // Wrong OTP does not unlock prices or restore profile
+    const sentComponents = sendTemplateSpy.mock.calls[0][3] as Array<{ parameters: Array<{ text: string }> }>;
+    const otpCode = sentComponents[0].parameters[0].text;
+    const wrongOtp = otpCode === '123456' ? '654321' : '123456';
+
+    const wrongRes = await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: wrongOtp,
+      language: 'en',
+    });
+    expect(wrongRes.onboarding.stage).toBe('awaiting_returning_otp');
+    expect(wrongRes.pricesUnlocked).toBe(false);
+
+    // Correct OTP restores profile and unlocks business pricing
+    const okRes = await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: otpCode,
+      language: 'en',
+    });
     expect(customerUpsertSpy).not.toHaveBeenCalled();
-    expect(r3.onboarding.stage).toBe('onboarding_completed');
-    expect(r3.pricesUnlocked).toBe(true);
-    expect(r3.turn.text).toContain('Aden Stationery');
+    expect(okRes.onboarding.stage).toBe('onboarding_completed');
+    expect(okRes.pricesUnlocked).toBe(true);
+    expect(okRes.turn.text).toContain('Aden Stationery');
   });
 
-  it('16. Returns identical neutral retry prompt on name mismatch or missing phone without exposing store info', async () => {
+  it('16. Returns identical generic OTP prompt on name mismatch or missing phone without revealing customer existence', async () => {
     customerFindFirstSpy.mockResolvedValueOnce({
       id: 'cust-ret-2',
       fullName: 'أحمد محمد',
@@ -410,12 +461,13 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
       language: 'ar',
     });
 
-    expect(mismatchRes.onboarding.stage).toBe('awaiting_returning_retry');
+    expect(sendTemplateSpy).not.toHaveBeenCalled();
+    expect(mismatchRes.onboarding.stage).toBe('awaiting_returning_otp');
     expect(mismatchRes.pricesUnlocked).toBe(false);
     expect(mismatchRes.turn.text).not.toContain('متجر السر');
     expect(mismatchRes.turn.choices).toHaveLength(2);
 
-    // Miss case produces identical neutral text
+    // Miss case produces identical generic text and zero OTP deliveries
     customerFindFirstSpy.mockResolvedValueOnce(null);
     const r2 = await service.chat(null, null, { message: 'عميل حالي', language: 'ar' });
     await service.chat(null, null, { conversationId: r2.conversationId, guestSessionId: r2.guestSessionId, message: 'خالد محمد', language: 'ar' });
@@ -425,23 +477,21 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
       message: '0779999999',
       language: 'ar',
     });
+    expect(sendTemplateSpy).not.toHaveBeenCalled();
     expect(missRes.turn.text).toBe(mismatchRes.turn.text);
   });
 
-  it('17. Rate-limits returning-customer identification after 5 failed attempts', async () => {
-    const r1 = await service.chat(null, null, { message: 'عميل حالي', language: 'ar' });
-    const convId = r1.conversationId;
-    const guestId = r1.guestSessionId!;
-    await service.chat(null, null, { conversationId: convId, guestSessionId: guestId, message: 'طارق', language: 'ar' });
-
+  it('17. Rate-limits returning-customer identification after 5 lookup attempts', async () => {
     for (let i = 0; i < 5; i += 1) {
-      await service.chat(null, null, { conversationId: convId, guestSessionId: guestId, message: '771111111', language: 'ar' });
-      await service.chat(null, null, { conversationId: convId, guestSessionId: guestId, message: 'إعادة إدخال البيانات', language: 'ar' });
-      await service.chat(null, null, { conversationId: convId, guestSessionId: guestId, message: 'طارق', language: 'ar' });
+      const r = await service.chat(null, null, { guestSessionId: 'rate-limit-guest', message: 'عميل حالي', language: 'ar' });
+      await service.chat(null, null, { conversationId: r.conversationId, guestSessionId: 'rate-limit-guest', message: 'طارق', language: 'ar' });
+      await service.chat(null, null, { conversationId: r.conversationId, guestSessionId: 'rate-limit-guest', message: '771111111', language: 'ar' });
     }
     expect(customerFindFirstSpy).toHaveBeenCalledTimes(5);
 
-    const blocked = await service.chat(null, null, { conversationId: convId, guestSessionId: guestId, message: '771111111', language: 'ar' });
+    const r6 = await service.chat(null, null, { guestSessionId: 'rate-limit-guest', message: 'عميل حالي', language: 'ar' });
+    await service.chat(null, null, { conversationId: r6.conversationId, guestSessionId: 'rate-limit-guest', message: 'طارق', language: 'ar' });
+    const blocked = await service.chat(null, null, { conversationId: r6.conversationId, guestSessionId: 'rate-limit-guest', message: '771111111', language: 'ar' });
     expect(customerFindFirstSpy).toHaveBeenCalledTimes(5);
     expect(blocked.pricesUnlocked).toBe(false);
     expect(blocked.onboarding.stage).toBe('awaiting_returning_retry');

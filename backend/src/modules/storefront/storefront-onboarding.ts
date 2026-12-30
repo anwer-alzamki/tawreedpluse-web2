@@ -1,10 +1,11 @@
 import type { Lang } from '../../common/decorators';
-import { normalizeStorefrontPhone } from './storefront-phone';
+import { normalizeStorefrontPhone, toAsciiDigits } from './storefront-phone';
 
 export type OnboardingStage =
   | 'awaiting_customer_name'
   | 'awaiting_returning_name'
   | 'awaiting_returning_phone'
+  | 'awaiting_returning_otp'
   | 'awaiting_returning_retry'
   | 'awaiting_business_name'
   | 'awaiting_business_location'
@@ -41,6 +42,8 @@ export interface OnboardingStepResult {
   replyText?: string;
   choices?: StorefrontChoice[];
   lookupReturningCustomer?: { name: string; normalizedPhone: string };
+  verifyReturningOtp?: { otpCode: string };
+  resendReturningOtp?: boolean;
   shouldStartDiscovery?: boolean;
   profileUpdated?: boolean;
 }
@@ -48,6 +51,16 @@ export interface OnboardingStepResult {
 export function buildStepChoices(stage: OnboardingStage, lang: Lang): StorefrontChoice[] | undefined {
   const isAr = lang === 'ar';
   switch (stage) {
+    case 'awaiting_returning_otp':
+      return isAr
+        ? [
+            { label: 'إعادة إرسال الرمز', value: 'إعادة إرسال الرمز' },
+            { label: 'تسجيل عميل جديد', value: 'تسجيل عميل جديد' },
+          ]
+        : [
+            { label: 'Resend code', value: 'Resend code' },
+            { label: 'Register as new customer', value: 'Register as new customer' },
+          ];
     case 'awaiting_returning_retry':
       return isAr
         ? [
@@ -180,6 +193,11 @@ export function buildStepPrompt(stage: OnboardingStage, lang: Lang, state: Store
       return isAr
         ? `شكراً أستاذ ${state.returningCandidateName ?? ''} 🌹\n\nالرجاء إدخال رقم هاتفك مع رمز الدولة (الافتراضي لليمن 967+):`
         : `Thank you, ${state.returningCandidateName ?? ''} 🌹\n\nPlease enter your mobile phone number with country code (default for Yemen +967):`;
+
+    case 'awaiting_returning_otp':
+      return isAr
+        ? 'إذا كانت البيانات المدخلة مطابقة لحساب مسجل لدينا، فسيتم إرسال رمز تحقق (OTP) مكوّن من 6 أرقام عبر واتساب.\n\nالرجاء إدخال رمز التحقق لإتمام استرجاع بيانات متجرك:'
+        : 'If the details match a registered account, a 6-digit verification code (OTP) will be sent via WhatsApp.\n\nPlease enter the verification code to restore your store profile:';
 
     case 'awaiting_returning_retry':
       return isAr
@@ -518,6 +536,45 @@ export function processOnboardingTurn(params: {
           name: next.returningCandidateName ?? '',
           normalizedPhone,
         },
+      };
+    }
+
+    case 'awaiting_returning_otp': {
+      if (NEW_CUST_INTENT_RE.test(trimmed)) {
+        next.returningCandidateName = undefined;
+        next.returningCandidatePhone = undefined;
+        next.stage = 'awaiting_customer_name';
+        return {
+          nextState: next,
+          handled: true,
+          replyText: buildStepPrompt('awaiting_customer_name', lang, next),
+        };
+      }
+      const RESEND_OTP_RE =
+        /^(?:إعادة\s*إرسال\s*الرمز|اعادة\s*ارسال\s*الرمز|أرسل\s*الرمز\s*مجدداً|resend\s*code|resend\s*otp|resend)[!.،؟?\s]*$/i;
+      if (RESEND_OTP_RE.test(trimmed)) {
+        return {
+          nextState: next,
+          handled: true,
+          resendReturningOtp: true,
+        };
+      }
+      const asciiOtp = toAsciiDigits(trimmed);
+      const otpMatch = asciiOtp.match(/\b(\d{6})\b/);
+      if (!otpMatch?.[1]) {
+        return {
+          nextState: next,
+          handled: true,
+          replyText: isAr
+            ? 'يرجى إدخال رمز التحقق المكوّن من 6 أرقام الذي وصلك عبر واتساب، أو اختيار «إعادة إرسال الرمز».'
+            : 'Please enter the 6-digit verification code sent to your WhatsApp, or choose "Resend code".',
+          choices: buildStepChoices('awaiting_returning_otp', lang),
+        };
+      }
+      return {
+        nextState: next,
+        handled: true,
+        verifyReturningOtp: { otpCode: otpMatch[1] },
       };
     }
 

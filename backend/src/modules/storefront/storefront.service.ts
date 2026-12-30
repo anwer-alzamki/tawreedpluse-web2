@@ -28,6 +28,7 @@ import {
   type StorefrontOnboardingState,
 } from './storefront-onboarding';
 import { normalizeStorefrontPhone } from './storefront-phone';
+import { WhatsAppOtpService } from './whatsapp-otp.service';
 import {
   STOREFRONT_READ_ONLY_TOOLS,
   STOREFRONT_TOOL_DEFINITIONS,
@@ -97,6 +98,7 @@ export class StorefrontService {
     @Optional() private readonly cart?: CartService,
     @Optional() private readonly orders?: OrdersService,
     @Optional() private readonly prisma?: PrismaService,
+    @Optional() private readonly whatsAppOtp?: WhatsAppOtpService,
   ) {}
 
   resolveOwnerKey(customerId: string | null, guestSessionId?: string): { ownerKey: string; guestSessionId?: string } {
@@ -311,19 +313,22 @@ export class StorefrontService {
       createdAt: new Date().toISOString(),
     };
 
-    if (onboardingOutcome.lookupReturningCustomer) {
-      const lookupResult = await this.handleReturningCustomerLookup(
-        conv,
-        lang,
-        onboardingOutcome.lookupReturningCustomer,
-      );
-      pricesUnlocked = lookupResult.pricesUnlocked;
+    const returningAction = onboardingOutcome.lookupReturningCustomer
+      ? await this.handleReturningCustomerLookup(conv, lang, onboardingOutcome.lookupReturningCustomer)
+      : onboardingOutcome.verifyReturningOtp
+        ? await this.handleReturningOtpVerify(conv, lang, onboardingOutcome.verifyReturningOtp.otpCode)
+        : onboardingOutcome.resendReturningOtp
+          ? await this.handleReturningOtpResend(conv, lang)
+          : null;
+
+    if (returningAction) {
+      pricesUnlocked = returningAction.pricesUnlocked;
       const assistantTurn: StorefrontTurn = {
         id: randomUUID(),
         role: 'assistant',
-        text: lookupResult.replyText,
+        text: returningAction.replyText,
         language: lang,
-        ...(lookupResult.choices?.length === 2 ? { choices: lookupResult.choices } : {}),
+        ...(returningAction.choices?.length === 2 ? { choices: returningAction.choices } : {}),
         orderSummary: null,
         createdOrder: null,
         createdAt: new Date().toISOString(),
@@ -735,14 +740,7 @@ export class StorefrontService {
       normalizedPhone && this.prisma
         ? await this.prisma.customer.findFirst({
             where: { phone: normalizedPhone, deletedAt: null },
-            select: {
-              id: true,
-              fullName: true,
-              businessName: true,
-              city: true,
-              isWholesaleBuyer: true,
-              qualificationNotes: true,
-            },
+            select: { id: true, fullName: true },
           })
         : null;
 
@@ -750,7 +748,109 @@ export class StorefrontService {
       Boolean(existingCustomer) &&
       existingCustomer!.fullName.trim().toLowerCase() === lookup.name.trim().toLowerCase();
 
-    if (!existingCustomer || !nameMatches) {
+    if (existingCustomer && nameMatches && normalizedPhone && this.whatsAppOtp) {
+      await this.whatsAppOtp.issueAndSendOtp({
+        ownerKey: conv.ownerKey,
+        conversationId: conv.id,
+        customerId: existingCustomer.id,
+        phone: normalizedPhone,
+      });
+    }
+
+    // Always transition to awaiting_returning_otp with an identical generic prompt
+    // so customer existence is never revealed before OTP verification.
+    const nextState: StorefrontOnboardingState = {
+      ...(conv.onboarding ?? {}),
+      stage: 'awaiting_returning_otp',
+      businessQualified: false,
+    };
+    conv.onboarding = nextState;
+    return {
+      replyText: buildStepPrompt('awaiting_returning_otp', lang, nextState),
+      pricesUnlocked: false,
+      choices: buildStepChoices('awaiting_returning_otp', lang),
+    };
+  }
+
+  private async handleReturningOtpVerify(
+    conv: StorefrontConversationState,
+    lang: Lang,
+    otpCode: string,
+  ): Promise<{ replyText: string; pricesUnlocked: boolean; choices?: StorefrontChoice[] }> {
+    const normalizedPhone = conv.onboarding?.returningCandidatePhone;
+    if (!this.whatsAppOtp || !normalizedPhone) {
+      const nextState: StorefrontOnboardingState = {
+        ...(conv.onboarding ?? {}),
+        stage: 'awaiting_returning_retry',
+        businessQualified: false,
+      };
+      conv.onboarding = nextState;
+      return {
+        replyText:
+          lang === 'ar'
+            ? 'تعذر التحقق من الرمز حالياً. يمكنك إعادة المحاولة أو التسجيل كعميل جديد.'
+            : 'Unable to verify code right now. Please try again or register as a new customer.',
+        pricesUnlocked: false,
+        choices: buildStepChoices('awaiting_returning_retry', lang),
+      };
+    }
+
+    const verification = await this.whatsAppOtp.verifyOtp({
+      ownerKey: conv.ownerKey,
+      conversationId: conv.id,
+      normalizedPhone,
+      otpCode,
+    });
+
+    if (!verification.ok || !verification.customerId) {
+      if (verification.reason === 'MAX_ATTEMPTS') {
+        const nextState: StorefrontOnboardingState = {
+          ...(conv.onboarding ?? {}),
+          stage: 'awaiting_returning_retry',
+          businessQualified: false,
+        };
+        conv.onboarding = nextState;
+        return {
+          replyText:
+            lang === 'ar'
+              ? 'تم تجاوز الحد الأقصى لمحاولات إدخال رمز التحقق. يرجى إعادة المحاولة أو التسجيل كعميل جديد.'
+              : 'Maximum OTP verification attempts exceeded. Please try again or register as a new customer.',
+          pricesUnlocked: false,
+          choices: buildStepChoices('awaiting_returning_retry', lang),
+        };
+      }
+
+      const nextState: StorefrontOnboardingState = {
+        ...(conv.onboarding ?? {}),
+        stage: 'awaiting_returning_otp',
+        businessQualified: false,
+      };
+      conv.onboarding = nextState;
+      return {
+        replyText:
+          lang === 'ar'
+            ? 'رمز التحقق غير صحيح أو منتهي الصلاحية. يرجى التأكد من الرمز أو طلب «إعادة إرسال الرمز».'
+            : 'The verification code is invalid or expired. Please check the code or choose "Resend code".',
+        pricesUnlocked: false,
+        choices: buildStepChoices('awaiting_returning_otp', lang),
+      };
+    }
+
+    const existingCustomer = this.prisma
+      ? await this.prisma.customer.findFirst({
+          where: { id: verification.customerId, deletedAt: null },
+          select: {
+            id: true,
+            fullName: true,
+            businessName: true,
+            city: true,
+            isWholesaleBuyer: true,
+            qualificationNotes: true,
+          },
+        })
+      : null;
+
+    if (!existingCustomer) {
       const nextState: StorefrontOnboardingState = {
         ...(conv.onboarding ?? {}),
         stage: 'awaiting_returning_retry',
@@ -815,22 +915,68 @@ export class StorefrontService {
 
     conv.persistedCustomerId = existingCustomer.id;
     conv.onboarding = restoredState;
-    await this.cache.del(attemptKey);
+    await this.cache.del(`storefront:id-attempt:${conv.ownerKey}`);
 
     const pricesUnlocked = Boolean(restoredState.businessQualified);
     const bizLabel = restoredState.businessName ? ` (${restoredState.businessName})` : '';
     const replyText =
       lang === 'ar'
         ? pricesUnlocked
-          ? `يا مرحبا بعودتك أستاذ ${restoredState.customerName} 🌹\n\nتم التعرف على بيانات متجرك${bizLabel} وتفعيل عرض الأسعار لك. تفضل، كيف أقدر أساعدك اليوم؟`
-          : `يا مرحبا بعودتك أستاذ ${restoredState.customerName} 🌹\n\nتم التعرف على بياناتك بنجاح. كيف أقدر أساعدك اليوم؟`
+          ? `يا مرحبا بعودتك أستاذ ${restoredState.customerName} 🌹\n\nتم التحقق من هويتك واسترجاع بيانات متجرك${bizLabel} وتفعيل عرض الأسعار لك. تفضل، كيف أقدر أساعدك اليوم؟`
+          : `يا مرحبا بعودتك أستاذ ${restoredState.customerName} 🌹\n\nتم التحقق من هويتك واسترجاع بياناتك بنجاح. كيف أقدر أساعدك اليوم؟`
         : pricesUnlocked
-          ? `Welcome back, ${restoredState.customerName} 🌹\n\nWe recognized your store profile${bizLabel} and unlocked product prices for this session. How can I help you today?`
-          : `Welcome back, ${restoredState.customerName} 🌹\n\nWe recognized your profile. How can I help you today?`;
+          ? `Welcome back, ${restoredState.customerName} 🌹\n\nYour identity is verified, your store profile${bizLabel} is restored, and product prices are unlocked for this session. How can I help you today?`
+          : `Welcome back, ${restoredState.customerName} 🌹\n\nYour identity is verified and your profile is restored. How can I help you today?`;
 
     return {
       replyText,
       pricesUnlocked,
+    };
+  }
+
+  private async handleReturningOtpResend(
+    conv: StorefrontConversationState,
+    lang: Lang,
+  ): Promise<{ replyText: string; pricesUnlocked: boolean; choices?: StorefrontChoice[] }> {
+    const candidateName = conv.onboarding?.returningCandidateName?.trim() ?? '';
+    const normalizedPhone = normalizeStorefrontPhone(conv.onboarding?.returningCandidatePhone ?? '');
+    let cooldownActive = false;
+
+    if (this.whatsAppOtp && this.prisma && normalizedPhone && candidateName) {
+      const existingCustomer = await this.prisma.customer.findFirst({
+        where: { phone: normalizedPhone, deletedAt: null },
+        select: { id: true, fullName: true },
+      });
+      if (existingCustomer && existingCustomer.fullName.trim().toLowerCase() === candidateName.toLowerCase()) {
+        const res = await this.whatsAppOtp.issueAndSendOtp({
+          ownerKey: conv.ownerKey,
+          conversationId: conv.id,
+          customerId: existingCustomer.id,
+          phone: normalizedPhone,
+        });
+        if (res.reason === 'COOLDOWN_ACTIVE') {
+          cooldownActive = true;
+        }
+      }
+    }
+
+    const nextState: StorefrontOnboardingState = {
+      ...(conv.onboarding ?? {}),
+      stage: 'awaiting_returning_otp',
+      businessQualified: false,
+    };
+    conv.onboarding = nextState;
+
+    return {
+      replyText: cooldownActive
+        ? lang === 'ar'
+          ? 'يرجى الانتظار قليلاً قبل طلب إعادة إرسال رمز التحقق.'
+          : 'Please wait a moment before requesting another verification code.'
+        : lang === 'ar'
+          ? 'إذا كانت البيانات المدخلة مطابقة لحساب مسجل لدينا، فقد تم إرسال رمز تحقق جديد عبر واتساب. أدخل الرمز للمتابعة:'
+          : 'If the details match a registered account, a new verification code has been sent via WhatsApp. Enter the code to continue:',
+      pricesUnlocked: false,
+      choices: buildStepChoices('awaiting_returning_otp', lang),
     };
   }
 

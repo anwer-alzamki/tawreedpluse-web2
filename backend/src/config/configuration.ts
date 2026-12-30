@@ -75,6 +75,11 @@ export interface WhatsAppConfig {
   maxProductCards: number;
   rateLimitPerMinute: number;
   rateLimitPerDay: number;
+  otpTemplateName: string;
+  otpTemplateLanguage: string;
+  otpTtlSeconds: number;
+  otpMaxAttempts: number;
+  otpResendCooldownSeconds: number;
 }
 
 /** Google Gemini API configuration. Server-side only: never returned by any API. */
@@ -423,6 +428,11 @@ export default (): AppConfig => {
       maxProductCards: int(e.WHATSAPP_MAX_PRODUCT_CARDS, 4),
       rateLimitPerMinute: int(e.WHATSAPP_RATE_LIMIT_PER_MINUTE, 12),
       rateLimitPerDay: int(e.WHATSAPP_RATE_LIMIT_PER_DAY, 150),
+      otpTemplateName: (cleanEnv(e.WHATSAPP_OTP_TEMPLATE_NAME) ?? '').trim(),
+      otpTemplateLanguage: (cleanEnv(e.WHATSAPP_OTP_TEMPLATE_LANGUAGE) || 'ar').trim(),
+      otpTtlSeconds: int(e.WHATSAPP_OTP_TTL_SECONDS, 300),
+      otpMaxAttempts: int(e.WHATSAPP_OTP_MAX_ATTEMPTS, 5),
+      otpResendCooldownSeconds: int(e.WHATSAPP_OTP_RESEND_COOLDOWN_SECONDS, 60),
     },
     wholesale: {
       hidePublicPrices: bool(e.WHOLESALE_HIDE_PUBLIC_PRICES, true),
