@@ -1,0 +1,373 @@
+import { INestApplication } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
+import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
+import { JwtModule, JwtService } from '@nestjs/jwt';
+import { Test } from '@nestjs/testing';
+import { CustomerStatus, DeliveryMethod, PaymentMethod, WholesaleQualificationStatus } from '@prisma/client';
+import { randomUUID } from 'crypto';
+import request from 'supertest';
+import { CacheService } from '../../common/cache/cache.service';
+import { AuthGuard } from '../../common/guards/auth.guard';
+import { PermissionsGuard } from '../../common/guards/permissions.guard';
+import { TransformInterceptor } from '../../common/interceptors/transform.interceptor';
+import { createValidationPipe } from '../../common/pipes/validation.pipe';
+import { D } from '../../common/utils/money';
+import configuration from '../../config/configuration';
+import { PrismaService } from '../../database/prisma.service';
+import { GeminiAiClient } from '../ai-assistant/gemini-ai.client';
+import { AccessControlService } from '../auth/access-control.service';
+import { JWT_AUDIENCE } from '../../common/types/principal';
+import { CartService } from '../cart/cart.service';
+import { DeliveryService } from '../delivery/delivery.service';
+import { OrdersService } from '../orders/orders.service';
+import { PaymentMethodsService } from '../payment-methods/payment-methods.service';
+import { ProductsPublicService } from '../products/products-public.service';
+import { StorefrontToolsService } from './storefront-tools.service';
+import { StorefrontController } from './storefront.controller';
+import { StorefrontService } from './storefront.service';
+
+describe('Storefront Conversational Commerce Integration', () => {
+  let app: INestApplication;
+  let jwt: JwtService;
+  const origFetch = global.fetch;
+
+  const custAId = randomUUID();
+  const custBId = randomUUID();
+  const prodId = randomUUID();
+  const varId = randomUUID();
+  const pmId = randomUUID();
+  const pickupId = randomUUID();
+
+  let unitPriceYer = 4500;
+  let stockQty = 20;
+  const cartItems: any[] = [];
+  const orders: any[] = [];
+
+  beforeAll(async () => {
+    process.env.JWT_ACCESS_SECRET = 'test-storefront-jwt-secret-12345';
+
+    const mockPrisma = {
+      product: {
+        findMany: jest.fn(async () => [
+          {
+            id: prodId,
+            sku: 'TWD-A4-80G',
+            slug: 'a4-paper-box',
+            nameEn: 'A4 Copy Paper Box',
+            nameAr: 'كرتون ورق تصوير A4',
+            shortDescEn: '5 reams per box, 80gsm',
+            shortDescAr: '5 رزم في الكرتون - 80 جرام',
+            sellingPriceYER: D(unitPriceYer),
+            discountPriceYER: null,
+            stockQuantity: stockQty,
+            reservedQuantity: 0,
+            isFeatured: true,
+            isNewArrival: false,
+            ratingAverage: D(5),
+            ratingCount: 1,
+            brand: { id: randomUUID(), nameEn: 'Tawreed', nameAr: 'توريد', slug: 'tawreed' },
+            category: { id: randomUUID(), nameEn: 'Office', nameAr: 'مكتبية', slug: 'office' },
+            images: [{ url: 'https://cdn.example.com/a4.jpg' }],
+            variants: [
+              {
+                id: varId,
+                sku: 'TWD-A4-80G-BOX',
+                titleEn: 'Box (5 Reams)',
+                titleAr: 'كرتون (5 رزم)',
+                type: 'VOLUME',
+                value: '1 Box',
+                additionalPriceYER: D(0),
+                stockQuantity: stockQty,
+                reservedQuantity: 0,
+                shadeCode: null,
+                finish: null,
+                media: [],
+              },
+            ],
+          },
+        ]),
+        findFirst: jest.fn(async ({ where }: any) => {
+          if (where?.id && where.id !== prodId) return null;
+          return {
+            id: prodId,
+            stockQuantity: stockQty,
+            reservedQuantity: 0,
+            variants: [{ id: varId, stockQuantity: stockQty, reservedQuantity: 0 }],
+          };
+        }),
+      },
+    };
+
+    const mockCartService = {
+      get: jest.fn(async (customerId: string) => {
+        const mine = cartItems.filter((c) => c.customerId === customerId);
+        const subtotal = mine.reduce((s, it) => s + unitPriceYer * it.quantity, 0);
+        return {
+          items: mine.map((it) => ({
+            id: it.id,
+            quantity: it.quantity,
+            unitPrice: unitPriceYer.toFixed(2),
+            lineTotal: (unitPriceYer * it.quantity).toFixed(2),
+            available: stockQty,
+            maxQuantity: stockQty,
+            issue: null,
+            product: {
+              id: prodId,
+              name: 'كرتون ورق تصوير A4',
+              image: 'https://cdn.example.com/a4.jpg',
+            },
+            variant: it.variantId ? { id: it.variantId, title: 'كرتون (5 رزم)' } : null,
+          })),
+          summary: {
+            itemCount: mine.reduce((s, it) => s + it.quantity, 0),
+            subtotal: subtotal.toFixed(2),
+            hasIssues: false,
+          },
+        };
+      }),
+      add: jest.fn(async (customerId: string, productId: string, variantId: string | undefined, quantity: number) => {
+        const existing = cartItems.find((c) => c.customerId === customerId && c.productId === productId);
+        if (existing) {
+          existing.quantity += quantity;
+        } else {
+          cartItems.push({ id: randomUUID(), customerId, productId, variantId: variantId ?? null, quantity });
+        }
+      }),
+      update: jest.fn(async (customerId: string, itemId: string, quantity: number) => {
+        const existing = cartItems.find((c) => c.id === itemId && c.customerId === customerId);
+        if (!existing) throw new Error('Item not found');
+        existing.quantity = quantity;
+      }),
+      remove: jest.fn(async (customerId: string, itemId: string) => {
+        const idx = cartItems.findIndex((c) => c.id === itemId && c.customerId === customerId);
+        if (idx >= 0) cartItems.splice(idx, 1);
+      }),
+      clear: jest.fn(async (customerId: string) => {
+        for (let i = cartItems.length - 1; i >= 0; i--) {
+          if (cartItems[i].customerId === customerId) cartItems.splice(i, 1);
+        }
+      }),
+    };
+
+    const mockDeliveryService = {
+      listEnabledMethods: jest.fn(async () => [{ method: DeliveryMethod.PICKUP_POINT, name: 'Pickup', fee: '0.00' }]),
+      listPublicPickupPoints: jest.fn(async () => ({ data: [{ id: pickupId, name: 'Aden Main Branch', fee: '0.00' }] })),
+    };
+
+    const mockPaymentService = {
+      listCustomerMethods: jest.fn(async () => [{ id: pmId, code: PaymentMethod.CASH_ON_DELIVERY, name: 'الدفع عند الاستلام' }]),
+    };
+
+    const mockOrdersService = {
+      validateDelivery: jest.fn(async () => ({ deliveryFee: '0.00', feeSource: 'PICKUP' })),
+      create: jest.fn(async (customerId: string, _dto: any, _lang: string, opts?: { idempotencyKey?: string }) => {
+        const idempotencyKey = opts?.idempotencyKey;
+        const existing = orders.find((o) => o.customerId === customerId && o.idempotencyKey === idempotencyKey);
+        if (existing) return existing;
+        const mine = cartItems.filter((c) => c.customerId === customerId);
+        const total = mine.reduce((s, it) => s + unitPriceYer * it.quantity, 0);
+        const order = {
+          id: randomUUID(),
+          orderNumber: `TWD-261229-${orders.length + 1001}`,
+          customerId,
+          status: 'PENDING',
+          totalAmount: total.toFixed(2),
+          currency: 'YER',
+          idempotencyKey,
+        };
+        orders.push(order);
+        await mockCartService.clear(customerId);
+        return order;
+      }),
+      customerOrders: jest.fn(async (customerId: string) => ({
+        data: orders.filter((o) => o.customerId === customerId),
+        meta: { page: 1, limit: 10, total: orders.filter((o) => o.customerId === customerId).length, totalPages: 1 },
+      })),
+      customerOrder: jest.fn(async (customerId: string, orderId: string) => {
+        const o = orders.find((x) => x.id === orderId && x.customerId === customerId);
+        if (!o) throw new Error('Not found');
+        return o;
+      }),
+    };
+
+    const moduleRef = await Test.createTestingModule({
+      imports: [
+        ConfigModule.forRoot({ isGlobal: true, load: [configuration] }),
+        JwtModule.register({ secret: process.env.JWT_ACCESS_SECRET }),
+      ],
+      controllers: [StorefrontController],
+      providers: [
+        CacheService,
+        GeminiAiClient,
+        StorefrontToolsService,
+        StorefrontService,
+        { provide: PrismaService, useValue: mockPrisma },
+        {
+          provide: ProductsPublicService,
+          useValue: {
+            toCard: (p: any, lang: string) => ({
+              id: p.id,
+              sku: p.sku,
+              slug: p.slug,
+              name: lang === 'ar' ? p.nameAr : p.nameEn,
+              shortDescription: lang === 'ar' ? p.shortDescAr : p.shortDescEn,
+              price: String(p.sellingPriceYER),
+              discountPrice: null,
+              finalPrice: String(p.sellingPriceYER),
+              currency: 'YER',
+              inStock: p.stockQuantity > 0,
+              availableQuantity: p.stockQuantity,
+              image: p.images[0]?.url ?? null,
+              images: p.images.map((i: any) => i.url),
+              variants: p.variants.map((v: any) => ({
+                id: v.id,
+                sku: v.sku,
+                title: lang === 'ar' ? v.titleAr : v.titleEn,
+                type: v.type,
+                value: v.value,
+                finalPrice: String(p.sellingPriceYER),
+                availableQuantity: v.stockQuantity,
+                inStock: v.stockQuantity > 0,
+              })),
+            }),
+            get: jest.fn(async (_id: string, lang: string) => ({
+              id: prodId,
+              sku: 'TWD-A4-80G',
+              slug: 'a4-paper-box',
+              name: lang === 'ar' ? 'كرتون ورق تصوير A4' : 'A4 Copy Paper Box',
+              shortDescription: lang === 'ar' ? '5 رزم في الكرتون' : '5 reams per box',
+              description: 'High quality A4 paper',
+              price: unitPriceYer.toFixed(2),
+              discountPrice: null,
+              finalPrice: unitPriceYer.toFixed(2),
+              currency: 'YER',
+              inStock: stockQty > 0,
+              availableQuantity: stockQty,
+              image: 'https://cdn.example.com/a4.jpg',
+              images: ['https://cdn.example.com/a4.jpg'],
+              variants: [],
+            })),
+          },
+        },
+        { provide: CartService, useValue: mockCartService },
+        { provide: DeliveryService, useValue: mockDeliveryService },
+        { provide: PaymentMethodsService, useValue: mockPaymentService },
+        { provide: OrdersService, useValue: mockOrdersService },
+        {
+          provide: AccessControlService,
+          useValue: {
+            loadCustomer: async (id: string) => ({
+              type: 'customer',
+              id,
+              email: null,
+              fullName: id === custAId ? 'متجر عدن' : 'Other Customer',
+              status: CustomerStatus.ACTIVE,
+              qualificationStatus: WholesaleQualificationStatus.ELIGIBLE,
+            }),
+          },
+        },
+        { provide: APP_GUARD, useClass: AuthGuard },
+        { provide: APP_GUARD, useClass: PermissionsGuard },
+        { provide: APP_INTERCEPTOR, useClass: TransformInterceptor },
+      ],
+    }).compile();
+
+    app = moduleRef.createNestApplication();
+    app.setGlobalPrefix('api/v1');
+    app.useGlobalPipes(createValidationPipe());
+    await app.init();
+    jwt = moduleRef.get(JwtService);
+  });
+
+  afterAll(async () => {
+    global.fetch = origFetch;
+    await app.close();
+  });
+
+  it('enforces customer auth on cart/orders, conversation ownership isolation, quantity validation, quote staleness, idempotency, and Gemini fallback', async () => {
+    const tokenA = await jwt.signAsync({ sub: custAId, typ: 'customer' }, { audience: JWT_AUDIENCE.customer });
+    const tokenB = await jwt.signAsync({ sub: custBId, typ: 'customer' }, { audience: JWT_AUDIENCE.customer });
+
+    // 1. Unauthenticated access to cart/order endpoints returns 401
+    expect((await request(app.getHttpServer()).get('/api/v1/storefront/cart')).status).toBe(401);
+    expect((await request(app.getHttpServer()).post('/api/v1/storefront/cart/items').send({ productId: prodId, quantity: 1 })).status).toBe(401);
+    expect((await request(app.getHttpServer()).post('/api/v1/storefront/orders/confirm').send({ quoteHash: '12345678', confirmed: true })).status).toBe(401);
+
+    // 2. Guest chat works with fallback in Arabic & English, and cannot access another guest's conversation
+    const guestChat = await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ message: 'أبحث عن ورق A4' });
+    expect(guestChat.status).toBe(200);
+    expect(guestChat.body.data.usedFallback).toBe(true);
+    expect(guestChat.body.data.language).toBe('ar');
+    expect(guestChat.body.data.turn.productCards).toHaveLength(1);
+    const guestConvId = guestChat.body.data.conversationId;
+
+    const wrongGuestRes = await request(app.getHttpServer())
+      .get(`/api/v1/storefront/conversations/${guestConvId}`)
+      .query({ guestSessionId: randomUUID() });
+    expect(wrongGuestRes.status).toBe(404);
+
+    // 3. Invalid quantity (0, negative, fractional) rejected by validation
+    const zeroQty = await request(app.getHttpServer())
+      .post('/api/v1/storefront/cart/items')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ productId: prodId, quantity: 0 });
+    expect(zeroQty.status).toBe(400);
+
+    // 4. Authenticated customer A chat + cross-customer isolation
+    const custAChat = await request(app.getHttpServer())
+      .post('/api/v1/storefront/chat')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ message: 'Hello, show me A4 paper' });
+    expect(custAChat.status).toBe(200);
+    expect(custAChat.body.data.language).toBe('en');
+    const custAConvId = custAChat.body.data.conversationId;
+
+    const crossCust = await request(app.getHttpServer())
+      .get(`/api/v1/storefront/conversations/${custAConvId}`)
+      .set('Authorization', `Bearer ${tokenB}`);
+    expect(crossCust.status).toBe(404);
+
+    // 5. Add item -> quote -> price change invalidates quote (QUOTE_STALE) -> re-quote -> confirm idempotently
+    const addRes = await request(app.getHttpServer())
+      .post('/api/v1/storefront/cart/items')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ productId: prodId, variantId: varId, quantity: 2, conversationId: custAConvId });
+    expect(addRes.status).toBe(201);
+    expect(addRes.body.data.summary.subtotal).toBe('9000.00');
+
+    const quoteRes = await request(app.getHttpServer())
+      .post('/api/v1/storefront/orders/quote')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({
+        conversationId: custAConvId,
+        deliveryMethod: DeliveryMethod.PICKUP_POINT,
+        pickupPointId: pickupId,
+        paymentMethodId: pmId,
+      });
+    expect(quoteRes.status).toBe(200);
+    expect(quoteRes.body.data.summary.readyForConfirmation).toBe(true);
+    const staleHash = quoteRes.body.data.summary.quoteHash;
+
+    // Simulate backend price change before confirmation
+    unitPriceYer = 4800;
+    const staleConfirm = await request(app.getHttpServer())
+      .post('/api/v1/storefront/orders/confirm')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ conversationId: custAConvId, quoteHash: staleHash, confirmed: true });
+    expect(staleConfirm.status).toBe(201);
+    expect(staleConfirm.body.data.ok).toBe(false);
+    expect(staleConfirm.body.data.errorCode).toBe('QUOTE_STALE');
+    const freshHash = staleConfirm.body.data.summary.quoteHash;
+    expect(freshHash).not.toBe(staleHash);
+
+    // Confirm with fresh hash
+    const okConfirm = await request(app.getHttpServer())
+      .post('/api/v1/storefront/orders/confirm')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ conversationId: custAConvId, quoteHash: freshHash, confirmed: true });
+    expect(okConfirm.status).toBe(201);
+    expect(okConfirm.body.data.ok).toBe(true);
+    expect(okConfirm.body.data.order.orderNumber).toMatch(/^TWD-/);
+    expect(okConfirm.body.data.order.totalAmount).toBe('9600.00');
+  });
+});

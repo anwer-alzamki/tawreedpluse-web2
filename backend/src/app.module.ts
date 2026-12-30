@@ -39,6 +39,7 @@ import { CurrencyModule } from './modules/currency/currency.module';
 import { DeliveryModule } from './modules/delivery/delivery.module';
 import { PaymentMethodsModule } from './modules/payment-methods/payment-methods.module';
 import { WhatsAppModule } from './modules/whatsapp/whatsapp.module';
+import { StorefrontModule } from './modules/storefront/storefront.module';
 // <feature-modules-imports>
 
 function resolveEnvFilePaths(): string[] {
@@ -87,6 +88,7 @@ function resolveEnvFilePaths(): string[] {
     DeliveryModule,
     PaymentMethodsModule,
     WhatsAppModule,
+    StorefrontModule,
     // <feature-modules>
   ],
   providers: [
