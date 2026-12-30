@@ -119,8 +119,8 @@ export class WhatsAppOtpService {
     }
 
     const rateKey = otpRateKey(params.ownerKey);
-    const rateCount = (await this.cache.get<number>(rateKey)) ?? 0;
-    if (rateCount >= MAX_ISSUES_PER_WINDOW) {
+    const existingRate = (await this.cache.get<number>(rateKey)) ?? 0;
+    if (existingRate >= MAX_ISSUES_PER_WINDOW) {
       return { issued: false, sent: false, reason: 'RATE_LIMITED' };
     }
 
@@ -137,6 +137,17 @@ export class WhatsAppOtpService {
 
     if (!this.canDeliverTemplateOtp()) {
       return { issued: false, sent: false, reason: 'WHATSAPP_OTP_NOT_CONFIGURED' };
+    }
+
+    const rateCount =
+      typeof this.cache.increment === 'function'
+        ? await this.cache.increment(rateKey, RATE_LIMIT_WINDOW_SECONDS)
+        : existingRate + 1;
+    if (rateCount > MAX_ISSUES_PER_WINDOW) {
+      return { issued: false, sent: false, reason: 'RATE_LIMITED' };
+    }
+    if (typeof this.cache.increment !== 'function') {
+      await this.cache.set(rateKey, rateCount, RATE_LIMIT_WINDOW_SECONDS);
     }
 
     const otpCode = this.generateOtpCode();
@@ -192,7 +203,6 @@ export class WhatsAppOtpService {
     }
 
     await this.cache.set(cooldownKey, now + this.resendCooldownSeconds * 1000, this.resendCooldownSeconds);
-    await this.cache.set(rateKey, rateCount + 1, RATE_LIMIT_WINDOW_SECONDS);
 
     return { issued: true, sent: true };
   }
@@ -243,12 +253,30 @@ export class WhatsAppOtpService {
 
     const matches = expectedBuf.length === actualBuf.length && timingSafeEqual(expectedBuf, actualBuf);
     if (!matches) {
-      const nextAttempts = challenge.attempts + 1;
+      const remainingSeconds = Math.max(1, Math.ceil((challenge.expiresAtMs - Date.now()) / 1000));
+      let nextAttempts = challenge.attempts + 1;
+
+      if (typeof this.cache.atomicUpdate === 'function') {
+        const updated = await this.cache.atomicUpdate<StoredOtpChallenge>(sessionKey, remainingSeconds, (cur) => {
+          if (!cur || cur.used) return { next: null };
+          const bumped = cur.attempts + 1;
+          nextAttempts = bumped;
+          if (bumped >= cur.maxAttempts) {
+            return { next: null };
+          }
+          const rem = Math.max(1, Math.ceil((cur.expiresAtMs - Date.now()) / 1000));
+          return { next: { ...cur, attempts: bumped }, ttlSeconds: rem };
+        });
+        if (!updated || nextAttempts >= challenge.maxAttempts) {
+          return { ok: false, reason: 'MAX_ATTEMPTS' };
+        }
+        return { ok: false, reason: 'INVALID_OR_EXPIRED' };
+      }
+
       if (nextAttempts >= challenge.maxAttempts) {
         await this.cache.del(sessionKey);
         return { ok: false, reason: 'MAX_ATTEMPTS' };
       }
-      const remainingSeconds = Math.max(1, Math.ceil((challenge.expiresAtMs - Date.now()) / 1000));
       await this.cache.set(sessionKey, { ...challenge, attempts: nextAttempts }, remainingSeconds);
       return { ok: false, reason: 'INVALID_OR_EXPIRED' };
     }

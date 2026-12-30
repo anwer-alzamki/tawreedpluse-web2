@@ -10,6 +10,7 @@ import { GALLERY_IMAGE_WHERE, MEDIA_SELECT, buildTryOn, hexColorOf, isGalleryRol
 import type { PublicProductQueryDto } from './dto/product.dto';
 import { BASE_CURRENCY } from '../currency/currency';
 import { PRICED, discountPercent, listPrice, unitPrice } from './pricing';
+import { rankProductsForQuery } from './product-search';
 
 /**
  * Only what customers may see. Never select cost fields or the original (as-entered, possibly SAR)
@@ -201,20 +202,6 @@ export class ProductsPublicService {
       const range = { ...(q.minPrice ? { gte: q.minPrice } : {}), ...(q.maxPrice ? { lte: q.maxPrice } : {}) };
       and.push({ OR: [{ discountPriceYER: range }, { discountPriceYER: null, sellingPriceYER: range }] });
     }
-    if (q.q) {
-      and.push({
-        OR: [
-          { nameEn: { contains: q.q, mode: 'insensitive' } },
-          { nameAr: { contains: q.q } },
-          { sku: { contains: q.q, mode: 'insensitive' } },
-          { shortDescEn: { contains: q.q, mode: 'insensitive' } },
-          { shortDescAr: { contains: q.q } },
-          { brand: { name: { contains: q.q, mode: 'insensitive' } } },
-          { category: { nameEn: { contains: q.q, mode: 'insensitive' } } },
-          { category: { nameAr: { contains: q.q } } },
-        ],
-      });
-    }
     const orderBy: Prisma.ProductOrderByWithRelationInput[] =
       includePrices && q.sort === 'price_asc'
         ? [{ sellingPriceYER: 'asc' }]
@@ -225,6 +212,45 @@ export class ProductsPublicService {
             : q.sort === 'name'
               ? [lang === 'en' ? { nameEn: 'asc' } : { nameAr: 'asc' }]
               : [{ createdAt: 'desc' }];
+
+    if (q.q?.trim()) {
+      const baseWhere = { AND: and };
+      const candidates = await this.prisma.product.findMany({
+        where: baseWhere,
+        select: {
+          ...PUBLIC_CARD_SELECT,
+          descriptionEn: true,
+          descriptionAr: true,
+          barcode: true,
+          soldCount: true,
+          subcategory: { select: { id: true, nameEn: true, nameAr: true, slug: true } },
+        },
+        orderBy,
+        take: 200,
+      });
+      const ranked = rankProductsForQuery(
+        candidates.map((r) => ({
+          ...r,
+          brandName: r.brand?.name ?? null,
+          categoryNameEn: r.category?.nameEn ?? null,
+          categoryNameAr: r.category?.nameAr ?? null,
+          categorySlug: r.category?.slug ?? null,
+          subcategoryNameEn: r.subcategory?.nameEn ?? null,
+          subcategoryNameAr: r.subcategory?.nameAr ?? null,
+          inStock:
+            (r.variants.length > 0
+              ? r.variants.reduce((n, v) => n + Math.max(0, v.stockQuantity - v.reservedQuantity), 0)
+              : Math.max(0, r.stockQuantity - r.reservedQuantity)) > 0,
+        })),
+        q.q.trim(),
+        200,
+      );
+      const limit = Math.min(q.limit, 50);
+      const start = (Math.max(1, q.page) - 1) * limit;
+      const paged = ranked.matches.slice(start, start + limit).map((m) => this.toCard(m.item, lang, includePrices));
+      return paginated(paged, ranked.matches.length, q.page, limit);
+    }
+
     const where = { AND: and };
     const [rows, total] = await this.prisma.$transaction([
       this.prisma.product.findMany({ where, select: PUBLIC_CARD_SELECT, orderBy, ...pageArgs(q.page, q.limit) }),

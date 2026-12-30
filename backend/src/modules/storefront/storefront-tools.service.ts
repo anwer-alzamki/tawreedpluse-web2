@@ -1,4 +1,4 @@
-import { HttpException, Injectable } from '@nestjs/common';
+import { HttpException, Injectable, Logger } from '@nestjs/common';
 import { DeliveryMethod, PaymentMethod, Prisma } from '@prisma/client';
 import { createHash } from 'crypto';
 import type { Lang } from '../../common/decorators';
@@ -11,6 +11,7 @@ import { DeliveryService } from '../delivery/delivery.service';
 import { computeTotals } from '../orders/order-pricing';
 import { OrdersService } from '../orders/orders.service';
 import { PaymentMethodsService } from '../payment-methods/payment-methods.service';
+import { rankProductsForQuery, type SearchableProductInput } from '../products/product-search';
 import { ProductsPublicService, VISIBLE } from '../products/products-public.service';
 
 export interface StorefrontProductCard {
@@ -244,6 +245,8 @@ export const STOREFRONT_TOOL_DEFINITIONS: AiToolDefinition[] = [
 
 @Injectable()
 export class StorefrontToolsService {
+  private readonly logger = new Logger(StorefrontToolsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly productsPublic: ProductsPublicService,
@@ -350,6 +353,7 @@ export class StorefrontToolsService {
   }
 
   async searchProducts(args: Record<string, unknown>, ctx: WebsiteToolContext): Promise<Record<string, unknown>> {
+    const startedAt = Date.now();
     const query = typeof args.query === 'string' ? args.query.trim() : '';
     const category = typeof args.category === 'string' ? args.category.trim() : undefined;
     const maxPrice =
@@ -359,17 +363,6 @@ export class StorefrontToolsService {
 
     const where: Prisma.ProductWhereInput = {
       ...VISIBLE,
-      ...(query
-        ? {
-            OR: [
-              { nameEn: { contains: query, mode: 'insensitive' } },
-              { nameAr: { contains: query, mode: 'insensitive' } },
-              { shortDescEn: { contains: query, mode: 'insensitive' } },
-              { shortDescAr: { contains: query, mode: 'insensitive' } },
-              { sku: { contains: query, mode: 'insensitive' } },
-            ],
-          }
-        : {}),
       ...(category
         ? {
             category: {
@@ -388,24 +381,29 @@ export class StorefrontToolsService {
 
     const rows = await this.prisma.product.findMany({
       where,
-      take: limit * 2,
-      orderBy: [{ isFeatured: 'desc' }, { createdAt: 'desc' }],
+      take: query ? 200 : limit * 2,
+      orderBy: [{ isFeatured: 'desc' }, { soldCount: 'desc' }, { createdAt: 'desc' }],
       select: {
         id: true,
         sku: true,
+        barcode: true,
         slug: true,
         nameEn: true,
         nameAr: true,
         shortDescEn: true,
         shortDescAr: true,
+        descriptionEn: true,
+        descriptionAr: true,
         sellingPriceYER: true,
         discountPriceYER: true,
         stockQuantity: true,
         reservedQuantity: true,
+        soldCount: true,
         isFeatured: true,
         isNewArrival: true,
         brand: { select: { id: true, name: true, slug: true } },
         category: { select: { id: true, nameEn: true, nameAr: true, slug: true } },
+        subcategory: { select: { id: true, nameEn: true, nameAr: true, slug: true } },
         images: { orderBy: [{ isPrimary: 'desc' }, { sortOrder: 'asc' }], take: 3, select: { url: true } },
         variants: {
           where: { isActive: true },
@@ -428,20 +426,153 @@ export class StorefrontToolsService {
       },
     });
 
-    const cards: StorefrontProductCard[] = [];
-    for (const row of rows) {
-      const card = this.toCard(this.productsPublic.toCard(row as never, ctx.lang, ctx.pricesUnlocked), ctx.pricesUnlocked);
-      if (inStockOnly && !card.inStock) continue;
-      ctx.discoveredProducts.set(card.productId, card);
-      cards.push(card);
-      if (cards.length >= limit) break;
+    type CandidateRow = (typeof rows)[number];
+    const toSearchable = (r: CandidateRow): SearchableProductInput & { _row: CandidateRow; _card: StorefrontProductCard } => {
+      const card = this.toCard(this.productsPublic.toCard(r as never, ctx.lang, ctx.pricesUnlocked), ctx.pricesUnlocked);
+      return {
+        id: r.id,
+        sku: r.sku,
+        barcode: r.barcode,
+        slug: r.slug,
+        nameEn: r.nameEn,
+        nameAr: r.nameAr,
+        shortDescEn: r.shortDescEn,
+        shortDescAr: r.shortDescAr,
+        descriptionEn: r.descriptionEn,
+        descriptionAr: r.descriptionAr,
+        brandName: r.brand?.name ?? null,
+        categoryNameEn: r.category?.nameEn ?? null,
+        categoryNameAr: r.category?.nameAr ?? null,
+        categorySlug: r.category?.slug ?? null,
+        subcategoryNameEn: r.subcategory?.nameEn ?? null,
+        subcategoryNameAr: r.subcategory?.nameAr ?? null,
+        soldCount: r.soldCount ?? 0,
+        inStock: card.inStock,
+        _row: r,
+        _card: card,
+      };
+    };
+
+    const searchable = rows.map(toSearchable);
+    const ranked = query
+      ? rankProductsForQuery(searchable, query, Math.max(limit * 3, 12))
+      : {
+          matches: searchable.map((item) => ({ item, score: 1, strategy: 'exact' as const, matchedGroups: 1 })),
+          diagnostics: {
+            normalizedQuery: '',
+            intentTerms: [],
+            strategyUsed: 'none' as const,
+            matchesByStrategy: { exact: 0, normalized: 0, synonym: 0, category: 0, hybrid: 0 },
+          },
+        };
+
+    const inStockCards: StorefrontProductCard[] = [];
+    const outOfStockCards: StorefrontProductCard[] = [];
+    for (const match of ranked.matches) {
+      const card = match.item._card;
+      if (card.inStock) {
+        inStockCards.push(card);
+      } else {
+        outOfStockCards.push(card);
+      }
     }
+
+    const cards = (inStockOnly ? inStockCards : [...inStockCards, ...outOfStockCards]).slice(0, limit);
+    for (const card of cards) {
+      ctx.discoveredProducts.set(card.productId, card);
+    }
+
+    let availabilityStatus: 'AVAILABLE' | 'OUT_OF_STOCK' | 'UNPUBLISHED' | 'NOT_FOUND' = 'NOT_FOUND';
+    let unpublishedMatchCount = 0;
+
+    if (cards.length > 0) {
+      availabilityStatus = 'AVAILABLE';
+    } else if (outOfStockCards.length > 0) {
+      availabilityStatus = 'OUT_OF_STOCK';
+    } else if (query) {
+      // Safe existence check for unpublished products without exposing unpublished rows/prices to customers.
+      const draftRows = await this.prisma.product.findMany({
+        where: { deletedAt: null, status: { not: 'ACTIVE' } },
+        take: 100,
+        select: {
+          id: true,
+          sku: true,
+          barcode: true,
+          slug: true,
+          nameEn: true,
+          nameAr: true,
+          shortDescEn: true,
+          shortDescAr: true,
+          descriptionEn: true,
+          descriptionAr: true,
+          category: { select: { nameEn: true, nameAr: true, slug: true } },
+        },
+      });
+      const draftRanked = rankProductsForQuery(
+        draftRows.map((d) => ({
+          id: d.id,
+          sku: d.sku,
+          barcode: d.barcode,
+          slug: d.slug,
+          nameEn: d.nameEn,
+          nameAr: d.nameAr,
+          shortDescEn: d.shortDescEn,
+          shortDescAr: d.shortDescAr,
+          descriptionEn: d.descriptionEn,
+          descriptionAr: d.descriptionAr,
+          categoryNameEn: d.category?.nameEn ?? null,
+          categoryNameAr: d.category?.nameAr ?? null,
+          categorySlug: d.category?.slug ?? null,
+        })),
+        query,
+        10,
+      );
+      if (draftRanked.matches.length > 0) {
+        availabilityStatus = 'UNPUBLISHED';
+        unpublishedMatchCount = draftRanked.matches.length;
+      }
+    }
+
+    const durationMs = Date.now() - startedAt;
+    this.logger.log(
+      JSON.stringify({
+        event: 'storefront.product_search',
+        normalizedQuery: ranked.diagnostics.normalizedQuery,
+        intentTerms: ranked.diagnostics.intentTerms,
+        strategyUsed: ranked.diagnostics.strategyUsed,
+        matchesByStrategy: ranked.diagnostics.matchesByStrategy,
+        returnedProductIds: cards.map((c) => c.productId),
+        availabilityStatus,
+        durationMs,
+      }),
+    );
+
+    const intentResults =
+      ranked.diagnostics.intentTerms.length > 1
+        ? ranked.diagnostics.intentTerms.map((term) => {
+            const sub = rankProductsForQuery(searchable, term, Math.max(limit, 4));
+            const subInStock = sub.matches.filter((m) => m.item._card.inStock).map((m) => m.item._card);
+            const subOut = sub.matches.filter((m) => !m.item._card.inStock).map((m) => m.item._card);
+            const subCards = (inStockOnly ? subInStock : [...subInStock, ...subOut]).slice(0, limit);
+            return {
+              term,
+              count: subCards.length,
+              availabilityStatus:
+                subCards.length > 0 ? 'AVAILABLE' : subOut.length > 0 ? 'OUT_OF_STOCK' : 'NOT_FOUND',
+              productIds: subCards.map((c) => c.productId),
+            };
+          })
+        : undefined;
 
     return {
       ok: true,
       currency: BASE_CURRENCY,
       pricesHidden: !ctx.pricesUnlocked,
       count: cards.length,
+      availabilityStatus,
+      ...(intentResults ? { intentResults } : {}),
+      ...(unpublishedMatchCount > 0 ? { unpublishedMatchCount } : {}),
+      ...(availabilityStatus === 'OUT_OF_STOCK' ? { outOfStockCount: outOfStockCards.length } : {}),
       products: cards,
     };
   }

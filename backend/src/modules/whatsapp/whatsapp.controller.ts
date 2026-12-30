@@ -1,9 +1,16 @@
-import { Body, Controller, Get, Headers, HttpCode, Param, ParseIntPipe, ParseUUIDPipe, Patch, Post, Query, Req, Res, StreamableFile } from '@nestjs/common';
+import { Body, Controller, ForbiddenException, Get, Headers, HttpCode, HttpStatus, Param, ParseIntPipe, ParseUUIDPipe, Patch, Post, Query, Req, Res, StreamableFile } from '@nestjs/common';
 import { ApiBody, ApiHeader, ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { SkipThrottle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
-import { AdminApi, Public, RawResponse, RequirePermissions } from '../../common/decorators';
-import { WhatsAppAiDraftDto, WhatsAppConversationQueryDto, WhatsAppMessageQueryDto } from './dto/whatsapp-inbox.dto';
+import { AdminApi, CurrentUser, Public, RawResponse, RequirePermissions } from '../../common/decorators';
+import type { AdminPrincipal } from '../../common/types/principal';
+import {
+  WhatsAppAiDraftDto,
+  WhatsAppControlsUpdateDto,
+  WhatsAppConversationQueryDto,
+  WhatsAppManualSendDto,
+  WhatsAppMessageQueryDto,
+} from './dto/whatsapp-inbox.dto';
 import { InvoicePdfService } from './invoice-pdf.service';
 import { WhatsAppService } from './whatsapp.service';
 import type { MetaWebhookPayload } from './whatsapp.types';
@@ -102,6 +109,23 @@ export class AdminWhatsAppController {
     return this.whatsapp.getSandboxStatus();
   }
 
+  @Get('controls')
+  @RequirePermissions('whatsapp:view')
+  @ApiOperation({ summary: 'Get independent manual sending and Gemini auto-reply runtime controls and effective status' })
+  getControls() {
+    return this.whatsapp.getControls();
+  }
+
+  @Patch('controls')
+  @RequirePermissions('whatsapp:view')
+  @ApiOperation({ summary: 'Update independent manual sending and Gemini auto-reply controls (audited)' })
+  updateControls(@CurrentUser() user: AdminPrincipal, @Body() dto: WhatsAppControlsUpdateDto) {
+    if (!user?.isSuperAdmin && !user?.roles?.includes('SUPER_ADMIN') && !user?.permissions?.includes('settings:update')) {
+      throw new ForbiddenException('Insufficient permissions to update WhatsApp controls');
+    }
+    return this.whatsapp.updateControls(dto, user);
+  }
+
   @Get('conversations')
   @RequirePermissions('whatsapp:view')
   @ApiOperation({ summary: 'List paginated WhatsApp customer conversations with search, status, date, and unread filters' })
@@ -141,6 +165,18 @@ export class AdminWhatsAppController {
     @Body() dto: WhatsAppAiDraftDto,
   ) {
     return this.whatsapp.generateConversationAiDraft(id, dto);
+  }
+
+  @Post('conversations/:id/send')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions('whatsapp:send')
+  @ApiOperation({ summary: 'Send a confirmed manual WhatsApp reply to the conversation customer' })
+  sendManualMessage(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AdminPrincipal,
+    @Body() dto: WhatsAppManualSendDto,
+  ) {
+    return this.whatsapp.sendManualMessage(id, dto, user);
   }
 
   @Get('events')

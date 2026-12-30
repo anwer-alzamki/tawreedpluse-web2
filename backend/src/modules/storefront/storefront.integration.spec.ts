@@ -105,6 +105,8 @@ describe('Storefront Conversational Commerce Integration', () => {
           isWholesaleBuyer: true,
           qualificationStatus: WholesaleQualificationStatus.ELIGIBLE,
         })),
+        findFirst: jest.fn(async () => null),
+        upsert: jest.fn(async () => ({ id: 'cust-1' })),
         update: jest.fn(async () => ({})),
       },
     };
@@ -325,6 +327,7 @@ describe('Storefront Conversational Commerce Integration', () => {
     const guestSessionId = g1.body.data.guestSessionId;
 
     await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: guestConvId, guestSessionId, message: 'خالد' });
+    await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: guestConvId, guestSessionId, message: '771234567' });
     await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: guestConvId, guestSessionId, message: 'شخصي' });
     await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: guestConvId, guestSessionId, message: 'عدن' });
     const indivChat = await request(app.getHttpServer())
@@ -340,14 +343,15 @@ describe('Storefront Conversational Commerce Integration', () => {
       .query({ guestSessionId: randomUUID() });
     expect(wrongGuestRes.status).toBe(404);
 
-    // 2c. Completing all 5 business fields unlocks prices for that owner only
+    // 2c. Completing all business fields unlocks prices for that owner only
     const b1 = await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ message: 'مرحبا' });
     const bConv = b1.body.data.conversationId;
     const bSess = b1.body.data.guestSessionId;
     await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: bConv, guestSessionId: bSess, message: 'نبيل' });
+    await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: bConv, guestSessionId: bSess, message: '771234567' });
+    await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: bConv, guestSessionId: bSess, message: 'نشاط تجاري' });
     await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: bConv, guestSessionId: bSess, message: 'مكتبة عدن' });
     await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: bConv, guestSessionId: bSess, message: 'عدن' });
-    await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: bConv, guestSessionId: bSess, message: 'قرطاسية' });
     await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: bConv, guestSessionId: bSess, message: 'جملة' });
     const bizUnlocked = await request(app.getHttpServer())
       .post('/api/v1/storefront/chat')
@@ -432,5 +436,52 @@ describe('Storefront Conversational Commerce Integration', () => {
     expect(okConfirm.body.data.ok).toBe(true);
     expect(okConfirm.body.data.order.orderNumber).toMatch(/^TWD-/);
     expect(okConfirm.body.data.order.totalAmount).toBe('9600.00');
+  });
+
+  it('keeps grocery-business searches pen-focused, omits unknown/phone names, isolates guest sessions, and deduplicates retries via clientMessageId', async () => {
+    // 6 & 8: Guest A completes onboarding as a grocery business ("بقالة السعادة") and searches "اقلام"
+    const sessA = `guest-grocery-${randomUUID()}`;
+    const startA = await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ guestSessionId: sessA, message: 'يسلم' });
+    const convA = startA.body.data.conversationId;
+    await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: convA, guestSessionId: sessA, message: '+967771234567' });
+    await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: convA, guestSessionId: sessA, message: 'نشاط تجاري' });
+    await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: convA, guestSessionId: sessA, message: 'بقالة السعادة' });
+    await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: convA, guestSessionId: sessA, message: 'عدن' });
+    await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: convA, guestSessionId: sessA, message: 'جملة' });
+    await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ conversationId: convA, guestSessionId: sessA, message: 'نعم' });
+
+    // Search with same clientMessageId twice (idempotent retry)
+    const clientMsgId = `retry-${randomUUID()}`;
+    const penQuery1 = await request(app.getHttpServer())
+      .post('/api/v1/storefront/chat')
+      .send({ conversationId: convA, guestSessionId: sessA, message: 'اقلام', clientMessageId: clientMsgId });
+    const penQuery2 = await request(app.getHttpServer())
+      .post('/api/v1/storefront/chat')
+      .send({ conversationId: convA, guestSessionId: sessA, message: 'اقلام', clientMessageId: clientMsgId });
+
+    expect(penQuery1.status).toBe(200);
+    expect(penQuery2.status).toBe(200);
+    expect(penQuery2.body.data.turn.id).toBe(penQuery1.body.data.turn.id);
+    expect(penQuery1.body.data.turn.text).not.toMatch(/المواد الغذائية|المنظفات/);
+
+    const convAData = await request(app.getHttpServer())
+      .get(`/api/v1/storefront/conversations/${convA}`)
+      .query({ guestSessionId: sessA });
+    const userPenTurns = (convAData.body.data.turns as Array<{ role: string; text: string }>).filter(
+      (t) => t.role === 'user' && t.text === 'اقلام',
+    );
+    expect(userPenTurns).toHaveLength(1);
+
+    // 7 & 8: Guest B is completely isolated from Guest A and has no leaked name/business
+    const sessB = `guest-other-${randomUUID()}`;
+    const crossRead = await request(app.getHttpServer())
+      .get(`/api/v1/storefront/conversations/${convA}`)
+      .query({ guestSessionId: sessB });
+    expect(crossRead.status).toBe(404);
+
+    const startB = await request(app.getHttpServer()).post('/api/v1/storefront/chat').send({ guestSessionId: sessB, message: 'مرحبا' });
+    expect(startB.body.data.conversationId).not.toBe(convA);
+    expect(startB.body.data.turn.text).not.toContain('يسلم');
+    expect(startB.body.data.turn.text).not.toContain('بقالة السعادة');
   });
 });

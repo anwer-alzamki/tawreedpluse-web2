@@ -8,23 +8,49 @@ import type {
   StorefrontOrderSummary,
 } from "@/types/storefront";
 
+const STOREFRONT_TIMEOUT_MS = 25_000;
+const RAW_NETWORK_ERR_RE = /^(load failed|failed to fetch|networkerror|the internet connection appears to be offline)/i;
+
 async function storefrontFetch<T>(
   path: string,
   options: { method?: "GET" | "POST" | "PUT" | "DELETE"; body?: unknown; lang?: "ar" | "en" } = {},
 ): Promise<T> {
   const token = useCustomerAuthStore.getState().accessToken;
   const url = `${API_BASE}${path.startsWith("/") ? path : `/${path}`}`;
-  const res = await fetch(url, {
-    method: options.method ?? "GET",
-    credentials: "include",
-    headers: {
-      Accept: "application/json",
-      "Accept-Language": options.lang ?? "ar",
-      ...(options.body !== undefined ? { "Content-Type": "application/json" } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  const lang = options.lang ?? "ar";
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : undefined;
+  const timer = controller ? setTimeout(() => controller.abort(), STOREFRONT_TIMEOUT_MS) : undefined;
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: options.method ?? "GET",
+      credentials: "include",
+      signal: controller?.signal,
+      headers: {
+        Accept: "application/json",
+        "Accept-Language": lang,
+        ...(options.body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : "";
+    const isAbort = err instanceof Error && err.name === "AbortError";
+    if (isAbort || RAW_NETWORK_ERR_RE.test(rawMsg) || err instanceof TypeError) {
+      throw new ApiError(
+        lang === "ar"
+          ? "تعذر الاتصال بالخادم حالياً، يرجى المحاولة مرة أخرى."
+          : "Connection timed out or failed. Please try again.",
+        0,
+      );
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+
   const json = await res.json().catch(() => null);
   if (!res.ok) {
     const msg = json?.message ? (Array.isArray(json.message) ? json.message.join(", ") : String(json.message)) : res.statusText;
@@ -35,7 +61,13 @@ async function storefrontFetch<T>(
 
 export const storefrontService = {
   chat: (
-    payload: { message: string; conversationId?: string; guestSessionId?: string; language?: "ar" | "en" },
+    payload: {
+      message: string;
+      conversationId?: string;
+      guestSessionId?: string;
+      language?: "ar" | "en";
+      clientMessageId?: string;
+    },
     lang: "ar" | "en",
   ) => storefrontFetch<StorefrontChatResponse>("/storefront/chat", { method: "POST", body: payload, lang }),
 

@@ -860,6 +860,16 @@ function createStatefulMockDb() {
     adminNote: { create: jest.fn(async ({ data }: any) => ({ id: randomUUID(), ...data })) },
     appSetting: {
       findUnique: jest.fn(async ({ where }: any) => appSettings.find((s) => s.key === where.key) ?? null),
+      upsert: jest.fn(async ({ where, create, update }: any) => {
+        const idx = appSettings.findIndex((s) => s.key === where.key);
+        if (idx >= 0) {
+          appSettings[idx] = { ...appSettings[idx], ...update, updatedAt: new Date() };
+          return appSettings[idx];
+        }
+        const row = { id: randomUUID(), ...create, createdAt: new Date(), updatedAt: new Date() };
+        appSettings.push(row);
+        return row;
+      }),
     },
     orderInvoice: {
       findUnique: jest.fn(async ({ where }: any) => orderInvoices.find((i) => i.orderId === where.orderId || i.id === where.id) ?? null),
@@ -1119,6 +1129,11 @@ describe('WhatsApp AI Commerce Integration', () => {
   });
 
   it('runs the full Arabic qualification + WhatsApp shopping flow, generates PDF invoices for customer & admin, and deduplicates retries', async () => {
+    await mock.db.appSetting.upsert({
+      where: { key: 'WHATSAPP_CONTROLS' },
+      create: { key: 'WHATSAPP_CONTROLS', value: { manualSendEnabled: true, autoReplyEnabled: true }, isPublic: false },
+      update: { value: { manualSendEnabled: true, autoReplyEnabled: true } },
+    });
     const sendSignedWebhook = async (id: string, body: Record<string, any>) => {
       const payload = {
         object: 'whatsapp_business_account',
@@ -1487,6 +1502,11 @@ describe('WhatsApp AI Commerce Integration', () => {
   });
 
   it('handles Gemini failures gracefully in English without crashing or fabricating orders', async () => {
+    await mock.db.appSetting.upsert({
+      where: { key: 'WHATSAPP_CONTROLS' },
+      create: { key: 'WHATSAPP_CONTROLS', value: { manualSendEnabled: true, autoReplyEnabled: true }, isPublic: false },
+      update: { value: { manualSendEnabled: true, autoReplyEnabled: true } },
+    });
     // Seed an already-ELIGIBLE customer so the qualification gate does not intercept and Gemini fallback runs.
     const eligCust = await mock.db.customer.create({
       data: {
@@ -1588,6 +1608,11 @@ describe('WhatsApp AI Commerce Integration', () => {
   });
 
   it('prevents wholesale price disclosure, blocks non-eligible retail shoppers, and supports admin approval/suspension sync', async () => {
+    await mock.db.appSetting.upsert({
+      where: { key: 'WHATSAPP_CONTROLS' },
+      create: { key: 'WHATSAPP_CONTROLS', value: { manualSendEnabled: true, autoReplyEnabled: true }, isPublic: false },
+      update: { value: { manualSendEnabled: true, autoReplyEnabled: true } },
+    });
     // 1. Unauthenticated /products redacts wholesale YER prices
     const anonProducts = await request(app.getHttpServer()).get('/api/v1/products');
     expect(anonProducts.status).toBe(200);
@@ -1707,6 +1732,11 @@ describe('WhatsApp AI Commerce Integration', () => {
   });
 
   it('enforces verified test recipients, tags TEST MODE replies, and exposes non-secret sandbox-status in sandbox mode', async () => {
+    await mock.db.appSetting.upsert({
+      where: { key: 'WHATSAPP_CONTROLS' },
+      create: { key: 'WHATSAPP_CONTROLS', value: { manualSendEnabled: true, autoReplyEnabled: true }, isPublic: false },
+      update: { value: { manualSendEnabled: true, autoReplyEnabled: true } },
+    });
     await app.close();
     Object.assign(process.env, {
       NODE_ENV: 'development',

@@ -7,6 +7,7 @@ import {
   AlertCircle,
   ArrowDownLeft,
   ArrowUpRight,
+  Bot,
   Building2,
   CheckCheck,
   ChevronLeft,
@@ -30,10 +31,12 @@ import { useT } from "@/lib/i18n";
 import { useFormat } from "@/lib/format";
 import { useListParams } from "@/hooks/use-list-params";
 import { useApiMutation } from "@/hooks/use-api-mutation";
+import { usePermission } from "@/hooks/use-permission";
 import { Can } from "@/components/layout/require-permission";
 import { whatsappInboxService } from "@/services/whatsapp.service";
 import type {
   WhatsAppAiDraftResponse,
+  WhatsAppControlsState,
   WhatsAppConversationDetail,
   WhatsAppConversationStatus,
   WhatsAppConversationSummary,
@@ -43,6 +46,7 @@ import { Button } from "@/components/ui/button";
 import { Input, NativeSelect, Textarea } from "@/components/ui/input";
 import { Badge, Card, CardContent, CardHeader, CardTitle, Skeleton } from "@/components/ui/primitives";
 import { PageHeader } from "@/components/shared/page-header";
+import { ConfirmDialog } from "@/components/shared/confirm-dialog";
 import { DateRangePicker, rangeToQuery, type DateRange } from "@/components/shared/date-range-picker";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { MoneyText } from "@/components/shared/money";
@@ -344,6 +348,8 @@ function CustomerPanel({
 export function WhatsAppInboxView() {
   const { t, locale } = useT();
   const f = useFormat();
+  const can = usePermission();
+  const hasSendPermission = can("whatsapp:send");
   const list = useListParams({ limit: 20 });
   const [dateRange, setDateRange] = useState<DateRange>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -351,6 +357,31 @@ export function WhatsAppInboxView() {
   const [mobilePane, setMobilePane] = useState<MobilePane>("list");
   const [draftText, setDraftText] = useState("");
   const [draftMeta, setDraftMeta] = useState<Pick<WhatsAppAiDraftResponse, "language" | "usedFallback" | "requiresHumanReview"> | null>(null);
+  const [clientMessageId, setClientMessageId] = useState(() =>
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `wa-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+  );
+  const [sendConfirmOpen, setSendConfirmOpen] = useState(false);
+  const [autoReplyConfirmOpen, setAutoReplyConfirmOpen] = useState(false);
+  const [selectedTemplateName, setSelectedTemplateName] = useState("");
+
+  const rotateClientMessageId = () => {
+    setClientMessageId(
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `wa-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+    );
+  };
+
+  const controlsQuery = useQuery({
+    queryKey: ["whatsapp", "controls"],
+    queryFn: () => whatsappInboxService.getControls(),
+  });
+
+  const controls: WhatsAppControlsState | undefined = controlsQuery.data;
+  const effectiveManualSendEnabled = Boolean(controls?.effectiveManualSendEnabled);
+  const approvedTemplates = controls?.approvedTemplates ?? [];
 
   const conversationQuery = useMemo(() => {
     const q: Record<string, string | number | boolean | undefined> = { ...list.query };
@@ -410,6 +441,43 @@ export function WhatsAppInboxView() {
     },
   });
 
+  const updateControls = useApiMutation(
+    (body: { manualSendEnabled?: boolean; autoReplyEnabled?: boolean; confirmAutoReply?: boolean }) =>
+      whatsappInboxService.updateControls(body),
+    {
+      invalidate: [["whatsapp", "controls"]],
+    },
+  );
+
+  const sendMessage = useApiMutation(
+    (vars: {
+      id: string;
+      text?: string;
+      templateName?: string;
+      templateLanguage?: string;
+      clientMessageId: string;
+      confirmed: boolean;
+    }) =>
+      whatsappInboxService.sendManualMessage(vars.id, {
+        text: vars.text,
+        templateName: vars.templateName,
+        templateLanguage: vars.templateLanguage,
+        clientMessageId: vars.clientMessageId,
+        confirmed: vars.confirmed,
+      }),
+    {
+      success: t("whatsappInbox.sendSuccess"),
+      invalidate: [["whatsapp", "conversations"], ["whatsapp", "conversation"]],
+      onSuccess: () => {
+        setDraftText("");
+        setDraftMeta(null);
+        setSelectedTemplateName("");
+        generateDraft.reset();
+        rotateClientMessageId();
+      },
+    },
+  );
+
   const orderedMessages = useMemo(
     () => sortChronologicalMessages(messagesQuery.data?.data ?? []),
     [messagesQuery.data?.data],
@@ -424,13 +492,25 @@ export function WhatsAppInboxView() {
   const selectedDetail = detailQuery.data;
   const activeUnreadCount = selectedDetail?.unreadCount ?? selectedSummary?.unreadCount ?? 0;
 
+  const isWindowExpired = useMemo(() => {
+    const latestInbound = [...orderedMessages]
+      .reverse()
+      .find((m) => m.direction === "INBOUND");
+    const lastInboundAt = latestInbound?.createdAt ?? selectedDetail?.waCustomer?.lastSeenAt ?? selectedSummary?.waCustomer?.lastSeenAt;
+    if (!lastInboundAt) return true;
+    return Date.now() - new Date(lastInboundAt).getTime() > 24 * 60 * 60 * 1000;
+  }, [orderedMessages, selectedDetail?.waCustomer?.lastSeenAt, selectedSummary?.waCustomer?.lastSeenAt]);
+
   const handleSelectConversation = (id: string) => {
     setSelectedId(id);
     setMessagePage(1);
     setMobilePane("messages");
     setDraftText("");
     setDraftMeta(null);
+    setSelectedTemplateName("");
+    rotateClientMessageId();
     generateDraft.reset();
+    sendMessage.reset();
   };
 
   const handleClearFilters = () => {
@@ -447,15 +527,22 @@ export function WhatsAppInboxView() {
         description={t("whatsappInbox.subtitle")}
         actions={
           <div className="flex flex-wrap items-center gap-2">
-            <Badge variant="muted" className="gap-1.5">
-              <Lock className="h-3 w-3" aria-hidden />
-              {t("whatsappInbox.readOnlyBadge")}
+            <Badge variant={effectiveManualSendEnabled ? "success" : "muted"} className="gap-1.5">
+              {effectiveManualSendEnabled ? (
+                <Send className="h-3 w-3" aria-hidden />
+              ) : (
+                <Lock className="h-3 w-3" aria-hidden />
+              )}
+              {effectiveManualSendEnabled
+                ? t("whatsappInbox.controlsActiveBadge")
+                : t("whatsappInbox.readOnlyBadge")}
             </Badge>
             <Button
               type="button"
               variant="outline"
               size="sm"
               onClick={() => {
+                void controlsQuery.refetch();
                 void listQuery.refetch();
                 if (activeConversationId) {
                   void detailQuery.refetch();
@@ -469,6 +556,66 @@ export function WhatsAppInboxView() {
           </div>
         }
       />
+
+      {/* Independent WhatsApp Outbound & Auto-Reply Controls */}
+      <Can permission="settings:update">
+        <Card className="mb-4">
+          <CardContent className="flex flex-col gap-3 p-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap items-center gap-4">
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={controls?.manualSendEnabled ? "default" : "outline"}
+                  aria-pressed={Boolean(controls?.manualSendEnabled)}
+                  disabled={updateControls.isPending}
+                  onClick={() =>
+                    updateControls.mutate({
+                      manualSendEnabled: !controls?.manualSendEnabled,
+                    })
+                  }
+                >
+                  <Send className="h-3.5 w-3.5" aria-hidden />
+                  {t("whatsappInbox.manualSendToggle")}
+                </Button>
+                <span className="hidden text-xs text-muted-foreground xl:inline">
+                  {t("whatsappInbox.manualSendHint")}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={controls?.autoReplyEnabled ? "default" : "outline"}
+                  aria-pressed={Boolean(controls?.autoReplyEnabled)}
+                  disabled={updateControls.isPending}
+                  onClick={() => {
+                    if (controls?.autoReplyEnabled) {
+                      updateControls.mutate({ autoReplyEnabled: false });
+                    } else {
+                      setAutoReplyConfirmOpen(true);
+                    }
+                  }}
+                >
+                  <Bot className="h-3.5 w-3.5" aria-hidden />
+                  {t("whatsappInbox.autoReplyToggle")}
+                </Button>
+                <span className="hidden text-xs text-muted-foreground xl:inline">
+                  {t("whatsappInbox.autoReplyHint")}
+                </span>
+              </div>
+            </div>
+
+            {controls && (!controls.envFlags.whatsappEnabled || !controls.outboundConfigured) && (
+              <Badge variant="warning" className="w-fit text-[11px]">
+                <Lock className="h-3 w-3" aria-hidden />
+                {t("whatsappInbox.controlsBlockedByEnv")}
+              </Badge>
+            )}
+          </CardContent>
+        </Card>
+      </Can>
 
       {/* Filter toolbar */}
       <Card className="mb-4">
@@ -760,12 +907,18 @@ export function WhatsAppInboxView() {
                 )}
               </div>
 
-              {/* AI Draft composer preview (read-only outbound: sending remains disabled) */}
+              {/* AI Draft & Manual Reply composer */}
               <div className="border-t border-border bg-muted/25 p-3">
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                  <label htmlFor="wa-disabled-composer" className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                    <Lock className="h-3.5 w-3.5" aria-hidden />
-                    {t("whatsappInbox.composerLabel")}
+                  <label htmlFor="wa-reply-composer" className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                    {effectiveManualSendEnabled ? (
+                      <Send className="h-3.5 w-3.5 text-primary" aria-hidden />
+                    ) : (
+                      <Lock className="h-3.5 w-3.5" aria-hidden />
+                    )}
+                    {effectiveManualSendEnabled
+                      ? t("whatsappInbox.composerActiveLabel")
+                      : t("whatsappInbox.composerLabel")}
                   </label>
                   <div className="flex flex-wrap items-center gap-2">
                     {draftText && (
@@ -817,25 +970,69 @@ export function WhatsAppInboxView() {
                   </div>
                 )}
 
+                {effectiveManualSendEnabled && isWindowExpired && (
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/40 bg-warning/10 px-2.5 py-1.5 text-xs text-foreground">
+                    <span>{t("whatsappInbox.windowExpiredNotice")}</span>
+                    {approvedTemplates.length > 0 && (
+                      <NativeSelect
+                        aria-label={t("whatsappInbox.templateModeLabel")}
+                        value={selectedTemplateName}
+                        onChange={(e) => setSelectedTemplateName(e.target.value)}
+                        className="h-7 w-auto min-w-[180px] text-xs"
+                      >
+                        <option value="">{t("whatsappInbox.templateModeLabel")}</option>
+                        {approvedTemplates.map((tpl) => (
+                          <option key={tpl} value={tpl}>
+                            {tpl}
+                          </option>
+                        ))}
+                      </NativeSelect>
+                    )}
+                  </div>
+                )}
+
                 <div className="flex items-end gap-2">
                   <Textarea
-                    id="wa-disabled-composer"
+                    id="wa-reply-composer"
                     rows={3}
                     dir="auto"
                     value={draftText}
                     onChange={(e) => setDraftText(e.target.value)}
-                    placeholder={t("whatsappInbox.composerPlaceholder")}
-                    aria-describedby="wa-composer-disabled-hint"
+                    placeholder={
+                      effectiveManualSendEnabled
+                        ? t("whatsappInbox.composerActivePlaceholder")
+                        : t("whatsappInbox.composerPlaceholder")
+                    }
+                    aria-describedby="wa-composer-hint"
                     className="min-h-[68px] resize-y bg-background"
                   />
-                  <Button type="button" disabled aria-disabled="true" className="shrink-0">
+                  <Button
+                    type="button"
+                    disabled={
+                      !effectiveManualSendEnabled ||
+                      !hasSendPermission ||
+                      !activeConversationId ||
+                      sendMessage.isPending ||
+                      (isWindowExpired ? !selectedTemplateName : !draftText.trim())
+                    }
+                    aria-disabled={!effectiveManualSendEnabled || !hasSendPermission}
+                    loading={sendMessage.isPending}
+                    onClick={() => setSendConfirmOpen(true)}
+                    className="shrink-0"
+                  >
                     <Send className="h-4 w-4" aria-hidden />
-                    {t("common.send")}
+                    {sendMessage.isPending ? t("whatsappInbox.sending") : t("common.send")}
                   </Button>
                 </div>
-                <p id="wa-composer-disabled-hint" className="mt-1.5 text-xs text-muted-foreground">
-                  {t("whatsappInbox.composerDisabledNotice")}
-                </p>
+                {(!effectiveManualSendEnabled || !hasSendPermission) && (
+                  <p id="wa-composer-hint" className="mt-1.5 text-xs text-muted-foreground">
+                    {!effectiveManualSendEnabled
+                      ? controls?.manualSendEnabled && (!controls.envFlags.whatsappEnabled || !controls.outboundConfigured)
+                        ? t("whatsappInbox.controlsBlockedByEnv")
+                        : t("whatsappInbox.composerDisabledNotice")
+                      : t("whatsappInbox.sendPermissionRequiredNotice")}
+                  </p>
+                )}
               </div>
             </>
           )}
@@ -852,6 +1049,57 @@ export function WhatsAppInboxView() {
           />
         </div>
       </div>
+
+      {/* Explicit confirmation dialog before sending manual WhatsApp message */}
+      <ConfirmDialog
+        open={sendConfirmOpen}
+        onOpenChange={setSendConfirmOpen}
+        title={t("whatsappInbox.sendConfirmTitle")}
+        description={t("whatsappInbox.sendConfirmBody")}
+        confirmLabel={t("whatsappInbox.confirmAndSend")}
+        destructive={false}
+        onConfirm={async () => {
+          if (!activeConversationId) return;
+          if (isWindowExpired && selectedTemplateName) {
+            await sendMessage.mutateAsync({
+              id: activeConversationId,
+              templateName: selectedTemplateName,
+              templateLanguage: selectedDetail?.waCustomer?.locale ?? selectedSummary?.waCustomer?.locale ?? "ar",
+              clientMessageId,
+              confirmed: true,
+            });
+          } else {
+            await sendMessage.mutateAsync({
+              id: activeConversationId,
+              text: draftText.trim(),
+              clientMessageId,
+              confirmed: true,
+            });
+          }
+        }}
+      >
+        <div className="rounded-md border border-border bg-muted/40 p-3 text-sm whitespace-pre-wrap" dir="auto">
+          {isWindowExpired && selectedTemplateName
+            ? `${t("whatsappInbox.templateModeLabel")}: ${selectedTemplateName}`
+            : draftText.trim()}
+        </div>
+      </ConfirmDialog>
+
+      {/* Explicit confirmation dialog before enabling Gemini automatic replies */}
+      <ConfirmDialog
+        open={autoReplyConfirmOpen}
+        onOpenChange={setAutoReplyConfirmOpen}
+        title={t("whatsappInbox.autoReplyConfirmTitle")}
+        description={t("whatsappInbox.autoReplyConfirmBody")}
+        confirmLabel={t("common.confirm")}
+        destructive={false}
+        onConfirm={async () => {
+          await updateControls.mutateAsync({
+            autoReplyEnabled: true,
+            confirmAutoReply: true,
+          });
+        }}
+      />
     </div>
   );
 }

@@ -1552,3 +1552,15 @@ model OrderInvoice {
   @@index([adminDeliveryStatus])
   @@map("order_invoices")
 }
+
+/// Persistent TTL-backed key-value cache for serverless conversation state, idempotency, OTP challenges, and rate limits.
+model CacheEntry {
+  key       String   @id
+  value     Json
+  expiresAt DateTime
+  updatedAt DateTime @updatedAt
+
+  @@index([expiresAt])
+  @@map("cache_entries")
+}
+

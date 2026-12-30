@@ -3,7 +3,7 @@
  * `permissions` table; role → permission assignments are dynamic (editable in
  * the dashboard) and the defaults below are only applied on first seed.
  */
-export const PERMISSION_ACTIONS = ['view', 'create', 'update', 'delete', 'approve', 'export'] as const;
+export const PERMISSION_ACTIONS = ['view', 'create', 'update', 'delete', 'approve', 'export', 'send'] as const;
 export type PermissionAction = (typeof PERMISSION_ACTIONS)[number];
 
 export const PERMISSION_MODULES: Record<string, PermissionAction[]> = {
@@ -26,7 +26,7 @@ export const PERMISSION_MODULES: Record<string, PermissionAction[]> = {
   delivery: ['view', 'create', 'update', 'delete'],
   currency: ['view', 'update'], // exchange-rate history / changing the SAR→YER rate (reprices SAR products)
   notifications: ['view', 'create'],
-  whatsapp: ['view'],
+  whatsapp: ['view', 'send'],
   users: ['view', 'create', 'update', 'delete'],
   roles: ['view', 'create', 'update', 'delete'],
   audit: ['view'],
@@ -44,7 +44,9 @@ export const SYSTEM_ROLES: { name: string; description: string; permissions: str
   {
     name: 'ADMIN',
     description: 'Runs daily store operations; cannot manage roles',
-    permissions: ALL_PERMISSIONS.map((p) => p.slug).filter((s) => !s.startsWith('roles:') && s !== 'users:delete'),
+    permissions: ALL_PERMISSIONS.map((p) => p.slug).filter(
+      (s) => !s.startsWith('roles:') && s !== 'users:delete' && s !== 'whatsapp:send',
+    ),
   },
   {
     name: 'PRODUCT_MANAGER',

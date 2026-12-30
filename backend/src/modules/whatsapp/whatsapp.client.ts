@@ -350,7 +350,7 @@ export class WhatsAppClient {
             status: 'SENT',
           };
         }
-        const retryable = res.status === 429 || res.status >= 500;
+        const retryable = res.status === 429;
         if (retryable && attempt === 0) {
           await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
           continue;
@@ -360,12 +360,14 @@ export class WhatsAppClient {
         this.logger.warn(`WhatsApp send failed: code=${errCode} status=${res.status}`);
         return { externalMessageId: null, status: 'FAILED', errorCode: errCode, errorMessage: errMsg };
       } catch (err) {
-        if (attempt === 0) {
-          await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
-          continue;
-        }
-        this.logger.warn(`WhatsApp send network error: ${(err as Error).message}`);
-        return { externalMessageId: null, status: 'FAILED', errorMessage: (err as Error).message };
+        // Never retry automatically on ambiguous network/timeout failures to avoid duplicate WhatsApp messages.
+        this.logger.warn(`WhatsApp send ambiguous network/timeout error: ${(err as Error).message}`);
+        return {
+          externalMessageId: null,
+          status: 'FAILED',
+          errorCode: 'AMBIGUOUS_TIMEOUT',
+          errorMessage: (err as Error).message,
+        };
       }
     }
     return { externalMessageId: null, status: 'FAILED', errorMessage: 'Unknown send error' };

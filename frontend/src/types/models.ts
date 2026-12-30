@@ -935,4 +935,30 @@ export interface WhatsAppAiDraftResponse {
   requiresHumanReview: boolean;
 }
 
+export interface WhatsAppControlsState {
+  manualSendEnabled: boolean;
+  autoReplyEnabled: boolean;
+  effectiveManualSendEnabled: boolean;
+  effectiveAutoReplyEnabled: boolean;
+  outboundConfigured: boolean;
+  approvedTemplates: string[];
+  envFlags: {
+    whatsappEnabled: boolean;
+    autoReplyEnabled: boolean;
+    sandboxMode: boolean;
+  };
+  updatedByUserId?: string | null;
+  updatedByName?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface WhatsAppManualSendResponse {
+  messageId: string;
+  externalMessageId: string | null;
+  status: string;
+  errorCode: string | null;
+  errorMessage: string | null;
+  mode: "MANUAL";
+}
+
 

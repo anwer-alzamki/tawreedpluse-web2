@@ -1,6 +1,6 @@
-import { ApiPropertyOptional } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { WhatsAppConversationStatus } from '@prisma/client';
-import { IsBoolean, IsEnum, IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsBoolean, IsEnum, IsIn, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { PaginationDto, ToBoolean } from '../../../common/dto/pagination.dto';
 
 export class WhatsAppConversationQueryDto extends PaginationDto {
@@ -21,23 +21,67 @@ export class WhatsAppConversationQueryDto extends PaginationDto {
   @MaxLength(40)
   to?: string;
 
-  @ApiPropertyOptional({ description: 'Only return conversations with unread inbound messages' })
+  @ApiPropertyOptional({ description: 'Only conversations with unread inbound messages' })
   @IsOptional()
   @ToBoolean()
   @IsBoolean()
   unreadOnly?: boolean;
 }
 
-export class WhatsAppMessageQueryDto extends PaginationDto {
-  @ApiPropertyOptional({ enum: ['asc', 'desc'], default: 'asc', description: 'Chronological order (asc = oldest first, desc = newest first)' })
-  @IsOptional()
-  @IsIn(['asc', 'desc'])
-  override sortOrder: 'asc' | 'desc' = 'asc';
-}
+export class WhatsAppMessageQueryDto extends PaginationDto {}
 
 export class WhatsAppAiDraftDto {
-  @ApiPropertyOptional({ enum: ['ar', 'en'], description: 'Optional preferred language override for the generated draft' })
+  @ApiPropertyOptional({ enum: ['ar', 'en'] })
   @IsOptional()
   @IsIn(['ar', 'en'])
   language?: 'ar' | 'en';
+}
+
+export class WhatsAppManualSendDto {
+  @ApiPropertyOptional({ description: 'Plain-text message body (required inside 24h window when templateName is omitted)' })
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(3900)
+  text?: string;
+
+  @ApiPropertyOptional({ description: 'Approved Meta template name (required outside 24h messaging window)' })
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(120)
+  templateName?: string;
+
+  @ApiPropertyOptional({ example: 'ar' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  templateLanguage?: string;
+
+  @ApiProperty({ description: 'Client-generated idempotency key to prevent duplicate outbound sends' })
+  @IsString()
+  @MinLength(8)
+  @MaxLength(64)
+  clientMessageId!: string;
+
+  @ApiProperty({ description: 'Explicit administrator confirmation before sending' })
+  @IsBoolean()
+  confirmed!: boolean;
+}
+
+export class WhatsAppControlsUpdateDto {
+  @ApiPropertyOptional({ description: 'Enable or disable manual WhatsApp Inbox sending' })
+  @IsOptional()
+  @IsBoolean()
+  manualSendEnabled?: boolean;
+
+  @ApiPropertyOptional({ description: 'Enable or disable Gemini automatic replies' })
+  @IsOptional()
+  @IsBoolean()
+  autoReplyEnabled?: boolean;
+
+  @ApiPropertyOptional({ description: 'Explicit confirmation required when enabling Gemini automatic replies' })
+  @IsOptional()
+  @IsBoolean()
+  confirmAutoReply?: boolean;
 }

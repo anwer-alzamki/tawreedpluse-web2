@@ -81,4 +81,27 @@ describe("Storefront Conversational Commerce UI", () => {
     expect(storeState.pricesUnlocked).toBeUndefined();
     expect(storeState.businessQualified).toBeUndefined();
   });
+
+  it("maps raw browser 'Load failed' errors into a localized Arabic/English message and preserves clientMessageId on chat calls", async () => {
+    const { storefrontService } = await import("@/services/storefront.service");
+    const originalFetch = global.fetch;
+
+    try {
+      global.fetch = jest.fn().mockRejectedValueOnce(new TypeError("Load failed")) as unknown as typeof fetch;
+      await expect(
+        storefrontService.chat({ message: "اقلام", language: "ar", clientMessageId: "retry-key-123456" }, "ar"),
+      ).rejects.toThrow("تعذر الاتصال بالخادم حالياً، يرجى المحاولة مرة أخرى.");
+
+      const fetchOk = jest.fn().mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ success: true, data: { conversationId: "c1", turn: { id: "t1", role: "assistant", text: "ok" } } }),
+      });
+      global.fetch = fetchOk as unknown as typeof fetch;
+      await storefrontService.chat({ message: "اقلام", language: "en", clientMessageId: "retry-key-123456" }, "en");
+      const [, init] = fetchOk.mock.calls[0] as [string, RequestInit];
+      expect(JSON.parse(String(init.body)).clientMessageId).toBe("retry-key-123456");
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
 });

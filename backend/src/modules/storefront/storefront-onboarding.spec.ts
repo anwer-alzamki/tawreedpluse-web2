@@ -7,7 +7,12 @@ import { PrismaService } from '../../database/prisma.service';
 import { WhatsAppClient } from '../whatsapp/whatsapp.client';
 import { StorefrontService } from './storefront.service';
 import { StorefrontToolsService } from './storefront-tools.service';
-import { buildInitialOnboardingState, computeBusinessQualified, processOnboardingTurn } from './storefront-onboarding';
+import {
+  buildInitialOnboardingState,
+  computeBusinessQualified,
+  inferBusinessActivityFromName,
+  processOnboardingTurn,
+} from './storefront-onboarding';
 import { WhatsAppOtpService } from './whatsapp-otp.service';
 
 describe('Storefront Conversational Onboarding & Business Qualification', () => {
@@ -77,6 +82,11 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
             }),
             del: jest.fn(async (k: string) => {
               cacheMap.delete(k);
+            }),
+            increment: jest.fn(async (k: string) => {
+              const next = (Number(cacheMap.get(k) ?? 0) || 0) + 1;
+              cacheMap.set(k, next);
+              return next;
             }),
           },
         },
@@ -152,7 +162,7 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
     expect(countQuestionMarks(r1.turn.text)).toBe(1);
   });
 
-  it('3. Location is not requested before business name is received', async () => {
+  it('3. Phone is requested after name, and location is not requested before business name is received', async () => {
     const r1 = await service.chat(null, null, { message: 'مرحبا', language: 'ar' });
     const r2 = await service.chat(null, null, {
       conversationId: r1.conversationId,
@@ -160,26 +170,44 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
       message: 'أحمد علي',
       language: 'ar',
     });
-    expect(r2.onboarding.stage).toBe('awaiting_business_name');
+    expect(r2.onboarding.stage).toBe('awaiting_customer_phone');
     expect(r2.turn.text).toContain('تشرفنا أستاذ أحمد علي');
     expect(r2.turn.text).not.toContain('في أي مدينة');
-    expect(countQuestionMarks(r2.turn.text)).toBe(1);
+
+    const rPhone = await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: '771234567',
+      language: 'ar',
+    });
+    expect(rPhone.onboarding.stage).toBe('awaiting_customer_type');
+    expect(rPhone.onboarding.customerPhone).toBe('+967771234567');
+    expect(rPhone.pricesUnlocked).toBe(false);
+
+    const rType = await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: 'نشاط تجاري',
+      language: 'ar',
+    });
+    expect(rType.onboarding.stage).toBe('awaiting_business_name');
+    expect(countQuestionMarks(rType.turn.text)).toBe(1);
   });
 
-  it('4. Business activity and purchasing type are required before offers permission and price unlock', async () => {
+  it('4. Inferred business activity and purchasing type are required before offers permission and price unlock', async () => {
     const r1 = await service.chat(null, null, { message: 'مرحبا', language: 'ar' });
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'أحمد', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: '771234567', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'نشاط تجاري', language: 'ar' });
     const r3 = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'مكتبة النور', language: 'ar' });
+    expect(r3.onboarding.businessName).toBe('مكتبة النور');
+    expect(r3.onboarding.businessActivity).toBe('مكتبة وقرطاسية');
     expect(r3.onboarding.stage).toBe('awaiting_business_location');
     expect(r3.pricesUnlocked).toBe(false);
 
     const r4 = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'عدن', language: 'ar' });
-    expect(r4.onboarding.stage).toBe('awaiting_business_activity');
+    expect(r4.onboarding.stage).toBe('awaiting_purchasing_type');
     expect(r4.pricesUnlocked).toBe(false);
-
-    const r5 = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'قرطاسية وأدوات مكتبية', language: 'ar' });
-    expect(r5.onboarding.stage).toBe('awaiting_purchasing_type');
-    expect(r5.pricesUnlocked).toBe(false);
 
     const r6 = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'بالجملة', language: 'ar' });
     expect(r6.onboarding.stage).toBe('awaiting_offers_permission');
@@ -190,29 +218,34 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
   it('5. Only one question is asked per assistant message across all steps', async () => {
     const r1 = await service.chat(null, null, { message: 'السلام عليكم', language: 'ar' });
     const r2 = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'خالد', language: 'ar' });
+    const r2p = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: '771234567', language: 'ar' });
+    const r2t = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'نشاط تجاري', language: 'ar' });
     const r3 = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'شركة الوفاء', language: 'ar' });
     const r4 = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'عدن - المنصورة', language: 'ar' });
-    const r5 = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'تجارة عامة', language: 'ar' });
     const r6 = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'جملة', language: 'ar' });
-    for (const r of [r1, r2, r3, r4, r5, r6]) {
-      expect(countQuestionMarks(r.turn.text)).toBe(1);
+    for (const r of [r1, r2, r2p, r2t, r3, r4, r6]) {
+      expect(countQuestionMarks(r.turn.text)).toBeLessThanOrEqual(1);
     }
   });
 
   it('6. Returning conversations resume at the correct step after reload', async () => {
     const r1 = await service.chat(null, null, { message: 'مرحبا', language: 'ar' });
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'سالم', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: '771234567', language: 'ar' });
 
     const restored = await service.getConversation(`guest:${r1.guestSessionId}`, r1.conversationId, null);
-    expect(restored.onboarding?.stage).toBe('awaiting_business_name');
+    expect(restored.onboarding?.stage).toBe('awaiting_customer_type');
     expect(restored.onboarding?.customerName).toBe('سالم');
+    expect(restored.onboarding?.customerPhone).toBe('+967771234567');
     expect(restored.pricesUnlocked).toBe(false);
   });
 
   it('7. Customer can correct previous answers while preserving other collected fields', async () => {
     const r1 = await service.chat(null, null, { message: 'مرحبا', language: 'ar' });
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'أحمد', language: 'ar' });
-    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'متجر الأمل', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: '771234567', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'نشاط تجاري', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'مكتبة الأمل', language: 'ar' });
     const corrected = await service.chat(null, null, {
       conversationId: r1.conversationId,
       guestSessionId: r1.guestSessionId,
@@ -220,11 +253,13 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
       language: 'ar',
     });
     expect(corrected.onboarding.customerName).toBe('طارق');
-    expect(corrected.onboarding.businessName).toBe('متجر الأمل');
+    expect(corrected.onboarding.customerPhone).toBe('+967771234567');
+    expect(corrected.onboarding.businessName).toBe('مكتبة الأمل');
+    expect(corrected.onboarding.businessActivity).toBe('مكتبة وقرطاسية');
     expect(corrected.onboarding.stage).toBe('awaiting_business_location');
   });
 
-  it('8. Individual customers do not receive an invented business identity and prices stay locked', async () => {
+  it('8. Individual customers provide a valid phone, do not receive an invented business identity, and prices stay locked', async () => {
     geminiChatSpy.mockImplementationOnce(async (_msgs, opts) => {
       await opts.executeTool('search_products', { query: '', limit: 4 });
       return {
@@ -237,8 +272,10 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
 
     const r1 = await service.chat(null, null, { message: 'مرحبا', language: 'ar' });
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'فاطمة', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: '0771234567', language: 'ar' });
     const r3 = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'استخدام شخصي', language: 'ar' });
     expect(r3.onboarding.customerType).toBe('individual');
+    expect(r3.onboarding.customerPhone).toBe('+967771234567');
     expect(r3.onboarding.businessName).toBeUndefined();
     expect(r3.onboarding.businessQualified).toBe(false);
     expect(r3.pricesUnlocked).toBe(false);
@@ -253,15 +290,17 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
     expect(r5.turn.productCards?.[0].finalPrice).toBeNull();
   });
 
-  it('9. English onboarding works naturally step by step and unlocks prices on completion', async () => {
+  it('9. English onboarding supports foreign numbers and unlocks prices on completion', async () => {
     const r1 = await service.chat(null, null, { message: 'Hello', language: 'en' });
     expect(r1.language).toBe('en');
     expect(r1.onboarding.stage).toBe('awaiting_customer_name');
 
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'My name is Omar', language: 'en' });
+    const rPhone = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: '+966551234567', language: 'en' });
+    expect(rPhone.onboarding.customerPhone).toBe('+966551234567');
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'Business', language: 'en' });
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'Red Sea Trading', language: 'en' });
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'Aden', language: 'en' });
-    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'Office supplies', language: 'en' });
     const r6 = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'Wholesale', language: 'en' });
     expect(r6.onboarding.stage).toBe('awaiting_offers_permission');
     expect(r6.pricesUnlocked).toBe(true);
@@ -270,9 +309,10 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
   it('10. Declining offers completes onboarding respectfully without product recommendations', async () => {
     const r1 = await service.chat(null, null, { message: 'مرحبا', language: 'ar' });
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'علي', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: '771234567', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'نشاط تجاري', language: 'ar' });
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'مؤسسة السعيد', language: 'ar' });
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'تعز', language: 'ar' });
-    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'مواد غذائية', language: 'ar' });
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'تجزئة', language: 'ar' });
     const r7 = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'لا شكراً', language: 'ar' });
     expect(r7.onboarding.stage).toBe('onboarding_completed');
@@ -294,9 +334,10 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
 
     const r1 = await service.chat(null, null, { message: 'مرحبا', language: 'ar' });
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'نبيل', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: '771234567', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'نشاط تجاري', language: 'ar' });
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'مكتبة عدن', language: 'ar' });
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'عدن', language: 'ar' });
-    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'مكتبة وقرطاسية', language: 'ar' });
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'جملة', language: 'ar' });
     const r7 = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'نعم تفضل', language: 'ar' });
     expect(r7.onboarding.stage).toBe('onboarding_completed');
@@ -312,20 +353,27 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
     expect(res1.nextState.stage).toBe('awaiting_customer_name');
     expect(res1.nextState.businessQualified).toBe(false);
 
-    const s4 = { ...s0, stage: 'awaiting_purchasing_type' as const, customerType: 'business' as const, customerName: 'ياسر', businessName: 'شركة النجاح', businessLocation: 'عدن', businessActivity: 'قرطاسية', businessQualified: false };
+    const s4 = { ...s0, stage: 'awaiting_purchasing_type' as const, customerType: 'business' as const, customerName: 'ياسر', customerPhone: '+967771234567', businessName: 'شركة النجاح', businessLocation: 'عدن', businessActivity: 'قرطاسية', businessQualified: false };
     expect(computeBusinessQualified(s4)).toBe(false);
     const res2 = processOnboardingTurn({ message: '؟؟؟', lang: 'ar', state: s4, isFirstTurn: false });
     expect(res2.nextState.stage).toBe('awaiting_purchasing_type');
     expect(res2.nextState.businessQualified).toBe(false);
   });
 
-  it('13. Returns structured two-option choices at purchasing type and offers permission stages', async () => {
+  it('13. Returns structured two-option choices at customer type, purchasing type, and offers permission stages', async () => {
     const r1 = await service.chat(null, null, { message: 'مرحبا', language: 'ar' });
     expect(r1.turn.choices).toBeUndefined();
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'نبيل', language: 'ar' });
+    const rPhone = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: '771234567', language: 'ar' });
+    expect(rPhone.onboarding.stage).toBe('awaiting_customer_type');
+    expect(rPhone.turn.choices).toEqual([
+      { label: 'نشاط تجاري', value: 'نشاط تجاري' },
+      { label: 'استخدام شخصي', value: 'استخدام شخصي' },
+    ]);
+
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'نشاط تجاري', language: 'ar' });
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'مكتبة عدن', language: 'ar' });
-    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'عدن', language: 'ar' });
-    const r5 = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'قرطاسية', language: 'ar' });
+    const r5 = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'عدن', language: 'ar' });
     expect(r5.onboarding.stage).toBe('awaiting_purchasing_type');
     expect(r5.turn.choices).toEqual([
       { label: 'جملة', value: 'جملة' },
@@ -340,14 +388,15 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
     ]);
   });
 
-  it('14. Persists exactly one customer per guest session and updates on correction without duplicates', async () => {
+  it('14. Persists validated E.164 phone and separate guestSessionId once per session and updates on correction', async () => {
     const r1 = await service.chat(null, null, { message: 'مرحبا', language: 'ar' });
     expect(customerUpsertSpy).not.toHaveBeenCalled();
 
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'نبيل', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: '771234567', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'نشاط تجاري', language: 'ar' });
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'مكتبة عدن', language: 'ar' });
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'عدن', language: 'ar' });
-    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'قرطاسية', language: 'ar' });
     expect(customerUpsertSpy).not.toHaveBeenCalled();
 
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'جملة', language: 'ar' });
@@ -357,7 +406,7 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
         where: { guestSessionId: r1.guestSessionId },
         create: expect.objectContaining({
           fullName: 'نبيل',
-          phone: null,
+          phone: '+967771234567',
           guestSessionId: r1.guestSessionId,
           businessName: 'مكتبة عدن',
           city: 'عدن',
@@ -500,6 +549,7 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
   it('18. Isolates guest sessions, persists customer-conversation link across refresh, and keeps individual customers price-locked', async () => {
     const r1 = await service.chat(null, null, { message: 'مرحبا', language: 'ar' });
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'سالم', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: '771234567', language: 'ar' });
     await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'استخدام شخصي', language: 'ar' });
     const r4 = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'المكلا', language: 'ar' });
 
@@ -509,6 +559,7 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
       expect.objectContaining({
         create: expect.objectContaining({
           fullName: 'سالم',
+          phone: '+967771234567',
           businessName: null,
           isWholesaleBuyer: false,
           qualificationStatus: 'NEW',
@@ -520,6 +571,7 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
     const restored = await service.getConversation(`guest:${r1.guestSessionId}`, r1.conversationId, null);
     expect(restored.persistedCustomerId).toBe('cust-persisted-1');
     expect(restored.onboarding?.customerName).toBe('سالم');
+    expect(restored.onboarding?.customerPhone).toBe('+967771234567');
     expect(restored.pricesUnlocked).toBe(false);
 
     // Different guest session cannot access this conversation or customer record
@@ -527,5 +579,78 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
     await expect(
       service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: 'other-session-id', message: 'مرحبا', language: 'ar' }),
     ).rejects.toThrow('Conversation not found');
+  });
+
+  it('19. Rejects invalid phone numbers and routes existing customer phone to WhatsApp OTP without revealing details', async () => {
+    const r1 = await service.chat(null, null, { message: 'مرحبا', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'أحمد', language: 'ar' });
+
+    const invalid = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: '123', language: 'ar' });
+    expect(invalid.onboarding.stage).toBe('awaiting_customer_phone');
+    expect(invalid.onboarding.customerPhone).toBeUndefined();
+
+    // Existing customer matches the submitted phone -> pauses new onboarding and triggers OTP
+    customerFindFirstSpy.mockResolvedValueOnce({
+      id: 'cust-existing-9',
+      fullName: 'أحمد القديم',
+      businessName: 'متجر الهدى',
+    });
+    const existingHit = await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: '771234567',
+      language: 'ar',
+    });
+    expect(existingHit.onboarding.stage).toBe('awaiting_returning_otp');
+    expect(existingHit.pricesUnlocked).toBe(false);
+    expect(existingHit.turn.text).not.toContain('متجر الهدى');
+    expect(sendTemplateSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('20. Infers business activity from Arabic and English business names automatically', () => {
+    expect(inferBusinessActivityFromName('مؤسسة النور', 'ar')).toBe('مؤسسة تجارية / تجارة عامة');
+    expect(inferBusinessActivityFromName('بقالة البركة', 'ar')).toBe('بقالة');
+    expect(inferBusinessActivityFromName('مكتبة الأمل', 'ar')).toBe('مكتبة وقرطاسية');
+    expect(inferBusinessActivityFromName('سوبر ماركت الوفاء', 'ar')).toBe('سوبر ماركت');
+    expect(inferBusinessActivityFromName('صيدلية الشفاء', 'ar')).toBe('صيدلية');
+
+    expect(inferBusinessActivityFromName('Noor Trading', 'en')).toBe('General trading');
+    expect(inferBusinessActivityFromName('Al Baraka Grocery', 'en')).toBe('Grocery');
+    expect(inferBusinessActivityFromName('Al Amal Bookshop', 'en')).toBe('Stationery / Bookshop');
+    expect(inferBusinessActivityFromName('Al Wafaa Supermarket', 'en')).toBe('Supermarket');
+    expect(inferBusinessActivityFromName('النور', 'ar')).toBeUndefined();
+  });
+
+  it('21. Asks one short clarification question for ambiguous business names and preserves businessName', async () => {
+    const r1 = await service.chat(null, null, { message: 'مرحبا', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'سعيد', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: '771234567', language: 'ar' });
+    const rType = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'نشاط تجاري', language: 'ar' });
+    expect(rType.turn.text).toContain('ما اسم نشاطك التجاري؟');
+
+    const rAmbiguous = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'النور', language: 'ar' });
+    expect(rAmbiguous.onboarding.businessName).toBe('النور');
+    expect(rAmbiguous.onboarding.businessActivity).toBeUndefined();
+    expect(rAmbiguous.onboarding.stage).toBe('awaiting_business_activity');
+    expect(rAmbiguous.turn.text).toBe('تمام، وما طبيعة المنتجات اللي يوفرها نشاطكم؟');
+    expect(rAmbiguous.pricesUnlocked).toBe(false);
+
+    const rClarified = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'قرطاسية', language: 'ar' });
+    expect(rClarified.onboarding.businessName).toBe('النور');
+    expect(rClarified.onboarding.businessActivity).toBe('قرطاسية');
+    expect(rClarified.onboarding.stage).toBe('awaiting_business_location');
+
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'عدن', language: 'ar' });
+    const rDone = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'جملة', language: 'ar' });
+    expect(rDone.pricesUnlocked).toBe(true);
+    expect(customerUpsertSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        create: expect.objectContaining({
+          businessName: 'النور',
+          city: 'عدن',
+          qualificationStatus: 'ELIGIBLE',
+        }),
+      }),
+    );
   });
 });

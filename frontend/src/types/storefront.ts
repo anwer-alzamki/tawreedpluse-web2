@@ -87,6 +87,8 @@ export interface StorefrontTurn {
 
 export type StorefrontOnboardingStage =
   | "awaiting_customer_name"
+  | "awaiting_customer_phone"
+  | "awaiting_customer_type"
   | "awaiting_business_name"
   | "awaiting_business_location"
   | "awaiting_business_activity"
