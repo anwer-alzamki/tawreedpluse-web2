@@ -43,6 +43,14 @@ export interface StorefrontProductCard {
 }
 
 export interface StorefrontDraftCheckout {
+  orderState?:
+    | 'IDLE'
+    | 'CART_BUILDING'
+    | 'CART_CONFIRMATION'
+    | 'AWAITING_ADDRESS'
+    | 'AWAITING_PAYMENT_METHOD'
+    | 'AWAITING_CONFIRMATION'
+    | 'SUBMITTED_FOR_APPROVAL';
   deliveryMethod?: DeliveryMethod;
   pickupPointId?: string;
   addressId?: string;

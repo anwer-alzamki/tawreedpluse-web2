@@ -1014,6 +1014,39 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
 
     currentEvent = {
       kind: 'message',
+      dedupKey: 'msg:vc',
+      externalMessageId: 'wamid.vc',
+      waId: '967771918046',
+      messageType: 'INTERACTIVE',
+      rawMessageType: 'interactive',
+      supported: true,
+      textBody: 'عرض السلة',
+      interactiveId: 'view_cart',
+      raw: { id: 'wamid.vc', from: '967771918046' },
+    };
+    await (svc as any).processInboundEvent('ev-vc');
+    expect(sentButtons[1].buttons).toEqual([
+      { id: 'add_more_items', title: 'إضافة منتج' },
+      { id: 'continue_checkout', title: 'إكمال الطلب' },
+    ]);
+
+    currentEvent = {
+      kind: 'message',
+      dedupKey: 'msg:addmore',
+      externalMessageId: 'wamid.addmore',
+      waId: '967771918046',
+      messageType: 'INTERACTIVE',
+      rawMessageType: 'interactive',
+      supported: true,
+      textBody: 'إضافة منتج',
+      interactiveId: 'add_more_items',
+      raw: { id: 'wamid.addmore', from: '967771918046' },
+    };
+    await (svc as any).processInboundEvent('ev-addmore');
+    expect(convState.stage).toBe('CART_BUILDING');
+
+    currentEvent = {
+      kind: 'message',
       dedupKey: 'msg:chk',
       externalMessageId: 'wamid.chk',
       waId: '967771918046',
@@ -1026,7 +1059,7 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
     };
     await (svc as any).processInboundEvent('ev-chk');
     expect(convState.stage).toBe('CART_CONFIRMATION');
-    expect(sentButtons[1].buttons).toEqual([
+    expect(sentButtons[2].buttons).toEqual([
       { id: 'confirm_cart', title: 'تأكيد السلة' },
       { id: 'edit_cart', title: 'تعديل السلة' },
     ]);
@@ -1060,7 +1093,7 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
     };
     await (svc as any).processInboundEvent('ev-loc');
     expect(convState.stage).toBe('AWAITING_PAYMENT_METHOD');
-    expect(sentButtons[2].buttons.map((b) => b.id)).toEqual(['PAY_COD', 'PAY_KURAIMI', 'PAY_BANK_TRANSFER']);
+    expect(sentButtons[3].buttons.map((b) => b.id)).toEqual(['PAY_COD', 'PAY_KURAIMI', 'PAY_BANK_TRANSFER']);
 
     currentEvent = {
       kind: 'message',
@@ -1076,7 +1109,7 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
     };
     await (svc as any).processInboundEvent('ev-pay');
     expect(convState.stage).toBe('AWAITING_CONFIRMATION');
-    expect(sentButtons[3].buttons).toEqual([
+    expect(sentButtons[4].buttons).toEqual([
       { id: 'confirm_order', title: 'تأكيد الطلب' },
       { id: 'cancel_order', title: 'إلغاء الطلب' },
     ]);

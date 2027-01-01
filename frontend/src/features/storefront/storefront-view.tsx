@@ -321,6 +321,7 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
   return (
     <div
       dir={lang === "ar" ? "rtl" : "ltr"}
+      style={{ touchAction: "manipulation", overscrollBehaviorX: "none" }}
       className="flex h-[100dvh] w-full flex-col overflow-x-hidden bg-background text-foreground"
     >
       {/* Storefront Header */}

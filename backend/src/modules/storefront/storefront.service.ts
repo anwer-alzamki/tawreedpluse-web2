@@ -630,35 +630,64 @@ export class StorefrontService {
       );
     const isAddAnotherIntent =
       !onboardingOutcome.shouldStartDiscovery &&
-      /^(?:إضافة\s+منتج\s+آخر|اضافة\s+منتج\s+اخر|منتج\s+آخر|add\s+another(?:\s+product|\s+item)?)$/i.test(
+      /^(?:إضافة\s+منتج(?:\s+آخر)?|اضافة\s+منتج(?:\s+اخر)?|منتج\s+آخر|add\s+(?:another(?:\s+product|\s+item)?|product|more\s+items))$/i.test(
         trimmedEffective,
       );
+    const isContinueCheckoutWebIntent =
+      !onboardingOutcome.shouldStartDiscovery &&
+      /^(?:إكمال\s+الطلب|اكمال\s+الطلب|continue\s+checkout)$/i.test(trimmedEffective);
 
-    if (isGoToCartIntent || isAddAnotherIntent) {
-      if (isGoToCartIntent && effectiveCustomerId && pricesUnlocked) {
+    if (isGoToCartIntent || isAddAnotherIntent || isContinueCheckoutWebIntent) {
+      if ((isGoToCartIntent || isContinueCheckoutWebIntent) && effectiveCustomerId && pricesUnlocked) {
         const summaryRes = await this.tools.buildAuthoritativeSummary(ctx);
         if (summaryRes.ok === true && summaryRes.summary) {
           ctx.latestOrderSummary = summaryRes.summary as StorefrontOrderSummaryView;
         }
       }
       const hasItems = Boolean(ctx.latestOrderSummary && ctx.latestOrderSummary.items.length > 0);
-      const quickReplyText = isGoToCartIntent
+      if (isContinueCheckoutWebIntent && hasItems) {
+        ctx.draftCheckout.orderState = 'CART_CONFIRMATION';
+        conv.draftCheckout = ctx.draftCheckout;
+      }
+      const quickReplyText = isContinueCheckoutWebIntent
         ? hasItems
           ? lang === 'ar'
-            ? 'إليك ملخص سلتك والفاتورة الحالية أدناه. يمكنك تعديل الكميات أو تأكيد الطلب مباشرة.'
-            : 'Here is your current cart and invoice summary below. You can adjust quantities or confirm your order directly.'
+            ? 'ممتاز! إليك ملخص سلتك للمراجعة. أرسل عنوان التوصيل وطريقة الدفع (الدفع عند الاستلام، الكريمي، أو تحويل بنكي) أو اضغط تأكيد الطلب أدناه.'
+            : 'Great! Here is your cart summary for review. Send your delivery address and payment method (COD, Kuraimi, or Bank Transfer) or tap Confirm Order below.'
           : lang === 'ar'
             ? 'سلتك فارغة حالياً. اكتب اسم المنتج الذي تبحث عنه وسأعرضه لك فوراً.'
             : 'Your cart is currently empty. Type the product name you are looking for and I will show it right away.'
-        : lang === 'ar'
-          ? 'بكل سرور! اكتب اسم المنتج أو الفئة التي تود إضافتها وسأعرض لك الخيارات المتوفرة.'
-          : 'Sure! Type the product name or category you would like to add and I will show you available options.';
+        : isGoToCartIntent
+          ? hasItems
+            ? lang === 'ar'
+              ? 'إليك ملخص سلتك والفاتورة الحالية أدناه. هل تود إضافة منتج آخر أو إكمال الطلب؟'
+              : 'Here is your current cart and invoice summary below. Would you like to add a product or continue checkout?'
+            : lang === 'ar'
+              ? 'سلتك فارغة حالياً. اكتب اسم المنتج الذي تبحث عنه وسأعرضه لك فوراً.'
+              : 'Your cart is currently empty. Type the product name you are looking for and I will show it right away.'
+          : lang === 'ar'
+            ? 'بكل سرور! اكتب اسم المنتج أو الفئة التي تود إضافتها وسأعرض لك الخيارات المتوفرة.'
+            : 'Sure! Type the product name or category you would like to add and I will show you available options.';
+
+      const cartChoices: StorefrontChoice[] | undefined =
+        isGoToCartIntent && hasItems
+          ? lang === 'ar'
+            ? [
+                { label: 'إضافة منتج', value: 'إضافة منتج' },
+                { label: 'إكمال الطلب', value: 'إكمال الطلب' },
+              ]
+            : [
+                { label: 'Add product', value: 'Add product' },
+                { label: 'Continue checkout', value: 'Continue checkout' },
+              ]
+          : undefined;
 
       const assistantTurn: StorefrontTurn = {
         id: randomUUID(),
         role: 'assistant',
         text: quickReplyText,
         language: lang,
+        ...(cartChoices ? { choices: cartChoices } : {}),
         orderSummary: ctx.latestOrderSummary ?? null,
         createdOrder: null,
         createdAt: new Date().toISOString(),

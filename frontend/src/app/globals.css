@@ -70,11 +70,22 @@
   html {
     -webkit-tap-highlight-color: transparent;
     accent-color: rgb(var(--primary));
+    touch-action: manipulation;
+    overscroll-behavior-x: none;
   }
 
   body {
     @apply bg-background text-foreground antialiased;
     font-feature-settings: "cv11", "ss01";
+    overscroll-behavior-x: none;
+  }
+
+  @media (max-width: 767px) {
+    input,
+    select,
+    textarea {
+      font-size: 16px !important;
+    }
   }
 
   html[lang="ar"] body {

@@ -504,10 +504,35 @@ export class WhatsAppService implements OnModuleInit {
               ? `محتويات سلتك:\n${lines.join('\n')}\n\nالإجمالي: ${total} YER`
               : `Your cart:\n${lines.join('\n')}\n\nTotal: ${total} YER`;
           await this.sendAndLogButtons(conversation.id, ev.waId, msg, [
-            { id: 'checkout', title: lang === 'ar' ? 'إتمام الطلب' : 'Checkout' },
-            { id: 'cancel_order', title: lang === 'ar' ? 'إلغاء الطلب' : 'Cancel Order' },
+            { id: 'add_more_items', title: lang === 'ar' ? 'إضافة منتج' : 'Add Product' },
+            { id: 'continue_checkout', title: lang === 'ar' ? 'إكمال الطلب' : 'Continue Checkout' },
           ]);
         }
+        await this.markEventProcessed(eventId);
+        return {};
+      }
+
+      const isAddMoreItemsTrigger =
+        ev.interactiveId === 'add_more_items' ||
+        ((currentOrderState === 'IDLE' || currentOrderState === 'CART_BUILDING' || currentOrderState === 'CART_CONFIRMATION') &&
+          /^(إضافة منتج|اضافة منتج|إضافة منتج آخر|اضافة منتج اخر|add more items|add product|add another product)$/i.test(
+            ev.textBody.trim(),
+          ));
+
+      if (isAddMoreItemsTrigger) {
+        const nextDraft: WhatsAppDraftCheckout = {
+          ...draft,
+          orderState: 'CART_BUILDING',
+        };
+        await this.waCustomers.updateConversationDraft(conversation.id, nextDraft, {
+          status: WhatsAppConversationStatus.ACTIVE,
+          stage: 'CART_BUILDING',
+        });
+        const addPrompt =
+          lang === 'ar'
+            ? 'بكل سرور! أرسل اسم المنتج أو الفئة التي تود إضافتها إلى سلتك وسأعرضها لك فوراً.'
+            : 'Sure! Send the product name or category you would like to add to your cart and I will show it right away.';
+        await this.sendAndLogText(conversation.id, ev.waId, addPrompt);
         await this.markEventProcessed(eventId);
         return {};
       }
