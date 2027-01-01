@@ -587,14 +587,58 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
 
                   {/* Inline Order Summary Card */}
                   {turn.orderSummary && turn.orderSummary.items.length > 0 && (
-                    <OrderSummaryCard
-                      summary={turn.orderSummary}
-                      lang={lang}
-                      isMutating={isMutatingOrder}
-                      onUpdateQty={handleUpdateQty}
-                      onRemoveItem={handleRemoveItem}
-                      onConfirmOrder={handleConfirmOrder}
-                    />
+                    <div className="w-full space-y-2">
+                      <OrderSummaryCard
+                        summary={turn.orderSummary}
+                        lang={lang}
+                        isMutating={isMutatingOrder}
+                        onUpdateQty={handleUpdateQty}
+                        onRemoveItem={handleRemoveItem}
+                        onConfirmOrder={handleConfirmOrder}
+                      />
+                      {(() => {
+                        const resolvedActions =
+                          turn.actions && turn.actions.length > 0
+                            ? turn.actions
+                            : turn.orderState === "AWAITING_CONFIRMATION" || turn.orderSummary.readyForConfirmation
+                              ? [
+                                  {
+                                    id: "confirm_order",
+                                    label: lang === "ar" ? "أؤكد الطلب" : "Confirm Order",
+                                    value: lang === "ar" ? "أؤكد الطلب" : "Confirm Order",
+                                  },
+                                ]
+                              : [];
+                        if (!resolvedActions.length || turn.createdOrder) return null;
+                        const chosenVal = selectedChoices[turn.id];
+                        return (
+                          <div
+                            role="group"
+                            aria-label={lang === "ar" ? "إجراءات تأكيد الطلب" : "Order confirmation actions"}
+                            className="flex w-full flex-wrap gap-2"
+                          >
+                            {resolvedActions.map((act) => {
+                              const isChosen = chosenVal === act.value;
+                              const isDisabled = isSending || Boolean(chosenVal);
+                              return (
+                                <Button
+                                  key={act.id || act.value}
+                                  type="button"
+                                  size="sm"
+                                  variant={act.id === "confirm_order" ? "default" : "outline"}
+                                  disabled={isDisabled}
+                                  aria-pressed={isChosen}
+                                  onClick={() => handleChoiceSelect(turn.id, { label: act.label, value: act.value })}
+                                  className="min-h-10 flex-1 sm:flex-initial"
+                                >
+                                  {act.label}
+                                </Button>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()}
+                    </div>
                   )}
 
                   {/* Confirmed Order Card */}

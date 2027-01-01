@@ -47,6 +47,12 @@ import type {
   StorefrontOrderQuoteDto,
 } from './storefront.dto';
 
+export interface StorefrontAction {
+  id: string;
+  label: string;
+  value: string;
+}
+
 export interface StorefrontTurn {
   id: string;
   role: 'user' | 'assistant';
@@ -54,6 +60,8 @@ export interface StorefrontTurn {
   language: Lang;
   clientMessageId?: string;
   choices?: StorefrontChoice[];
+  actions?: StorefrontAction[];
+  orderState?: StorefrontDraftCheckout['orderState'];
   productCards?: StorefrontProductCard[];
   orderSummary?: StorefrontOrderSummaryView | null;
   createdOrder?: { id: string; orderNumber: string; status: string; totalAmount: string; currency: string } | null;
@@ -623,6 +631,65 @@ export class StorefrontService {
       return response;
     }
 
+    const isEditAddressWebIntent =
+      !onboardingOutcome.shouldStartDiscovery &&
+      /^(?:تعديل\s+العنوان|تغيير\s+العنوان|edit\s+address|change\s+address)$/i.test(trimmedEffective);
+    const isChangePaymentWebIntent =
+      !onboardingOutcome.shouldStartDiscovery &&
+      /^(?:تغيير\s+طريقة\s+الدفع|تعديل\s+طريقة\s+الدفع|change\s+payment|edit\s+payment)$/i.test(trimmedEffective);
+
+    if (isEditAddressWebIntent || isChangePaymentWebIntent) {
+      ctx.draftCheckout.confirmationHash = undefined;
+      ctx.draftCheckout.quoteHash = undefined;
+      ctx.draftCheckout.orderState = isEditAddressWebIntent ? 'AWAITING_ADDRESS' : 'AWAITING_PAYMENT_METHOD';
+      conv.draftCheckout = ctx.draftCheckout;
+      const msg = isEditAddressWebIntent
+        ? lang === 'ar'
+          ? 'حسناً، اكتب عنوان التوصيل الجديد (المدينة، الحي، أقرب معلم) وسأحدّث ملخص الطلب فوراً.'
+          : 'Sure, send your updated delivery address (city, area, landmark) and I will update your order summary right away.'
+        : lang === 'ar'
+          ? 'اختر طريقة الدفع المناسبة (الدفع عند الاستلام، الكريمي، أو تحويل بنكي):'
+          : 'Choose your preferred payment method (Cash on Delivery, Kuraimi, or Bank Transfer):';
+      const payChoices: StorefrontChoice[] | undefined = isChangePaymentWebIntent
+        ? lang === 'ar'
+          ? [
+              { label: 'الدفع عند الاستلام', value: 'الدفع عند الاستلام' },
+              { label: 'الكريمي', value: 'الكريمي' },
+              { label: 'تحويل بنكي', value: 'تحويل بنكي' },
+            ]
+          : [
+              { label: 'Cash on Delivery', value: 'Cash on Delivery' },
+              { label: 'Kuraimi', value: 'Kuraimi' },
+              { label: 'Bank Transfer', value: 'Bank Transfer' },
+            ]
+        : undefined;
+      const assistantTurn: StorefrontTurn = {
+        id: randomUUID(),
+        role: 'assistant',
+        text: msg,
+        language: lang,
+        orderState: ctx.draftCheckout.orderState,
+        ...(payChoices ? { choices: payChoices } : {}),
+        orderSummary: ctx.latestOrderSummary ?? null,
+        createdOrder: null,
+        createdAt: new Date().toISOString(),
+      };
+      conv.turns.push(userTurn, assistantTurn);
+      await this.saveConversation(conv);
+      return {
+        conversationId: conv.id,
+        guestSessionId,
+        language: lang,
+        usedFallback: false,
+        pricesUnlocked,
+        onboarding: conv.onboarding,
+        turn: assistantTurn,
+        recentProducts: conv.recentProducts,
+        orderSummary: ctx.latestOrderSummary ?? null,
+        createdOrder: null,
+      };
+    }
+
     const isGoToCartIntent =
       !onboardingOutcome.shouldStartDiscovery &&
       /^(?:الانتقال\s+(?:إلى|الى)\s+السلة(?:\s+والفاتورة)?|عرض\s+السلة|السلة\s+والفاتورة|سلتي|عرض\s+سلتي|go\s+to\s+cart(?:\s*(?:&|and)\s*invoice)?|view\s+cart|my\s+cart)$/i.test(
@@ -992,12 +1059,41 @@ export class StorefrontService {
           ]
       : undefined;
 
+    const isAwaitingConfirmation =
+      !ctx.createdOrder &&
+      Boolean(
+        ctx.draftCheckout.orderState === 'AWAITING_CONFIRMATION' ||
+          (ctx.latestOrderSummary?.readyForConfirmation && ctx.latestOrderSummary?.quoteHash) ||
+          ctx.draftCheckout.confirmationHash,
+      );
+
+    if (isAwaitingConfirmation) {
+      ctx.draftCheckout.orderState = 'AWAITING_CONFIRMATION';
+      conv.draftCheckout = ctx.draftCheckout;
+    }
+
+    const awaitingConfirmationActions: StorefrontAction[] | undefined = isAwaitingConfirmation
+      ? lang === 'ar'
+        ? [
+            { id: 'confirm_order', label: 'أؤكد الطلب', value: 'أؤكد الطلب' },
+            { id: 'edit_address', label: 'تعديل العنوان', value: 'تعديل العنوان' },
+            { id: 'change_payment', label: 'تغيير طريقة الدفع', value: 'تغيير طريقة الدفع' },
+          ]
+        : [
+            { id: 'confirm_order', label: 'Confirm Order', value: 'Confirm Order' },
+            { id: 'edit_address', label: 'Edit Address', value: 'Edit Address' },
+            { id: 'change_payment', label: 'Change Payment', value: 'Change Payment' },
+          ]
+      : undefined;
+
     const assistantTurn: StorefrontTurn = {
       id: randomUUID(),
       role: 'assistant',
       text: replyText,
       language: lang,
+      ...(ctx.draftCheckout.orderState ? { orderState: ctx.draftCheckout.orderState } : {}),
       ...(postOrderChoices ? { choices: postOrderChoices } : postAddChoices ? { choices: postAddChoices } : {}),
+      ...(awaitingConfirmationActions ? { actions: awaitingConfirmationActions } : {}),
       productCards: cards.length ? cards : undefined,
       orderSummary: ctx.latestOrderSummary ?? null,
       createdOrder: ctx.createdOrder ?? null,

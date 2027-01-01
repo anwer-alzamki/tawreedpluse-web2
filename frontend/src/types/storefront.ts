@@ -72,12 +72,20 @@ export interface StorefrontChoice {
   value: string;
 }
 
+export interface StorefrontAction {
+  id: string;
+  label: string;
+  value: string;
+}
+
 export interface StorefrontTurn {
   id: string;
   role: "user" | "assistant";
   text: string;
   language: "ar" | "en";
   choices?: StorefrontChoice[];
+  actions?: StorefrontAction[];
+  orderState?: string;
   productCards?: StorefrontProductCard[];
   orderSummary?: StorefrontOrderSummary | null;
   createdOrder?: StorefrontCreatedOrder | null;
