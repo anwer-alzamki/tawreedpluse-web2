@@ -314,6 +314,7 @@ export class GeminiCommerceService {
       ),
       cartItemCount: ctx.draftCheckout.cartSnapshot?.length ?? 0,
       deliveryMethod: ctx.draftCheckout.deliveryMethod ?? null,
+      paymentMethodCode: ctx.draftCheckout.paymentMethodCode ?? null,
       paymentMethodId: ctx.draftCheckout.paymentMethodId ?? null,
       legacyPaymentMethod: ctx.draftCheckout.legacyPaymentMethod ?? null,
       quotedTotalYER: ctx.draftCheckout.quotedTotalYER ?? null,

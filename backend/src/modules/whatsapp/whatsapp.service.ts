@@ -440,7 +440,9 @@ export class WhatsAppService implements OnModuleInit {
 
       const isCancelOrderIntent =
         ev.interactiveId === 'cancel_order' ||
-        ((currentOrderState === 'AWAITING_ADDRESS' || currentOrderState === 'AWAITING_CONFIRMATION') &&
+        ((currentOrderState === 'AWAITING_ADDRESS' ||
+          currentOrderState === 'AWAITING_PAYMENT_METHOD' ||
+          currentOrderState === 'AWAITING_CONFIRMATION') &&
           /^(إلغاء|الغاء|إلغاء الطلب|الغاء الطلب|cancel|cancel order)$/i.test(ev.textBody.trim()));
 
       if (isCancelOrderIntent) {
@@ -565,12 +567,21 @@ export class WhatsAppService implements OnModuleInit {
           (draft.confirmationHash && ev.interactiveId === `CONFIRM_ORDER:${draft.confirmationHash}`);
         if (hashMatches && draft.confirmationHash && draft.confirmationIdempotencyKey) {
           const directCtx = buildDirectCtx(true);
-          const result = await this.tools.executeTool('confirm_order', { confirmed: true }, directCtx);
+          const useApprovalTool = !ev.interactiveId || !ev.interactiveId.startsWith('CONFIRM_ORDER:');
+          const result = await this.tools.executeTool(
+            useApprovalTool ? 'submit_order_for_approval' : 'confirm_order',
+            { confirmed: true },
+            directCtx,
+          );
           if (result.ok === true && typeof result.orderNumber === 'string') {
             const msg =
               lang === 'ar'
-                ? `تم تأكيد طلبك بنجاح!\nرقم الطلب: *${result.orderNumber}*\nالإجمالي: ${result.totalAmount} ${result.currency}\nشكراً لتسوقك من توريد بلس (tawreedpluse.ye).`
-                : `Your order has been confirmed!\nOrder Number: *${result.orderNumber}*\nTotal: ${result.totalAmount} ${result.currency}\nThank you for shopping with Tawreed Plus (tawreedpluse.ye).`;
+                ? useApprovalTool
+                  ? `تم رفع طلبك للاعتماد بنجاح!\nرقم الطلب: *${result.orderNumber}*\nالحالة: قيد الاعتماد\nالإجمالي: ${result.totalAmount} ${result.currency}\nشكراً لتسوقك من توريد بلس (tawreedpluse.ye).`
+                  : `تم تأكيد طلبك بنجاح!\nرقم الطلب: *${result.orderNumber}*\nالإجمالي: ${result.totalAmount} ${result.currency}\nشكراً لتسوقك من توريد بلس (tawreedpluse.ye).`
+                : useApprovalTool
+                  ? `Your order has been submitted for approval!\nOrder Number: *${result.orderNumber}*\nStatus: Pending Approval\nTotal: ${result.totalAmount} ${result.currency}\nThank you for shopping with Tawreed Plus (tawreedpluse.ye).`
+                  : `Your order has been confirmed!\nOrder Number: *${result.orderNumber}*\nTotal: ${result.totalAmount} ${result.currency}\nThank you for shopping with Tawreed Plus (tawreedpluse.ye).`;
             await this.sendAndLogText(conversation.id, ev.waId, msg);
             if (typeof result.orderId === 'string') {
               await this.deliverInvoiceSafely(result.orderId, ev.waId);
@@ -591,35 +602,76 @@ export class WhatsAppService implements OnModuleInit {
           ev.messageType === 'LOCATION' && ev.location
             ? ev.location.address || ev.location.name || `${ev.location.latitude},${ev.location.longitude}`
             : ev.textBody.trim();
-        const deliveryDetails: Record<string, unknown> = {
-          fullAddressText: addressText,
-          areaOrDistrict: ev.location?.name || addressText.slice(0, 80),
-          ...(ev.location
-            ? {
-                latitude: ev.location.latitude,
-                longitude: ev.location.longitude,
-              }
-            : {}),
-        };
         const directCtx = buildDirectCtx(false);
-        directCtx.draftCheckout = {
-          ...directCtx.draftCheckout,
-          orderState: 'AWAITING_ADDRESS',
-          deliveryAddressText: addressText,
-          ...(ev.location ? { deliveryLocation: ev.location } : {}),
-          deliveryMethod: DeliveryMethod.CUSTOM_LOCATION,
-          deliveryDetails,
-          legacyPaymentMethod: directCtx.draftCheckout.legacyPaymentMethod ?? PaymentMethod.CASH_ON_DELIVERY,
-        };
-        const quoteRes = await this.tools.executeTool(
-          'calculate_cart',
+        const addrRes = await this.tools.executeTool(
+          'set_delivery_address',
           {
-            deliveryMethod: DeliveryMethod.CUSTOM_LOCATION,
-            deliveryDetails,
-            legacyPaymentMethod: directCtx.draftCheckout.legacyPaymentMethod,
+            addressText,
+            ...(ev.location
+              ? {
+                  latitude: ev.location.latitude,
+                  longitude: ev.location.longitude,
+                  ...(ev.location.name ? { name: ev.location.name } : {}),
+                }
+              : {}),
           },
           directCtx,
         );
+        if (addrRes.ok === true) {
+          const payPrompt =
+            lang === 'ar'
+              ? 'تم حفظ عنوان التوصيل ✅\nاختر طريقة الدفع المناسبة:'
+              : 'Delivery address saved ✅\nPlease choose your payment method:';
+          await this.sendAndLogButtons(conversation.id, ev.waId, payPrompt, [
+            { id: 'PAY_COD', title: lang === 'ar' ? 'الدفع عند الاستلام' : 'Cash on Delivery' },
+            { id: 'PAY_KURAIMI', title: lang === 'ar' ? 'الكريمي' : 'Kuraimi' },
+            { id: 'PAY_BANK_TRANSFER', title: lang === 'ar' ? 'تحويل بنكي' : 'Bank Transfer' },
+          ]);
+        } else {
+          const retryMsg =
+            lang === 'ar'
+              ? 'يرجى إرسال عنوان توصيل واضح أو مشاركة موقعك عبر واتساب.'
+              : 'Please provide a clear delivery address or share your WhatsApp location pin.';
+          await this.sendAndLogText(conversation.id, ev.waId, retryMsg);
+        }
+        await this.markEventProcessed(eventId);
+        return {};
+      }
+
+      // Deterministic payment method selection when conversation is in AWAITING_PAYMENT_METHOD.
+      const parsedPaymentSelection = (() => {
+        if (ev.interactiveId === 'PAY_COD') return { paymentMethod: 'COD' as const };
+        if (ev.interactiveId === 'PAY_KURAIMI') return { paymentMethod: 'KURAIMI' as const };
+        if (ev.interactiveId === 'PAY_BANK_TRANSFER') return { paymentMethod: 'BANK_TRANSFER' as const };
+        if (ev.interactiveId && ev.interactiveId.startsWith('PM_')) {
+          return { paymentMethodId: ev.interactiveId.slice('PM_'.length) };
+        }
+        if (currentOrderState === 'AWAITING_PAYMENT_METHOD' && ev.textBody.trim()) {
+          const t = ev.textBody.trim().toLowerCase();
+          if (/(كريمي|kuraimi)/.test(t)) return { paymentMethod: 'KURAIMI' as const };
+          if (/(تحويل|بنكي|bank|transfer)/.test(t)) return { paymentMethod: 'BANK_TRANSFER' as const };
+          if (/(كاش|استلام|نقد|cod|cash)/.test(t)) return { paymentMethod: 'COD' as const };
+        }
+        return null;
+      })();
+
+      if (currentOrderState === 'AWAITING_PAYMENT_METHOD' && (parsedPaymentSelection || ev.textBody.trim())) {
+        if (!parsedPaymentSelection) {
+          const clarifyMsg =
+            lang === 'ar'
+              ? 'يرجى اختيار طريقة الدفع من الأزرار التالية:'
+              : 'Please select a payment method using the buttons below:';
+          await this.sendAndLogButtons(conversation.id, ev.waId, clarifyMsg, [
+            { id: 'PAY_COD', title: lang === 'ar' ? 'الدفع عند الاستلام' : 'Cash on Delivery' },
+            { id: 'PAY_KURAIMI', title: lang === 'ar' ? 'الكريمي' : 'Kuraimi' },
+            { id: 'PAY_BANK_TRANSFER', title: lang === 'ar' ? 'تحويل بنكي' : 'Bank Transfer' },
+          ]);
+          await this.markEventProcessed(eventId);
+          return {};
+        }
+
+        const directCtx = buildDirectCtx(false);
+        const quoteRes = await this.tools.executeTool('set_payment_method', parsedPaymentSelection, directCtx);
         if (quoteRes.ok === true && quoteRes.readyToConfirm === true && directCtx.draftCheckout.confirmationHash) {
           const cartData = (quoteRes.cart ?? {}) as {
             items?: Array<{ nameAr?: string; nameEn?: string; quantity?: number; lineTotal?: string; unitPrice?: string }>;
@@ -629,10 +681,23 @@ export class WhatsAppService implements OnModuleInit {
             const name = lang === 'ar' ? it.nameAr || it.nameEn || 'منتج' : it.nameEn || it.nameAr || 'Item';
             return `${idx + 1}. ${name} × ${it.quantity ?? 1} (${it.lineTotal ?? it.unitPrice ?? '0'} ${quote.currency ?? 'YER'})`;
           });
+          const payLabel =
+            parsedPaymentSelection.paymentMethod === 'KURAIMI'
+              ? lang === 'ar'
+                ? 'الكريمي'
+                : 'Kuraimi'
+              : parsedPaymentSelection.paymentMethod === 'BANK_TRANSFER'
+                ? lang === 'ar'
+                  ? 'تحويل بنكي'
+                  : 'Bank Transfer'
+                : lang === 'ar'
+                  ? 'الدفع عند الاستلام'
+                  : 'Cash on Delivery';
+          const addressDisplay = draft.deliveryAddressText || '—';
           const summaryMsg =
             lang === 'ar'
-              ? `ملخص طلبك:\n${itemLines.join('\n')}\n\nالعنوان: ${addressText}\nالإجمالي النهائي: *${quote.totalAmount ?? '0.00'} ${quote.currency ?? 'YER'}*\n\nهل ترغب في تأكيد الطلب؟`
-              : `Order Summary:\n${itemLines.join('\n')}\n\nAddress: ${addressText}\nFinal Total: *${quote.totalAmount ?? '0.00'} ${quote.currency ?? 'YER'}*\n\nWould you like to confirm this order?`;
+              ? `ملخص طلبك:\n${itemLines.join('\n')}\n\nالعنوان: ${addressDisplay}\nطريقة الدفع: ${payLabel}\nالإجمالي النهائي: *${quote.totalAmount ?? '0.00'} ${quote.currency ?? 'YER'}*\n\nهل ترغب في تأكيد ورفع الطلب للاعتماد؟`
+              : `Order Summary:\n${itemLines.join('\n')}\n\nAddress: ${addressDisplay}\nPayment: ${payLabel}\nFinal Total: *${quote.totalAmount ?? '0.00'} ${quote.currency ?? 'YER'}*\n\nWould you like to confirm and submit this order for approval?`;
           await this.sendAndLogButtons(conversation.id, ev.waId, summaryMsg, [
             { id: 'confirm_order', title: lang === 'ar' ? 'تأكيد الطلب' : 'Confirm Order' },
             { id: 'cancel_order', title: lang === 'ar' ? 'إلغاء الطلب' : 'Cancel Order' },
@@ -640,8 +705,8 @@ export class WhatsAppService implements OnModuleInit {
         } else {
           const retryMsg =
             lang === 'ar'
-              ? 'تعذر تجهيز ملخص الطلب حالياً. يرجى التأكد من المنتجات في السلة وإرسال عنوان واضح.'
-              : 'Could not prepare the order summary right now. Please check your cart items and provide a clear delivery address.';
+              ? 'تعذر تجهيز ملخص الطلب حالياً. يرجى التأكد من المنتجات في السلة وإعادة المحاولة.'
+              : 'Could not prepare the order summary right now. Please check your cart items and try again.';
           await this.sendAndLogText(conversation.id, ev.waId, retryMsg);
         }
         await this.markEventProcessed(eventId);

@@ -868,22 +868,35 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
           },
         };
       }
-      if (name === 'calculate_cart') {
-        const hasAddress = Boolean(ctx.draftCheckout?.deliveryAddressText);
+      if (name === 'set_delivery_address') {
         ctx.draftCheckout = {
           ...ctx.draftCheckout,
-          orderState: hasAddress ? 'AWAITING_CONFIRMATION' : 'CART_BUILDING',
-          confirmationHash: hasAddress ? 'hash-123' : undefined,
-          confirmationIdempotencyKey: hasAddress ? 'wa:conv-1:hash-123' : undefined,
+          orderState: 'AWAITING_PAYMENT_METHOD',
+          deliveryAddressText: _args.addressText,
+        };
+        convState.stage = 'AWAITING_PAYMENT_METHOD';
+        convState.draftCheckout = ctx.draftCheckout;
+        return { ok: true, orderState: 'AWAITING_PAYMENT_METHOD', hasAddress: true };
+      }
+      if (name === 'set_payment_method' || name === 'calculate_cart') {
+        const hasAddress = Boolean(ctx.draftCheckout?.deliveryAddressText);
+        const hasPayment = name === 'set_payment_method' || Boolean(ctx.draftCheckout?.paymentMethodCode);
+        const ready = hasAddress && hasPayment;
+        ctx.draftCheckout = {
+          ...ctx.draftCheckout,
+          orderState: ready ? 'AWAITING_CONFIRMATION' : hasAddress ? 'AWAITING_PAYMENT_METHOD' : 'CART_BUILDING',
+          paymentMethodCode: (_args.paymentMethod as string) ?? ctx.draftCheckout?.paymentMethodCode,
+          confirmationHash: ready ? 'hash-123' : undefined,
+          confirmationIdempotencyKey: ready ? 'wa:conv-1:hash-123' : undefined,
           quotedTotalYER: '2500.00',
           quotedCurrency: 'YER',
         };
         convState.stage = ctx.draftCheckout.orderState as string;
-        convState.status = hasAddress ? 'AWAITING_CONFIRMATION' : 'ACTIVE';
+        convState.status = ready ? 'AWAITING_CONFIRMATION' : 'ACTIVE';
         convState.draftCheckout = ctx.draftCheckout;
         return {
           ok: true,
-          readyToConfirm: hasAddress,
+          readyToConfirm: ready,
           cart: {
             items: [{ nameAr: 'ورق A4', quantity: 1, unitPrice: '2500.00', lineTotal: '2500.00' }],
             summary: { itemCount: 1, total: '2500.00', currency: 'YER' },
@@ -891,14 +904,15 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
           quote: { totalAmount: '2500.00', currency: 'YER' },
         };
       }
-      if (name === 'confirm_order') {
-        convState.stage = 'IDLE';
+      if (name === 'submit_order_for_approval' || name === 'confirm_order') {
+        convState.stage = 'SUBMITTED_FOR_APPROVAL';
         convState.status = 'COMPLETED';
         convState.draftCheckout = null;
         return {
           ok: true,
           orderId: 'ord-1',
           orderNumber: 'ORD-2027-0001',
+          approvalStatus: 'PENDING_APPROVAL',
           totalAmount: '2500.00',
           currency: 'YER',
         };
@@ -1026,8 +1040,24 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
       raw: { id: 'wamid.loc', from: '967771918046' },
     };
     await (svc as any).processInboundEvent('ev-loc');
+    expect(convState.stage).toBe('AWAITING_PAYMENT_METHOD');
+    expect(sentButtons[1].buttons.map((b) => b.id)).toEqual(['PAY_COD', 'PAY_KURAIMI', 'PAY_BANK_TRANSFER']);
+
+    currentEvent = {
+      kind: 'message',
+      dedupKey: 'msg:pay',
+      externalMessageId: 'wamid.pay',
+      waId: '967771918046',
+      messageType: 'INTERACTIVE',
+      rawMessageType: 'interactive',
+      supported: true,
+      textBody: 'الكريمي',
+      interactiveId: 'PAY_KURAIMI',
+      raw: { id: 'wamid.pay', from: '967771918046' },
+    };
+    await (svc as any).processInboundEvent('ev-pay');
     expect(convState.stage).toBe('AWAITING_CONFIRMATION');
-    expect(sentButtons[1].buttons).toEqual([
+    expect(sentButtons[2].buttons).toEqual([
       { id: 'confirm_order', title: 'تأكيد الطلب' },
       { id: 'cancel_order', title: 'إلغاء الطلب' },
     ]);
@@ -1046,7 +1076,13 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
     };
     const confirmRes = await (svc as any).processInboundEvent('ev-cnf');
     expect(confirmRes).toEqual({ orderNumber: 'ORD-2027-0001' });
-    expect(convState.stage).toBe('IDLE');
+    expect(convState.stage).toBe('SUBMITTED_FOR_APPROVAL');
     expect(sentTexts.some((t) => t.includes('ORD-2027-0001'))).toBe(true);
+
+    // Webhook retry idempotency: already-processed event is skipped without duplicate submission.
+    prismaMock.whatsAppWebhookEvent.updateMany.mockResolvedValueOnce({ count: 0 });
+    const retryRes = await (svc as any).processInboundEvent('ev-cnf');
+    expect(retryRes).toEqual({ skipped: true });
+    expect(executeTool.mock.calls.filter((c) => c[0] === 'submit_order_for_approval')).toHaveLength(1);
   });
 });

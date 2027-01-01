@@ -77,6 +77,7 @@ export interface WhatsAppConfig {
   rateLimitPerDay: number;
   otpTemplateName: string;
   otpTemplateLanguage: string;
+  otpFallbackMode: 'disabled' | 'session_reply' | 'dev_console';
   otpTtlSeconds: number;
   otpMaxAttempts: number;
   otpResendCooldownSeconds: number;
@@ -193,6 +194,13 @@ export function validateWhatsAppEnv(env: Record<string, unknown>): void {
   const apiVer = str('WHATSAPP_API_VERSION');
   if (apiVer && !/^v\d+\.\d+$/.test(apiVer)) {
     throw new Error('WHATSAPP_API_VERSION must match format v25.0');
+  }
+  const otpFallback = str('WHATSAPP_OTP_FALLBACK_MODE').toLowerCase();
+  if (otpFallback && !['disabled', 'session_reply', 'dev_console'].includes(otpFallback)) {
+    throw new Error('WHATSAPP_OTP_FALLBACK_MODE must be disabled, session_reply, or dev_console');
+  }
+  if (isProduction && otpFallback === 'dev_console') {
+    throw new Error('WHATSAPP_OTP_FALLBACK_MODE=dev_console is forbidden in production');
   }
   if (!bool(rawEnabled, false)) return;
 
@@ -433,6 +441,13 @@ export default (): AppConfig => {
       rateLimitPerDay: int(e.WHATSAPP_RATE_LIMIT_PER_DAY, 150),
       otpTemplateName: (cleanEnv(e.WHATSAPP_OTP_TEMPLATE_NAME) ?? '').trim(),
       otpTemplateLanguage: (cleanEnv(e.WHATSAPP_OTP_TEMPLATE_LANGUAGE) || 'ar').trim(),
+      otpFallbackMode: (() => {
+        const raw = (cleanEnv(e.WHATSAPP_OTP_FALLBACK_MODE) || 'disabled').toLowerCase();
+        const isProd = (cleanEnv(e.NODE_ENV) || '').toLowerCase() === 'production';
+        if (raw === 'session_reply') return 'session_reply' as const;
+        if (raw === 'dev_console' && !isProd) return 'dev_console' as const;
+        return 'disabled' as const;
+      })(),
       otpTtlSeconds: int(e.WHATSAPP_OTP_TTL_SECONDS, 300),
       otpMaxAttempts: int(e.WHATSAPP_OTP_MAX_ATTEMPTS, 5),
       otpResendCooldownSeconds: int(e.WHATSAPP_OTP_RESEND_COOLDOWN_SECONDS, 60),

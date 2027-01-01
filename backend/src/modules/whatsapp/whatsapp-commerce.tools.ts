@@ -170,6 +170,69 @@ export const WHATSAPP_TOOL_DEFINITIONS: AiToolDefinition[] = [
       },
     },
   },
+  {
+    name: 'update_cart_qty',
+    description: 'Update the quantity of a cart item by itemId, productId, or sku.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        itemId: { type: 'STRING', description: 'Cart item UUID.' },
+        productId: { type: 'STRING', description: 'Product UUID.' },
+        sku: { type: 'STRING', description: 'Product SKU.' },
+        quantity: { type: 'INTEGER', description: 'New positive quantity.' },
+      },
+      required: ['quantity'],
+    },
+  },
+  {
+    name: 'get_cart_summary',
+    description: 'Get a summary of active cart items, unit prices, total in YER, and current order state.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {},
+    },
+  },
+  {
+    name: 'set_delivery_address',
+    description: 'Save delivery address text and optional location coordinates, then advance state to AWAITING_PAYMENT_METHOD.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        addressText: { type: 'STRING', description: 'Customer delivery address text.' },
+        latitude: { type: 'NUMBER', description: 'Optional latitude coordinate.' },
+        longitude: { type: 'NUMBER', description: 'Optional longitude coordinate.' },
+        name: { type: 'STRING', description: 'Optional location name.' },
+      },
+      required: ['addressText'],
+    },
+  },
+  {
+    name: 'set_payment_method',
+    description: 'Set payment method (COD, KURAIMI, or BANK_TRANSFER) and advance state to AWAITING_CONFIRMATION.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        paymentMethod: {
+          type: 'STRING',
+          description: 'Payment method code.',
+          enum: ['COD', 'KURAIMI', 'BANK_TRANSFER'],
+        },
+        paymentMethodId: { type: 'STRING', description: 'Optional specific paymentMethodId UUID.' },
+      },
+    },
+  },
+  {
+    name: 'submit_order_for_approval',
+    description: 'Submit the confirmed order for admin approval (status PENDING_APPROVAL) after explicit customer confirmation.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        confirmed: { type: 'BOOLEAN', description: 'Must be true after explicit customer confirmation.' },
+        notes: { type: 'STRING', description: 'Optional order note.' },
+      },
+      required: ['confirmed'],
+    },
+  },
 ];
 
 export const WHATSAPP_READ_ONLY_DRAFT_TOOL_DEFINITIONS: AiToolDefinition[] = WHATSAPP_TOOL_DEFINITIONS.filter((tool) =>
@@ -265,13 +328,22 @@ export class WhatsAppCommerceToolsService {
       case 'add_to_cart':
         return this.addToCart(args, ctx);
       case 'update_cart':
-        return this.updateCart(args, ctx);
+      case 'update_cart_qty':
+        return this.updateCartQty(args, ctx);
       case 'remove_from_cart':
         return this.removeFromCart(args, ctx);
+      case 'get_cart_summary':
+        return this.getCartSummary(ctx);
+      case 'set_delivery_address':
+        return this.setDeliveryAddress(args, ctx);
+      case 'set_payment_method':
+        return this.setPaymentMethod(args, ctx);
       case 'calculate_cart':
         return this.calculateCart(args, ctx);
       case 'confirm_order':
         return this.confirmOrder(args, ctx);
+      case 'submit_order_for_approval':
+        return this.submitOrderForApproval(args, ctx);
       case 'get_order_status':
         return this.getOrderStatus(args, ctx);
       default:
@@ -595,6 +667,39 @@ export class WhatsAppCommerceToolsService {
     return { ok: true, cart: compactCart(cart) };
   }
 
+  private async updateCartQty(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<Record<string, unknown>> {
+    const rawItemId = typeof args.itemId === 'string' ? args.itemId.trim() : '';
+    if (UUID_RE.test(rawItemId)) {
+      return this.updateCart(args, ctx);
+    }
+    const quantity = typeof args.quantity === 'number' ? Math.trunc(args.quantity) : 0;
+    if (quantity <= 0) return { ok: false, errorCode: 'INVALID_QUANTITY', message: 'Quantity must be at least 1' };
+
+    const rawProductId = typeof args.productId === 'string' ? args.productId.trim() : '';
+    const rawSku = typeof args.sku === 'string' ? args.sku.trim() : '';
+    const cart = await this.cart.get(ctx.customerId, ctx.lang);
+    const items = (cart.items ?? []) as Array<Record<string, unknown>>;
+    let match = items.find(
+      (it) =>
+        (rawProductId && String(it.productId ?? '') === rawProductId) ||
+        (rawSku && String((it.sku ?? (it.product as Record<string, unknown> | undefined)?.sku ?? '')).toLowerCase() === rawSku.toLowerCase()),
+    );
+    if (!match && rawSku) {
+      const prod = await this.prisma.product.findFirst({
+        where: { sku: { equals: rawSku, mode: 'insensitive' }, ...VISIBLE },
+        select: { id: true },
+      });
+      if (prod) {
+        match = items.find((it) => String(it.productId ?? '') === prod.id);
+      }
+    }
+    const resolvedItemId = typeof match?.id === 'string' ? match.id : '';
+    if (!UUID_RE.test(resolvedItemId)) {
+      return { ok: false, errorCode: 'CART_ITEM_NOT_FOUND', message: 'Cart item not found' };
+    }
+    return this.updateCart({ itemId: resolvedItemId, quantity }, ctx);
+  }
+
   private async removeFromCart(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<Record<string, unknown>> {
     if (args.clearAll === true) {
       await this.cart.clear(ctx.customerId);
@@ -818,9 +923,11 @@ export class WhatsAppCommerceToolsService {
     }));
     const nextOrderState = readyToConfirm
       ? ('AWAITING_CONFIRMATION' as const)
-      : merged.orderState === 'AWAITING_ADDRESS'
-        ? ('AWAITING_ADDRESS' as const)
-        : ('CART_BUILDING' as const);
+      : merged.orderState === 'AWAITING_PAYMENT_METHOD' || (Boolean(resolvedDelivery) && missingFields.includes('paymentMethod'))
+        ? ('AWAITING_PAYMENT_METHOD' as const)
+        : merged.orderState === 'AWAITING_ADDRESS'
+          ? ('AWAITING_ADDRESS' as const)
+          : ('CART_BUILDING' as const);
 
     ctx.draftCheckout = {
       ...merged,
@@ -935,11 +1042,16 @@ export class WhatsAppCommerceToolsService {
       { idempotencyKey: previousIdempotencyKey },
     );
 
+    const approvalSubmission = args.approvalSubmission === true;
+    const nextStage = approvalSubmission ? 'SUBMITTED_FOR_APPROVAL' : 'IDLE';
     ctx.createdOrderId = created.id;
-    ctx.draftCheckout = { orderState: 'CONFIRMED', draftOrderId: created.id };
+    ctx.draftCheckout = {
+      orderState: approvalSubmission ? 'SUBMITTED_FOR_APPROVAL' : 'CONFIRMED',
+      draftOrderId: created.id,
+    };
     await this.waCustomers.updateConversationDraft(ctx.conversationId, null, {
       status: WhatsAppConversationStatus.COMPLETED,
-      stage: 'IDLE',
+      stage: nextStage,
       lastOrderId: created.id,
     });
 
@@ -953,6 +1065,7 @@ export class WhatsAppCommerceToolsService {
             orderNumber: created.orderNumber,
             customerId: ctx.customerId,
             conversationId: ctx.conversationId,
+            approvalStatus: approvalSubmission ? 'PENDING_APPROVAL' : created.status,
             totalAmount: String(created.totalAmount),
             currency: created.currency,
           } as Prisma.InputJsonValue,
@@ -965,10 +1078,122 @@ export class WhatsAppCommerceToolsService {
       orderId: created.id,
       orderNumber: created.orderNumber,
       status: created.status,
+      approvalStatus: approvalSubmission ? 'PENDING_APPROVAL' : created.status,
       paymentStatus: created.paymentStatus,
       totalAmount: String(created.totalAmount),
       currency: created.currency,
     };
+  }
+
+  private async getCartSummary(ctx: ToolExecutionContext): Promise<Record<string, unknown>> {
+    const cart = await this.cart.get(ctx.customerId, ctx.lang);
+    return {
+      ok: true,
+      orderState: ctx.draftCheckout.orderState ?? 'IDLE',
+      cart: compactCart(cart),
+    };
+  }
+
+  private async setDeliveryAddress(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<Record<string, unknown>> {
+    const addressText = typeof args.addressText === 'string' ? args.addressText.trim() : '';
+    if (!addressText) {
+      return { ok: false, errorCode: 'INVALID_ADDRESS', message: 'Delivery address text is required.' };
+    }
+    const lat = typeof args.latitude === 'number' && Number.isFinite(args.latitude) ? args.latitude : undefined;
+    const lng = typeof args.longitude === 'number' && Number.isFinite(args.longitude) ? args.longitude : undefined;
+    const locName = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : undefined;
+
+    const deliveryDetails: Record<string, unknown> = {
+      fullAddressText: addressText,
+      areaOrDistrict: locName || addressText.slice(0, 80),
+      ...(lat !== undefined && lng !== undefined ? { latitude: lat, longitude: lng } : {}),
+    };
+
+    ctx.draftCheckout = {
+      ...ctx.draftCheckout,
+      orderState: 'AWAITING_PAYMENT_METHOD',
+      deliveryMethod: DeliveryMethod.CUSTOM_LOCATION,
+      deliveryAddressText: addressText,
+      ...(lat !== undefined && lng !== undefined
+        ? { deliveryLocation: { latitude: lat, longitude: lng, ...(locName ? { name: locName } : {}), address: addressText } }
+        : {}),
+      deliveryDetails,
+      confirmationHash: undefined,
+      confirmationIdempotencyKey: undefined,
+      quotedTotalYER: undefined,
+    };
+
+    await this.waCustomers.updateConversationDraft(ctx.conversationId, ctx.draftCheckout, {
+      status: WhatsAppConversationStatus.ACTIVE,
+      stage: 'AWAITING_PAYMENT_METHOD',
+    });
+
+    return {
+      ok: true,
+      orderState: 'AWAITING_PAYMENT_METHOD',
+      hasAddress: true,
+    };
+  }
+
+  private async setPaymentMethod(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<Record<string, unknown>> {
+    const rawCode = typeof args.paymentMethod === 'string' ? args.paymentMethod.trim().toUpperCase() : '';
+    const explicitId = typeof args.paymentMethodId === 'string' && UUID_RE.test(args.paymentMethodId.trim())
+      ? args.paymentMethodId.trim()
+      : undefined;
+
+    let normalizedCode: 'COD' | 'KURAIMI' | 'BANK_TRANSFER' = 'COD';
+    let legacyPaymentMethod: PaymentMethod = PaymentMethod.CASH_ON_DELIVERY;
+    if (rawCode === 'KURAIMI') {
+      normalizedCode = 'KURAIMI';
+      legacyPaymentMethod = PaymentMethod.BANK_TRANSFER;
+    } else if (rawCode === 'BANK_TRANSFER') {
+      normalizedCode = 'BANK_TRANSFER';
+      legacyPaymentMethod = PaymentMethod.BANK_TRANSFER;
+    }
+
+    let resolvedPaymentMethodId = explicitId;
+    if (!resolvedPaymentMethodId) {
+      const options = await this.paymentMethods.listCustomerMethods({}, ctx.lang).catch(() => []);
+      const match = options.find((opt) => {
+        const code = String((opt as Record<string, unknown>).code ?? '').toUpperCase();
+        const nameEn = String((opt as Record<string, unknown>).nameEn ?? '').toUpperCase();
+        if (normalizedCode === 'COD') return code.includes('COD') || code.includes('CASH') || nameEn.includes('CASH');
+        if (normalizedCode === 'KURAIMI') return code.includes('KURAIMI') || nameEn.includes('KURAIMI');
+        return code.includes('BANK') || nameEn.includes('BANK');
+      });
+      if (match && typeof (match as Record<string, unknown>).id === 'string') {
+        resolvedPaymentMethodId = (match as Record<string, unknown>).id as string;
+      }
+    }
+
+    ctx.draftCheckout = {
+      ...ctx.draftCheckout,
+      paymentMethodCode: normalizedCode,
+      paymentMethodId: resolvedPaymentMethodId,
+      legacyPaymentMethod: resolvedPaymentMethodId ? undefined : legacyPaymentMethod,
+      notes:
+        normalizedCode === 'KURAIMI' && !resolvedPaymentMethodId
+          ? [ctx.draftCheckout.notes, 'Payment: Kuraimi (كريمي)'].filter(Boolean).join(' | ')
+          : ctx.draftCheckout.notes,
+    };
+
+    const quoteRes = await this.calculateCart(
+      {
+        paymentMethodId: resolvedPaymentMethodId,
+        legacyPaymentMethod: resolvedPaymentMethodId ? undefined : legacyPaymentMethod,
+      },
+      ctx,
+    );
+
+    return {
+      ...quoteRes,
+      paymentMethodCode: normalizedCode,
+      orderState: ctx.draftCheckout.orderState,
+    };
+  }
+
+  private async submitOrderForApproval(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<Record<string, unknown>> {
+    return this.confirmOrder({ ...args, approvalSubmission: true }, ctx);
   }
 
   private async getOrderStatus(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<Record<string, unknown>> {

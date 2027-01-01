@@ -1,8 +1,10 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Prisma } from '@prisma/client';
 import { randomBytes, randomInt, randomUUID, scryptSync, timingSafeEqual } from 'crypto';
 import { CacheService } from '../../common/cache/cache.service';
 import type { AppConfig, WhatsAppConfig } from '../../config/configuration';
+import { PrismaService } from '../../database/prisma.service';
 import { WhatsAppClient } from '../whatsapp/whatsapp.client';
 import { normalizeStorefrontPhone } from './storefront-phone';
 
@@ -21,6 +23,8 @@ export interface StoredOtpChallenge {
   createdAtMs: number;
 }
 
+export type OtpFallbackMode = 'disabled' | 'session_reply' | 'dev_console';
+
 export interface IssueOtpResult {
   issued: boolean;
   sent: boolean;
@@ -29,7 +33,10 @@ export interface IssueOtpResult {
     | 'COOLDOWN_ACTIVE'
     | 'RATE_LIMITED'
     | 'INVALID_PHONE'
-    | 'DELIVERY_FAILED';
+    | 'DELIVERY_FAILED'
+    | 'OTP_FALLBACK_PENDING';
+  fallbackMode?: OtpFallbackMode;
+  challengeRef?: string;
   retryAfterSeconds?: number;
 }
 
@@ -45,6 +52,7 @@ const DEFAULT_MAX_ATTEMPTS = 5;
 const DEFAULT_RESEND_COOLDOWN_SECONDS = 60;
 const RATE_LIMIT_WINDOW_SECONDS = 15 * 60;
 const MAX_ISSUES_PER_WINDOW = 5;
+const CUSTOMER_SERVICE_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 const otpSessionKey = (ownerKey: string, conversationId: string) =>
   `storefront:otp:session:${ownerKey}:${conversationId}`;
@@ -60,6 +68,7 @@ export class WhatsAppOtpService {
     private readonly cache: CacheService,
     private readonly config: ConfigService,
     @Optional() private readonly whatsAppClient?: WhatsAppClient,
+    @Optional() private readonly prisma?: PrismaService,
   ) {}
 
   private get settings(): Partial<WhatsAppConfig> {
@@ -89,8 +98,117 @@ export class WhatsAppOtpService {
     return (this.settings.otpTemplateLanguage ?? 'ar').trim() || 'ar';
   }
 
+  get fallbackMode(): OtpFallbackMode {
+    const raw = (this.settings.otpFallbackMode ?? 'disabled').toLowerCase();
+    const isProd = (process.env.NODE_ENV ?? '').toLowerCase() === 'production';
+    if (raw === 'session_reply') return 'session_reply';
+    if (raw === 'dev_console' && !isProd) return 'dev_console';
+    return 'disabled';
+  }
+
   canDeliverTemplateOtp(): boolean {
     return Boolean(this.whatsAppClient?.canSend && this.templateName);
+  }
+
+  private displayNameCircuitKey(): string {
+    return `wa:circuit:131037:${this.settings.phoneNumberId || 'default'}`;
+  }
+
+  private async isDisplayNameBlocked(): Promise<boolean> {
+    try {
+      const hit = await this.cache.get<{ blocked?: boolean }>(this.displayNameCircuitKey());
+      return Boolean(hit?.blocked);
+    } catch {
+      return false;
+    }
+  }
+
+  private async tripDisplayNameCircuitBreaker(): Promise<void> {
+    try {
+      await this.cache.set(
+        this.displayNameCircuitKey(),
+        {
+          blocked: true,
+          errorCode: '131037',
+          reason: 'meta_131037_display_name_unapproved',
+          phoneNumberId: this.settings.phoneNumberId || null,
+          trippedAt: new Date().toISOString(),
+        },
+        900,
+      );
+    } catch {
+      /* non-fatal */
+    }
+  }
+
+  private isFallbackEligibleMetaError(errorCode?: string, errorMessage?: string): boolean {
+    const code = (errorCode ?? '').trim();
+    const msg = (errorMessage ?? '').toLowerCase();
+    return (
+      code === '131037' ||
+      code === '10' ||
+      code === '2388185' ||
+      code === '132001' ||
+      msg.includes('131037') ||
+      msg.includes('2388185') ||
+      msg.includes('template name does not exist')
+    );
+  }
+
+  private async hasActive24hWindow(normalizedPhone: string): Promise<boolean> {
+    const waDigits = normalizedPhone.replace(/^\+/, '');
+    if (!waDigits || typeof this.prisma?.whatsAppMessage?.findFirst !== 'function') {
+      return false;
+    }
+    const cutoff = new Date(Date.now() - CUSTOMER_SERVICE_WINDOW_MS);
+    try {
+      const recent = await this.prisma.whatsAppMessage.findFirst({
+        where: {
+          direction: 'INBOUND',
+          createdAt: { gte: cutoff },
+          conversation: {
+            waCustomer: {
+              waId: { in: [waDigits, `+${waDigits}`] },
+            },
+          },
+        },
+        select: { id: true },
+        orderBy: { createdAt: 'desc' },
+      });
+      return Boolean(recent);
+    } catch {
+      return false;
+    }
+  }
+
+  private async recordFallbackPendingAudit(params: {
+    challengeId: string;
+    reason: string;
+    fallbackMode: OtpFallbackMode;
+    conversationId: string;
+  }): Promise<void> {
+    const details = {
+      event: 'OTP_FALLBACK_PENDING',
+      reason: params.reason,
+      fallbackMode: params.fallbackMode,
+      phoneNumberId: this.settings.phoneNumberId || null,
+      conversationId: params.conversationId,
+    };
+    this.logger.warn(JSON.stringify(details));
+    try {
+      if (typeof this.prisma?.auditLog?.create === 'function') {
+        await this.prisma.auditLog.create({
+          data: {
+            action: 'CREATE',
+            entityType: 'WhatsAppOtpFallback',
+            entityId: params.challengeId,
+            newValues: details as Prisma.InputJsonValue,
+          },
+        });
+      }
+    } catch {
+      /* non-fatal audit write */
+    }
   }
 
   generateOtpCode(): string {
@@ -135,7 +253,9 @@ export class WhatsAppOtpService {
       };
     }
 
-    if (!this.canDeliverTemplateOtp()) {
+    const fallbackMode = this.fallbackMode;
+    const canTemplate = this.canDeliverTemplateOtp();
+    if (!canTemplate && fallbackMode === 'disabled') {
       return { issued: false, sent: false, reason: 'WHATSAPP_OTP_NOT_CONFIGURED' };
     }
 
@@ -175,36 +295,102 @@ export class WhatsAppOtpService {
       createdAtMs: now,
     };
 
+    const sessionKey = otpSessionKey(params.ownerKey, params.conversationId);
     // Overwrite any previous OTP challenge for this verification session (invalidates prior codes).
-    await this.cache.set(otpSessionKey(params.ownerKey, params.conversationId), challenge, ttl);
+    await this.cache.set(sessionKey, challenge, ttl);
 
-    const sendRes = await this.whatsAppClient!.sendTemplate(
-      normalizedPhone,
-      this.templateName,
-      this.templateLanguage,
-      [
-        {
-          type: 'body',
-          parameters: [{ type: 'text', text: otpCode }],
-        },
-        {
-          type: 'button',
-          sub_type: 'url',
-          index: '0',
-          parameters: [{ type: 'text', text: otpCode }],
-        },
-      ],
-    );
+    let templateBlockedOrFailed = !canTemplate;
+    let lastErrorCode: string | undefined;
+    let lastErrorMessage: string | undefined;
 
-    if (sendRes.status !== 'SENT') {
-      await this.cache.del(otpSessionKey(params.ownerKey, params.conversationId));
-      this.logger.warn(`WhatsApp OTP template delivery failed: code=${sendRes.errorCode ?? 'UNKNOWN'}`);
-      return { issued: false, sent: false, reason: 'DELIVERY_FAILED' };
+    if (canTemplate) {
+      const sendRes = await this.whatsAppClient!.sendTemplate(
+        normalizedPhone,
+        this.templateName,
+        this.templateLanguage,
+        [
+          {
+            type: 'body',
+            parameters: [{ type: 'text', text: otpCode }],
+          },
+          {
+            type: 'button',
+            sub_type: 'url',
+            index: '0',
+            parameters: [{ type: 'text', text: otpCode }],
+          },
+        ],
+      );
+
+      if (sendRes.status === 'SENT') {
+        await this.cache.set(cooldownKey, now + this.resendCooldownSeconds * 1000, this.resendCooldownSeconds);
+        return { issued: true, sent: true };
+      }
+
+      lastErrorCode = sendRes.errorCode;
+      lastErrorMessage = sendRes.errorMessage;
+      if (sendRes.errorCode === '131037') {
+        await this.tripDisplayNameCircuitBreaker();
+      }
+
+      if (fallbackMode === 'disabled' || !this.isFallbackEligibleMetaError(lastErrorCode, lastErrorMessage)) {
+        await this.cache.del(sessionKey);
+        this.logger.warn(`WhatsApp OTP template delivery failed: code=${lastErrorCode ?? 'UNKNOWN'}`);
+        return { issued: false, sent: false, reason: 'DELIVERY_FAILED' };
+      }
+      templateBlockedOrFailed = true;
     }
 
-    await this.cache.set(cooldownKey, now + this.resendCooldownSeconds * 1000, this.resendCooldownSeconds);
+    if (templateBlockedOrFailed && fallbackMode === 'session_reply') {
+      const circuitOpen = await this.isDisplayNameBlocked();
+      const windowActive = !circuitOpen && (await this.hasActive24hWindow(normalizedPhone));
 
-    return { issued: true, sent: true };
+      if (!circuitOpen && windowActive && this.whatsAppClient?.canSend) {
+        const textMsg =
+          this.templateLanguage.startsWith('en')
+            ? `Your Tawreed Plus verification code is: ${otpCode}\nValid for ${Math.round(ttl / 60)} minutes.`
+            : `رمز التحقق الخاص بك في توريد بلس هو: ${otpCode}\nصالح لمدة ${Math.round(ttl / 60)} دقائق.`;
+        const textRes = await this.whatsAppClient.sendText(normalizedPhone, textMsg);
+        if (textRes.status === 'SENT') {
+          await this.cache.set(cooldownKey, now + this.resendCooldownSeconds * 1000, this.resendCooldownSeconds);
+          return { issued: true, sent: true, fallbackMode: 'session_reply' };
+        }
+        if (textRes.errorCode === '131037') {
+          await this.tripDisplayNameCircuitBreaker();
+        }
+        lastErrorCode = textRes.errorCode ?? lastErrorCode;
+      }
+
+      await this.cache.del(sessionKey);
+      await this.recordFallbackPendingAudit({
+        challengeId: challenge.challengeId,
+        reason: circuitOpen
+          ? 'circuit_131037_open'
+          : !windowActive
+            ? 'no_active_24h_window'
+            : `session_reply_failed_${lastErrorCode ?? 'unknown'}`,
+        fallbackMode: 'session_reply',
+        conversationId: params.conversationId,
+      });
+      return { issued: false, sent: false, reason: 'OTP_FALLBACK_PENDING', fallbackMode: 'session_reply' };
+    }
+
+    if (templateBlockedOrFailed && fallbackMode === 'dev_console') {
+      const challengeRef = challenge.challengeId.slice(0, 8);
+      this.logger.log(
+        JSON.stringify({
+          event: 'whatsapp.otp.dev_console_issued',
+          challengeRef,
+          conversationId: params.conversationId,
+          ttlSeconds: ttl,
+        }),
+      );
+      await this.cache.set(cooldownKey, now + this.resendCooldownSeconds * 1000, this.resendCooldownSeconds);
+      return { issued: true, sent: false, fallbackMode: 'dev_console', challengeRef };
+    }
+
+    await this.cache.del(sessionKey);
+    return { issued: false, sent: false, reason: 'DELIVERY_FAILED' };
   }
 
   async verifyOtp(params: {

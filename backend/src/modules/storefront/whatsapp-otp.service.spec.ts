@@ -257,4 +257,179 @@ describe('WhatsAppOtpService', () => {
     expect(res).toEqual({ issued: false, sent: false, reason: 'WHATSAPP_OTP_NOT_CONFIGURED' });
     expect(sendTemplateMock).not.toHaveBeenCalled();
   });
+
+  it('disabled mode (default): does not send fallback text when template fails with 10 / 2388185 or #131037', async () => {
+    const sendTextMock = jest.fn();
+    sendTemplateMock.mockResolvedValueOnce({
+      externalMessageId: null,
+      status: 'FAILED',
+      errorCode: '10',
+      errorMessage: 'This WhatsApp Business account does not have permission to create message template (2388185)',
+    });
+    const svc = new WhatsAppOtpService(
+      cacheMock,
+      {
+        get: jest.fn(() => ({
+          phoneNumberId: '1487778661096002',
+          otpTemplateName: 'tawreed_otp_auth',
+          otpTemplateLanguage: 'ar',
+          otpFallbackMode: 'disabled',
+        })),
+      } as unknown as ConfigService,
+      { canSend: true, sendTemplate: sendTemplateMock, sendText: sendTextMock } as unknown as WhatsAppClient,
+    );
+
+    const res = await svc.issueAndSendOtp({
+      ownerKey: 'guest:s1',
+      conversationId: 'conv-1',
+      customerId: 'cust-1',
+      phone: '+967771234567',
+    });
+
+    expect(res).toEqual({ issued: false, sent: false, reason: 'DELIVERY_FAILED' });
+    expect(sendTextMock).not.toHaveBeenCalled();
+    expect(cacheMap.has('storefront:otp:session:guest:s1:conv-1')).toBe(false);
+  });
+
+  it('session_reply mode: sends plain text OTP when circuit is closed and 24h window is active', async () => {
+    const sendTextMock = jest.fn(async (_to: string, _body: string) => ({
+      externalMessageId: 'wamid.txt-1',
+      status: 'SENT' as const,
+    }));
+    sendTemplateMock.mockResolvedValueOnce({
+      externalMessageId: null,
+      status: 'FAILED',
+      errorCode: '10',
+      errorMessage: '2388185',
+    });
+    const prismaMock = {
+      whatsAppMessage: { findFirst: jest.fn(async () => ({ id: 'in-1' })) },
+      auditLog: { create: jest.fn(async () => ({})) },
+    };
+    const svc = new WhatsAppOtpService(
+      cacheMock,
+      {
+        get: jest.fn(() => ({
+          phoneNumberId: '1487778661096002',
+          otpTemplateName: 'tawreed_otp_auth',
+          otpTemplateLanguage: 'ar',
+          otpFallbackMode: 'session_reply',
+        })),
+      } as unknown as ConfigService,
+      { canSend: true, sendTemplate: sendTemplateMock, sendText: sendTextMock } as unknown as WhatsAppClient,
+      prismaMock as never,
+    );
+
+    const res = await svc.issueAndSendOtp({
+      ownerKey: 'guest:s1',
+      conversationId: 'conv-1',
+      customerId: 'cust-1',
+      phone: '+967771234567',
+    });
+
+    expect(res).toEqual({ issued: true, sent: true, fallbackMode: 'session_reply' });
+    expect(sendTextMock).toHaveBeenCalledTimes(1);
+    const sentBody = sendTextMock.mock.calls[0][1] as string;
+    const otpMatch = sentBody.match(/\d{6}/);
+    expect(otpMatch).not.toBeNull();
+
+    const verified = await svc.verifyOtp({
+      ownerKey: 'guest:s1',
+      conversationId: 'conv-1',
+      normalizedPhone: '+967771234567',
+      otpCode: otpMatch![0],
+    });
+    expect(verified).toEqual({ ok: true, customerId: 'cust-1', normalizedPhone: '+967771234567' });
+  });
+
+  it('session_reply mode: respects #131037 circuit breaker and records OTP_FALLBACK_PENDING audit without retrying', async () => {
+    const sendTextMock = jest.fn();
+    cacheMap.set('wa:circuit:131037:1487778661096002', { blocked: true });
+    sendTemplateMock.mockResolvedValueOnce({
+      externalMessageId: null,
+      status: 'FAILED',
+      errorCode: '131037',
+      errorMessage: 'Display name unapproved',
+    });
+    const auditCreateMock = jest.fn(async () => ({}));
+    const prismaMock = {
+      whatsAppMessage: { findFirst: jest.fn(async () => ({ id: 'in-1' })) },
+      auditLog: { create: auditCreateMock },
+    };
+    const svc = new WhatsAppOtpService(
+      cacheMock,
+      {
+        get: jest.fn(() => ({
+          phoneNumberId: '1487778661096002',
+          otpTemplateName: 'tawreed_otp_auth',
+          otpTemplateLanguage: 'ar',
+          otpFallbackMode: 'session_reply',
+        })),
+      } as unknown as ConfigService,
+      { canSend: true, sendTemplate: sendTemplateMock, sendText: sendTextMock } as unknown as WhatsAppClient,
+      prismaMock as never,
+    );
+
+    const res = await svc.issueAndSendOtp({
+      ownerKey: 'guest:s1',
+      conversationId: 'conv-1',
+      customerId: 'cust-1',
+      phone: '+967771234567',
+    });
+
+    expect(res).toEqual({
+      issued: false,
+      sent: false,
+      reason: 'OTP_FALLBACK_PENDING',
+      fallbackMode: 'session_reply',
+    });
+    expect(sendTextMock).not.toHaveBeenCalled();
+    expect(auditCreateMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          entityType: 'WhatsAppOtpFallback',
+          newValues: expect.objectContaining({ event: 'OTP_FALLBACK_PENDING', reason: 'circuit_131037_open' }),
+        }),
+      }),
+    );
+  });
+
+  it('dev_console mode: issues hashed challenge with masked challengeRef in non-production and is blocked in production', async () => {
+    const prevEnv = process.env.NODE_ENV;
+    try {
+      process.env.NODE_ENV = 'test';
+      const devSvc = new WhatsAppOtpService(
+        cacheMock,
+        {
+          get: jest.fn(() => ({
+            phoneNumberId: '1487778661096002',
+            otpTemplateName: '',
+            otpFallbackMode: 'dev_console',
+          })),
+        } as unknown as ConfigService,
+        { canSend: false, sendTemplate: sendTemplateMock } as unknown as WhatsAppClient,
+      );
+      const devRes = await devSvc.issueAndSendOtp({
+        ownerKey: 'guest:s2',
+        conversationId: 'conv-2',
+        customerId: 'cust-2',
+        phone: '+967771234567',
+      });
+      expect(devRes.issued).toBe(true);
+      expect(devRes.sent).toBe(false);
+      expect(devRes.fallbackMode).toBe('dev_console');
+      expect(devRes.challengeRef).toMatch(/^[0-9a-f-]{8}$/i);
+
+      process.env.NODE_ENV = 'production';
+      const prodRes = await devSvc.issueAndSendOtp({
+        ownerKey: 'guest:s3',
+        conversationId: 'conv-3',
+        customerId: 'cust-3',
+        phone: '+967771234567',
+      });
+      expect(prodRes).toEqual({ issued: false, sent: false, reason: 'WHATSAPP_OTP_NOT_CONFIGURED' });
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+    }
+  });
 });

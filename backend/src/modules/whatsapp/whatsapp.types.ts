@@ -103,9 +103,13 @@ export type WhatsAppOrderState =
   | 'IDLE'
   | 'CART_BUILDING'
   | 'AWAITING_ADDRESS'
+  | 'AWAITING_PAYMENT_METHOD'
   | 'AWAITING_CONFIRMATION'
+  | 'SUBMITTED_FOR_APPROVAL'
   | 'CONFIRMED'
   | 'CANCELLED';
+
+export type WhatsAppPaymentMethodCode = 'COD' | 'KURAIMI' | 'BANK_TRANSFER';
 
 export interface WhatsAppCartSnapshotItem {
   productId: string;
@@ -124,6 +128,7 @@ export interface WhatsAppDraftCheckout {
   deliveryLocation?: WhatsAppLocationData;
   deliveryDetails?: Record<string, unknown>;
   paymentMethodId?: string;
+  paymentMethodCode?: WhatsAppPaymentMethodCode;
   legacyPaymentMethod?: PaymentMethod;
   couponCode?: string;
   notes?: string;
