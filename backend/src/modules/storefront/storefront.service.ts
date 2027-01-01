@@ -393,7 +393,7 @@ export class StorefrontService {
         role: 'assistant',
         text: returningAction.replyText,
         language: lang,
-        ...(returningAction.choices?.length === 2 ? { choices: returningAction.choices } : {}),
+        ...(returningAction.choices?.length ? { choices: returningAction.choices } : {}),
         orderSummary: null,
         createdOrder: null,
         createdAt: new Date().toISOString(),
@@ -426,7 +426,7 @@ export class StorefrontService {
         role: 'assistant',
         text: onboardingOutcome.replyText,
         language: lang,
-        ...(choices?.length === 2 ? { choices } : {}),
+        ...(choices?.length ? { choices } : {}),
         orderSummary: null,
         createdOrder: null,
         createdAt: new Date().toISOString(),
@@ -625,7 +625,7 @@ export class StorefrontService {
 
     const isGoToCartIntent =
       !onboardingOutcome.shouldStartDiscovery &&
-      /^(?:الانتقال\s+(?:إلى|الى)\s+السلة(?:\s+والفاتورة)?|عرض\s+السلة|السلة\s+والفاتورة|go\s+to\s+cart(?:\s*(?:&|and)\s*invoice)?|view\s+cart)$/i.test(
+      /^(?:الانتقال\s+(?:إلى|الى)\s+السلة(?:\s+والفاتورة)?|عرض\s+السلة|السلة\s+والفاتورة|سلتي|عرض\s+سلتي|go\s+to\s+cart(?:\s*(?:&|and)\s*invoice)?|view\s+cart|my\s+cart)$/i.test(
         trimmedEffective,
       );
     const isAddAnotherIntent =
@@ -636,6 +636,106 @@ export class StorefrontService {
     const isContinueCheckoutWebIntent =
       !onboardingOutcome.shouldStartDiscovery &&
       /^(?:إكمال\s+الطلب|اكمال\s+الطلب|continue\s+checkout)$/i.test(trimmedEffective);
+    const isCheckOrdersWebIntent =
+      !onboardingOutcome.shouldStartDiscovery &&
+      /^(?:طلباتي|حالة\s+طلباتي|التأكد\s+من\s+طلبي|my\s+orders|order\s+status|check\s+my\s+order)$/i.test(trimmedEffective);
+    const isBrowseOffersWebIntent =
+      !onboardingOutcome.shouldStartDiscovery &&
+      /^(?:إضافة\s+طلب\s+جديد|اضافة\s+طلب\s+جديد|تصفح\s+العروض|العروض|browse\s+offers|new\s+order)$/i.test(
+        trimmedEffective,
+      );
+
+    if (isCheckOrdersWebIntent) {
+      let ordersList: Array<{ orderNumber: string; status: string; totalAmount: unknown; currency: string }> = [];
+      if (effectiveCustomerId && this.prisma) {
+        ordersList = await this.prisma.order.findMany({
+          where: { customerId: effectiveCustomerId },
+          orderBy: { placedAt: 'desc' },
+          take: 5,
+          select: { orderNumber: true, status: true, totalAmount: true, currency: true },
+        });
+      }
+      const ordersText = ordersList.length
+        ? lang === 'ar'
+          ? `طلباتك الأخيرة:\n${ordersList.map((o, i) => `${i + 1}. ${o.orderNumber} — ${o.status} (${String(o.totalAmount)} ${o.currency})`).join('\n')}`
+          : `Your recent orders:\n${ordersList.map((o, i) => `${i + 1}. ${o.orderNumber} — ${o.status} (${String(o.totalAmount)} ${o.currency})`).join('\n')}`
+        : lang === 'ar'
+          ? 'لا توجد طلبات مسجلة لديك حالياً. يمكنك تصفح العروض وإضافة منتجات لبدء طلب جديد!'
+          : 'You have no orders recorded yet. Browse our offers to start a new order!';
+      const orderChoices: StorefrontChoice[] =
+        lang === 'ar'
+          ? [
+              { label: 'إضافة طلب جديد', value: 'إضافة طلب جديد' },
+              { label: 'سلتي', value: 'سلتي' },
+            ]
+          : [
+              { label: 'New Order', value: 'New Order' },
+              { label: 'My Cart', value: 'My Cart' },
+            ];
+      const assistantTurn: StorefrontTurn = {
+        id: randomUUID(),
+        role: 'assistant',
+        text: ordersText,
+        language: lang,
+        choices: orderChoices,
+        orderSummary: ctx.latestOrderSummary ?? null,
+        createdOrder: null,
+        createdAt: new Date().toISOString(),
+      };
+      conv.turns.push(userTurn, assistantTurn);
+      await this.saveConversation(conv);
+      return {
+        conversationId: conv.id,
+        guestSessionId,
+        language: lang,
+        usedFallback: false,
+        pricesUnlocked,
+        onboarding: conv.onboarding,
+        turn: assistantTurn,
+        recentProducts: conv.recentProducts,
+        orderSummary: ctx.latestOrderSummary ?? null,
+        createdOrder: null,
+      };
+    }
+
+    if (isBrowseOffersWebIntent) {
+      const searchRes = await this.tools.searchProducts({ query: '', limit: 4 }, ctx);
+      const offerCards = Array.isArray(searchRes.products) ? (searchRes.products as StorefrontProductCard[]) : [];
+      const offerText = offerCards.length
+        ? lang === 'ar'
+          ? 'إليك أبرز المنتجات والعروض المتوفرة حالياً! اختر أي منتج لإضافته إلى السلة:'
+          : 'Here are our current available products and offers! Tap any product to add it to your cart:'
+        : lang === 'ar'
+          ? 'اكتب اسم المنتج الذي تبحث عنه وسأعرضه لك فوراً.'
+          : 'Type the product name you are looking for and I will show it right away.';
+      for (const c of [...offerCards].reverse()) {
+        conv.recentProducts = [c, ...conv.recentProducts.filter((p) => p.productId !== c.productId)].slice(0, 8);
+      }
+      const assistantTurn: StorefrontTurn = {
+        id: randomUUID(),
+        role: 'assistant',
+        text: offerText,
+        language: lang,
+        productCards: offerCards.length ? offerCards : undefined,
+        orderSummary: ctx.latestOrderSummary ?? null,
+        createdOrder: null,
+        createdAt: new Date().toISOString(),
+      };
+      conv.turns.push(userTurn, assistantTurn);
+      await this.saveConversation(conv);
+      return {
+        conversationId: conv.id,
+        guestSessionId,
+        language: lang,
+        usedFallback: false,
+        pricesUnlocked,
+        onboarding: conv.onboarding,
+        turn: assistantTurn,
+        recentProducts: conv.recentProducts,
+        orderSummary: ctx.latestOrderSummary ?? null,
+        createdOrder: null,
+      };
+    }
 
     if (isGoToCartIntent || isAddAnotherIntent || isContinueCheckoutWebIntent) {
       if ((isGoToCartIntent || isContinueCheckoutWebIntent) && effectiveCustomerId && pricesUnlocked) {
@@ -652,8 +752,8 @@ export class StorefrontService {
       const quickReplyText = isContinueCheckoutWebIntent
         ? hasItems
           ? lang === 'ar'
-            ? 'ممتاز! إليك ملخص سلتك للمراجعة. أرسل عنوان التوصيل وطريقة الدفع (الدفع عند الاستلام، الكريمي، أو تحويل بنكي) أو اضغط تأكيد الطلب أدناه.'
-            : 'Great! Here is your cart summary for review. Send your delivery address and payment method (COD, Kuraimi, or Bank Transfer) or tap Confirm Order below.'
+            ? 'ممتاز! إليك ملخص سلتك للمراجعة قبل إدخال العنوان. اختر أحد الخيارات التالية:'
+            : 'Great! Here is your cart summary for review before entering your address. Choose an option below:'
           : lang === 'ar'
             ? 'سلتك فارغة حالياً. اكتب اسم المنتج الذي تبحث عنه وسأعرضه لك فوراً.'
             : 'Your cart is currently empty. Type the product name you are looking for and I will show it right away.'
@@ -670,17 +770,29 @@ export class StorefrontService {
             : 'Sure! Type the product name or category you would like to add and I will show you available options.';
 
       const cartChoices: StorefrontChoice[] | undefined =
-        isGoToCartIntent && hasItems
+        isContinueCheckoutWebIntent && hasItems
           ? lang === 'ar'
             ? [
+                { label: 'تأكيد السلة', value: 'تأكيد السلة' },
+                { label: 'تعديل السلة', value: 'تعديل السلة' },
                 { label: 'إضافة منتج', value: 'إضافة منتج' },
-                { label: 'إكمال الطلب', value: 'إكمال الطلب' },
               ]
             : [
-                { label: 'Add product', value: 'Add product' },
-                { label: 'Continue checkout', value: 'Continue checkout' },
+                { label: 'Confirm Cart', value: 'Confirm Cart' },
+                { label: 'Edit Cart', value: 'Edit Cart' },
+                { label: 'Add Product', value: 'Add Product' },
               ]
-          : undefined;
+          : isGoToCartIntent && hasItems
+            ? lang === 'ar'
+              ? [
+                  { label: 'إضافة منتج', value: 'إضافة منتج' },
+                  { label: 'إكمال الطلب', value: 'إكمال الطلب' },
+                ]
+              : [
+                  { label: 'Add product', value: 'Add product' },
+                  { label: 'Continue checkout', value: 'Continue checkout' },
+                ]
+            : undefined;
 
       const assistantTurn: StorefrontTurn = {
         id: randomUUID(),
@@ -868,12 +980,24 @@ export class StorefrontService {
           replyText,
         ));
 
+    const postOrderChoices: StorefrontChoice[] | undefined = ctx.createdOrder
+      ? lang === 'ar'
+        ? [
+            { label: 'التأكد من طلبي', value: 'التأكد من طلبي' },
+            { label: 'إضافة طلب جديد', value: 'إضافة طلب جديد' },
+          ]
+        : [
+            { label: 'Check My Order', value: 'Check My Order' },
+            { label: 'New Order', value: 'New Order' },
+          ]
+      : undefined;
+
     const assistantTurn: StorefrontTurn = {
       id: randomUUID(),
       role: 'assistant',
       text: replyText,
       language: lang,
-      ...(postAddChoices ? { choices: postAddChoices } : {}),
+      ...(postOrderChoices ? { choices: postOrderChoices } : postAddChoices ? { choices: postAddChoices } : {}),
       productCards: cards.length ? cards : undefined,
       orderSummary: ctx.latestOrderSummary ?? null,
       createdOrder: ctx.createdOrder ?? null,
@@ -1346,6 +1470,18 @@ export class StorefrontService {
     return {
       replyText,
       pricesUnlocked,
+      choices:
+        lang === 'ar'
+          ? [
+              { label: 'طلباتي', value: 'طلباتي' },
+              { label: 'سلتي', value: 'سلتي' },
+              { label: 'حالة طلباتي', value: 'حالة طلباتي' },
+            ]
+          : [
+              { label: 'My Orders', value: 'My Orders' },
+              { label: 'My Cart', value: 'My Cart' },
+              { label: 'Order Status', value: 'Order Status' },
+            ],
     };
   }
 

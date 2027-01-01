@@ -303,6 +303,16 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
                 ? `تم تأكيد طلبك بنجاح! رقم الطلب: ${res.order!.orderNumber}`
                 : `Your order has been confirmed! Order number: ${res.order!.orderNumber}`,
             language: lang,
+            choices:
+              lang === "ar"
+                ? [
+                    { label: "التأكد من طلبي", value: "التأكد من طلبي" },
+                    { label: "إضافة طلب جديد", value: "إضافة طلب جديد" },
+                  ]
+                : [
+                    { label: "Check My Order", value: "Check My Order" },
+                    { label: "New Order", value: "New Order" },
+                  ],
             createdOrder: res.order as StorefrontCreatedOrder,
             createdAt: new Date().toISOString(),
           },

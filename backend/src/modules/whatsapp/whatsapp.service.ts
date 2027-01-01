@@ -585,6 +585,7 @@ export class WhatsAppService implements OnModuleInit {
         await this.sendAndLogButtons(conversation.id, ev.waId, cartConfirmMsg, [
           { id: 'confirm_cart', title: lang === 'ar' ? 'تأكيد السلة' : 'Confirm Cart' },
           { id: 'edit_cart', title: lang === 'ar' ? 'تعديل السلة' : 'Edit Cart' },
+          { id: 'add_more_items', title: lang === 'ar' ? 'إضافة منتج' : 'Add Product' },
         ]);
         await this.markEventProcessed(eventId);
         return {};
@@ -653,6 +654,60 @@ export class WhatsAppService implements OnModuleInit {
         return {};
       }
 
+      const isEditAddressTrigger =
+        ev.interactiveId === 'edit_address' ||
+        (currentOrderState === 'AWAITING_CONFIRMATION' &&
+          /^(تعديل العنوان|تغيير العنوان|edit address|change address)$/i.test(ev.textBody.trim()));
+
+      if (isEditAddressTrigger) {
+        const nextDraft: WhatsAppDraftCheckout = {
+          ...draft,
+          orderState: 'AWAITING_ADDRESS',
+          confirmationHash: undefined,
+          confirmationIdempotencyKey: undefined,
+        };
+        await this.waCustomers.updateConversationDraft(conversation.id, nextDraft, {
+          status: WhatsAppConversationStatus.ACTIVE,
+          stage: 'AWAITING_ADDRESS',
+        });
+        const addrPrompt =
+          lang === 'ar'
+            ? 'حسناً، يرجى إرسال عنوان التوصيل الجديد نصياً (المدينة، الحي، أقرب معلم) أو مشاركة موقعك عبر واتساب.'
+            : 'Sure, please send your updated delivery address (city, area, landmark) or share your WhatsApp location pin.';
+        await this.sendAndLogText(conversation.id, ev.waId, addrPrompt);
+        await this.markEventProcessed(eventId);
+        return {};
+      }
+
+      const isChangePaymentTrigger =
+        ev.interactiveId === 'change_payment' ||
+        (currentOrderState === 'AWAITING_CONFIRMATION' &&
+          /^(تغيير طريقة الدفع|تعديل طريقة الدفع|change payment|edit payment)$/i.test(ev.textBody.trim()));
+
+      if (isChangePaymentTrigger) {
+        const nextDraft: WhatsAppDraftCheckout = {
+          ...draft,
+          orderState: 'AWAITING_PAYMENT_METHOD',
+          confirmationHash: undefined,
+          confirmationIdempotencyKey: undefined,
+        };
+        await this.waCustomers.updateConversationDraft(conversation.id, nextDraft, {
+          status: WhatsAppConversationStatus.ACTIVE,
+          stage: 'AWAITING_PAYMENT_METHOD',
+        });
+        const payPrompt =
+          lang === 'ar'
+            ? 'اختر طريقة الدفع المناسبة:'
+            : 'Please choose your payment method:';
+        await this.sendAndLogButtons(conversation.id, ev.waId, payPrompt, [
+          { id: 'PAY_COD', title: lang === 'ar' ? 'الدفع عند الاستلام' : 'Cash on Delivery' },
+          { id: 'PAY_KURAIMI', title: lang === 'ar' ? 'الكريمي' : 'Kuraimi' },
+          { id: 'PAY_BANK_TRANSFER', title: lang === 'ar' ? 'تحويل بنكي' : 'Bank Transfer' },
+        ]);
+        await this.markEventProcessed(eventId);
+        return {};
+      }
+
       const isConfirmOrderTrigger =
         ev.interactiveId === 'confirm_order' ||
         (ev.interactiveId && ev.interactiveId.startsWith('CONFIRM_ORDER:')) ||
@@ -682,7 +737,10 @@ export class WhatsAppService implements OnModuleInit {
                 : useApprovalTool
                   ? `Your order has been submitted for approval!\nOrder Number: *${result.orderNumber}*\nStatus: Pending Approval\nTotal: ${result.totalAmount} ${result.currency}\n\nYour cart is now cleared. Send any product name to browse or add items to a new cart!`
                   : `Your order has been confirmed!\nOrder Number: *${result.orderNumber}*\nTotal: ${result.totalAmount} ${result.currency}\n\nYour cart is now cleared. Send any product name to browse or add items to a new cart!`;
-            await this.sendAndLogText(conversation.id, ev.waId, msg);
+            await this.sendAndLogButtons(conversation.id, ev.waId, msg, [
+              { id: 'check_my_order', title: lang === 'ar' ? 'التأكد من طلبي' : 'Check My Order' },
+              { id: 'browse_offers', title: lang === 'ar' ? 'إضافة طلب جديد' : 'New Order' },
+            ]);
             if (typeof result.orderId === 'string') {
               await this.deliverInvoiceSafely(result.orderId, ev.waId);
             }
@@ -690,6 +748,115 @@ export class WhatsAppService implements OnModuleInit {
             return { orderNumber: result.orderNumber };
           }
         }
+      }
+
+      const isCheckOrdersTrigger =
+        ev.interactiveId === 'check_my_order' ||
+        ev.interactiveId === 'my_orders' ||
+        ev.interactiveId === 'order_status' ||
+        /^(التأكد من طلبي|طلباتي|حالة طلباتي|حالة الطلب|check my order|my orders|order status)$/i.test(
+          ev.textBody.trim(),
+        );
+
+      if (isCheckOrdersTrigger) {
+        const recentOrders = await this.prisma.order.findMany({
+          where: { customerId: waCustomer.customerId },
+          orderBy: { placedAt: 'desc' },
+          take: 5,
+          select: { orderNumber: true, status: true, totalAmount: true, currency: true },
+        });
+        if (!recentOrders.length) {
+          const noOrdersMsg =
+            lang === 'ar'
+              ? 'لا توجد طلبات مسجلة لديك حالياً. يمكنك تصفح العروض وإضافة منتجات لبدء طلب جديد!'
+              : 'You have no orders recorded yet. Browse our offers to start a new order!';
+          await this.sendAndLogButtons(conversation.id, ev.waId, noOrdersMsg, [
+            { id: 'browse_offers', title: lang === 'ar' ? 'إضافة طلب جديد' : 'New Order' },
+          ]);
+        } else {
+          const lines = recentOrders.map(
+            (o, idx) => `${idx + 1}. *${o.orderNumber}* — ${o.status} (${String(o.totalAmount)} ${o.currency})`,
+          );
+          const statusMsg =
+            lang === 'ar'
+              ? `طلباتك الأخيرة:\n${lines.join('\n')}`
+              : `Your recent orders:\n${lines.join('\n')}`;
+          await this.sendAndLogButtons(conversation.id, ev.waId, statusMsg, [
+            { id: 'browse_offers', title: lang === 'ar' ? 'إضافة طلب جديد' : 'New Order' },
+            { id: 'view_cart', title: lang === 'ar' ? 'سلتي' : 'My Cart' },
+          ]);
+        }
+        await this.markEventProcessed(eventId);
+        return {};
+      }
+
+      if (ev.interactiveId === 'my_cart' || /^(سلتي|عرض سلتي|my cart)$/i.test(ev.textBody.trim())) {
+        const directCtx = buildDirectCtx(false);
+        const res = await this.tools.executeTool('calculate_cart', {}, directCtx);
+        const cartData = (res.cart ?? {}) as {
+          items?: Array<{ nameAr?: string; nameEn?: string; quantity?: number; unitPrice?: string; lineTotal?: string }>;
+          summary?: { total?: string; currency?: string };
+        };
+        const items = cartData.items ?? [];
+        if (!items.length) {
+          const emptyMsg = lang === 'ar' ? 'سلتك فارغة حالياً.' : 'Your cart is currently empty.';
+          await this.sendAndLogButtons(conversation.id, ev.waId, emptyMsg, [
+            { id: 'browse_offers', title: lang === 'ar' ? 'إضافة طلب جديد' : 'New Order' },
+          ]);
+        } else {
+          const lines = items.map((it, idx) => {
+            const name = lang === 'ar' ? it.nameAr || it.nameEn || 'منتج' : it.nameEn || it.nameAr || 'Item';
+            return `${idx + 1}. ${name} × ${it.quantity ?? 1} (${it.lineTotal ?? it.unitPrice ?? '0'} YER)`;
+          });
+          const total = cartData.summary?.total ?? '0.00';
+          const msg =
+            lang === 'ar'
+              ? `محتويات سلتك:\n${lines.join('\n')}\n\nالإجمالي: ${total} YER`
+              : `Your cart:\n${lines.join('\n')}\n\nTotal: ${total} YER`;
+          await this.sendAndLogButtons(conversation.id, ev.waId, msg, [
+            { id: 'add_more_items', title: lang === 'ar' ? 'إضافة منتج' : 'Add Product' },
+            { id: 'continue_checkout', title: lang === 'ar' ? 'إكمال الطلب' : 'Continue Checkout' },
+          ]);
+        }
+        await this.markEventProcessed(eventId);
+        return {};
+      }
+
+      if (
+        ev.interactiveId === 'browse_offers' ||
+        /^(إضافة طلب جديد|تصفح العروض|العروض|browse offers|new order)$/i.test(ev.textBody.trim())
+      ) {
+        await this.waCustomers.updateConversationDraft(
+          conversation.id,
+          { ...draft, orderState: 'CART_BUILDING' },
+          { status: WhatsAppConversationStatus.ACTIVE, stage: 'CART_BUILDING' },
+        );
+        const directCtx = buildDirectCtx(false);
+        const searchRes = await this.tools.executeTool('search_products', { query: '', limit: 3 }, directCtx);
+        const products = Array.isArray(searchRes.products) ? (searchRes.products as WhatsAppProductCard[]) : [];
+        if (products.length > 0) {
+          for (const card of products.slice(0, 3)) {
+            const cardRes = await this.sendAndLogProductCard(conversation.id, ev.waId, card, lang);
+            if (cardRes.errorCode === '131037') break;
+          }
+          const pickButtons = products.slice(0, 3).map((p) => ({
+            id: `add_to_cart:${p.slug || p.productId}`,
+            title: (lang === 'ar' ? p.nameAr || p.nameEn : p.nameEn || p.nameAr).slice(0, 20),
+          }));
+          const offerMsg =
+            lang === 'ar'
+              ? 'إليك أبرز العروض المتوفرة حالياً! اختر أي منتج لإضافته إلى السلة:'
+              : 'Here are our current offers! Tap any product to add it to your cart:';
+          await this.sendAndLogButtons(conversation.id, ev.waId, offerMsg, pickButtons);
+        } else {
+          const fallbackMsg =
+            lang === 'ar'
+              ? 'أرسل اسم المنتج الذي تبحث عنه وسأعرضه لك فوراً.'
+              : 'Send the product name you are looking for and I will show it right away.';
+          await this.sendAndLogText(conversation.id, ev.waId, fallbackMsg);
+        }
+        await this.markEventProcessed(eventId);
+        return {};
       }
 
       // Deterministic address collection when conversation is in AWAITING_ADDRESS.
@@ -799,8 +966,9 @@ export class WhatsAppService implements OnModuleInit {
               ? `ملخص طلبك:\n${itemLines.join('\n')}\n\nالعنوان: ${addressDisplay}\nطريقة الدفع: ${payLabel}\nالإجمالي النهائي: *${quote.totalAmount ?? '0.00'} ${quote.currency ?? 'YER'}*\n\nهل ترغب في تأكيد ورفع الطلب للاعتماد؟`
               : `Order Summary:\n${itemLines.join('\n')}\n\nAddress: ${addressDisplay}\nPayment: ${payLabel}\nFinal Total: *${quote.totalAmount ?? '0.00'} ${quote.currency ?? 'YER'}*\n\nWould you like to confirm and submit this order for approval?`;
           await this.sendAndLogButtons(conversation.id, ev.waId, summaryMsg, [
-            { id: 'confirm_order', title: lang === 'ar' ? 'تأكيد الطلب' : 'Confirm Order' },
-            { id: 'cancel_order', title: lang === 'ar' ? 'إلغاء الطلب' : 'Cancel Order' },
+            { id: 'confirm_order', title: lang === 'ar' ? 'أؤكد الطلب' : 'Confirm Order' },
+            { id: 'edit_address', title: lang === 'ar' ? 'تعديل العنوان' : 'Edit Address' },
+            { id: 'change_payment', title: lang === 'ar' ? 'تغيير طريقة الدفع' : 'Change Payment' },
           ]);
         } else {
           const retryMsg =

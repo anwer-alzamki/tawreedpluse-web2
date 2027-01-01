@@ -961,7 +961,8 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
         sentTexts.push(body);
         return { status: 'SENT', externalMessageId: 'wamid.out.txt' };
       }),
-      sendInteractiveButtons: jest.fn(async (_to: string, _body: string, buttons: Array<{ id: string; title: string }>) => {
+      sendInteractiveButtons: jest.fn(async (_to: string, body: string, buttons: Array<{ id: string; title: string }>) => {
+        sentTexts.push(body);
         sentButtons.push({ buttons });
         return { status: 'SENT', externalMessageId: 'wamid.out.btn' };
       }),
@@ -1062,6 +1063,7 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
     expect(sentButtons[2].buttons).toEqual([
       { id: 'confirm_cart', title: 'تأكيد السلة' },
       { id: 'edit_cart', title: 'تعديل السلة' },
+      { id: 'add_more_items', title: 'إضافة منتج' },
     ]);
 
     currentEvent = {
@@ -1110,8 +1112,9 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
     await (svc as any).processInboundEvent('ev-pay');
     expect(convState.stage).toBe('AWAITING_CONFIRMATION');
     expect(sentButtons[4].buttons).toEqual([
-      { id: 'confirm_order', title: 'تأكيد الطلب' },
-      { id: 'cancel_order', title: 'إلغاء الطلب' },
+      { id: 'confirm_order', title: 'أؤكد الطلب' },
+      { id: 'edit_address', title: 'تعديل العنوان' },
+      { id: 'change_payment', title: 'تغيير طريقة الدفع' },
     ]);
 
     currentEvent = {
@@ -1130,9 +1133,34 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
     expect(confirmRes).toEqual({ orderNumber: 'ORD-2027-0001' });
     expect(convState.stage).toBe('IDLE');
     expect(sentTexts.some((t) => t.includes('ORD-2027-0001'))).toBe(true);
+    expect(sentButtons[5].buttons).toEqual([
+      { id: 'check_my_order', title: 'التأكد من طلبي' },
+      { id: 'browse_offers', title: 'إضافة طلب جديد' },
+    ]);
     for (const msg of sentTexts) {
       expect(msg).not.toMatch(/https?:\/\/|\/login|تسجيل الدخول/i);
     }
+
+    // Post-order check_my_order button returns recent orders cleanly in-chat.
+    prismaMock.order = {
+      findMany: jest.fn(async () => [
+        { orderNumber: 'ORD-2027-0001', status: 'PENDING', totalAmount: '2500.00', currency: 'YER' },
+      ]),
+    };
+    currentEvent = {
+      kind: 'message',
+      dedupKey: 'msg:chkord',
+      externalMessageId: 'wamid.chkord',
+      waId: '967771918046',
+      messageType: 'INTERACTIVE',
+      rawMessageType: 'interactive',
+      supported: true,
+      textBody: 'التأكد من طلبي',
+      interactiveId: 'check_my_order',
+      raw: { id: 'wamid.chkord', from: '967771918046' },
+    };
+    await (svc as any).processInboundEvent('ev-chkord');
+    expect(sentTexts.some((t) => t.includes('طلباتك الأخيرة') && t.includes('ORD-2027-0001'))).toBe(true);
 
     // Webhook retry idempotency: already-processed event is skipped without duplicate submission.
     prismaMock.whatsAppWebhookEvent.updateMany.mockResolvedValueOnce({ count: 0 });
