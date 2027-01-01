@@ -6,6 +6,13 @@ export interface MetaWebhookContact {
   profile?: { name?: string };
 }
 
+export interface MetaWebhookLocation {
+  latitude?: number;
+  longitude?: number;
+  name?: string;
+  address?: string;
+}
+
 export interface MetaWebhookMessage {
   id: string;
   from: string;
@@ -13,6 +20,7 @@ export interface MetaWebhookMessage {
   type?: string;
   text?: { body?: string };
   image?: { id?: string; mime_type?: string; sha256?: string; caption?: string };
+  location?: MetaWebhookLocation;
   interactive?: {
     type?: string;
     button_reply?: { id?: string; title?: string };
@@ -48,6 +56,13 @@ export interface MetaWebhookPayload {
   }>;
 }
 
+export interface WhatsAppLocationData {
+  latitude: number;
+  longitude: number;
+  name?: string;
+  address?: string;
+}
+
 export interface NormalizedInboundEvent {
   kind: 'message';
   dedupKey: string;
@@ -55,12 +70,13 @@ export interface NormalizedInboundEvent {
   waId: string;
   profileName?: string;
   phoneNumberId?: string;
-  messageType: 'TEXT' | 'IMAGE' | 'INTERACTIVE' | 'SYSTEM';
+  messageType: 'TEXT' | 'IMAGE' | 'INTERACTIVE' | 'LOCATION' | 'SYSTEM';
   rawMessageType: string;
   supported: boolean;
   textBody: string;
   mediaId?: string;
   mediaMimeType?: string;
+  location?: WhatsAppLocationData;
   interactiveId?: string;
   interactiveTitle?: string;
   timestamp?: string;
@@ -83,15 +99,35 @@ export interface NormalizedStatusEvent {
 
 export type NormalizedWebhookEvent = NormalizedInboundEvent | NormalizedStatusEvent;
 
+export type WhatsAppOrderState =
+  | 'IDLE'
+  | 'CART_BUILDING'
+  | 'AWAITING_ADDRESS'
+  | 'AWAITING_CONFIRMATION'
+  | 'CONFIRMED'
+  | 'CANCELLED';
+
+export interface WhatsAppCartSnapshotItem {
+  productId: string;
+  sku: string;
+  quantity: number;
+  unitPrice: string;
+}
+
 export interface WhatsAppDraftCheckout {
+  orderState?: WhatsAppOrderState;
+  cartSnapshot?: WhatsAppCartSnapshotItem[];
   deliveryMethod?: DeliveryMethod;
   addressId?: string;
   pickupPointId?: string;
+  deliveryAddressText?: string;
+  deliveryLocation?: WhatsAppLocationData;
   deliveryDetails?: Record<string, unknown>;
   paymentMethodId?: string;
   legacyPaymentMethod?: PaymentMethod;
   couponCode?: string;
   notes?: string;
+  draftOrderId?: string;
   confirmationHash?: string;
   confirmationIdempotencyKey?: string;
   quotedTotalYER?: string;
@@ -237,6 +273,7 @@ export function parseWebhookEvents(payload: MetaWebhookPayload | undefined): Nor
           let textBody = '';
           let mediaId: string | undefined;
           let mediaMimeType: string | undefined;
+          let location: WhatsAppLocationData | undefined;
           let interactiveId: string | undefined;
           let interactiveTitle: string | undefined;
 
@@ -252,6 +289,23 @@ export function parseWebhookEvents(payload: MetaWebhookPayload | undefined): Nor
             mediaId = safeTrimmedString(imageObj?.id, 256);
             mediaMimeType = safeTrimmedString(imageObj?.mime_type, 128);
             textBody = safeTrimmedString(imageObj?.caption, 1024) ?? '';
+          } else if (rawMessageType === 'location') {
+            const locObj = isPlainObject(msg.location) ? msg.location : undefined;
+            const lat = typeof locObj?.latitude === 'number' && Number.isFinite(locObj.latitude) ? locObj.latitude : undefined;
+            const lng = typeof locObj?.longitude === 'number' && Number.isFinite(locObj.longitude) ? locObj.longitude : undefined;
+            if (lat !== undefined && lng !== undefined && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+              normalizedType = 'LOCATION';
+              supported = true;
+              const locName = safeTrimmedString(locObj?.name, 256);
+              const locAddr = safeTrimmedString(locObj?.address, 512);
+              location = {
+                latitude: lat,
+                longitude: lng,
+                ...(locName ? { name: locName } : {}),
+                ...(locAddr ? { address: locAddr } : {}),
+              };
+              textBody = locAddr || locName || `${lat},${lng}`;
+            }
           } else if (rawMessageType === 'interactive') {
             normalizedType = 'INTERACTIVE';
             supported = true;
@@ -285,6 +339,7 @@ export function parseWebhookEvents(payload: MetaWebhookPayload | undefined): Nor
             textBody,
             mediaId,
             mediaMimeType,
+            location,
             interactiveId,
             interactiveTitle,
             timestamp,

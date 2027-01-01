@@ -10,6 +10,8 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { createHash, timingSafeEqual } from 'crypto';
 import {
+  DeliveryMethod,
+  PaymentMethod,
   Prisma,
   WhatsAppConversationStatus,
   WhatsAppMessageDirection,
@@ -323,11 +325,15 @@ export class WhatsAppService implements OnModuleInit {
       await this.waCustomers.recordInboundMessage({
         conversationId: conversation.id,
         externalMessageId: ev.externalMessageId,
-        type: WhatsAppMessageType[ev.messageType] ?? WhatsAppMessageType.TEXT,
+        type:
+          ev.messageType === 'LOCATION'
+            ? WhatsAppMessageType.TEXT
+            : (WhatsAppMessageType[ev.messageType] ?? WhatsAppMessageType.TEXT),
         textBody: ev.textBody || undefined,
         mediaId: ev.mediaId,
         payload: {
           ...(ev.raw as unknown as Record<string, unknown>),
+          ...(ev.location ? { location: ev.location } : {}),
           ...(ev.rawMessageType ? { rawMessageType: ev.rawMessageType } : {}),
           ...(ev.timestampIso ? { timestampIso: ev.timestampIso } : {}),
         },
@@ -405,7 +411,19 @@ export class WhatsAppService implements OnModuleInit {
         return {};
       }
 
-      // Deterministic interactive quick-action handling (Cancel / Confirm Order button).
+      const buildDirectCtx = (allowConfirm = false): ToolExecutionContext => ({
+        conversationId: conversation.id,
+        customerId: waCustomer.customerId,
+        lang,
+        model: this.settings.geminiModel,
+        allowOrderConfirmation: allowConfirm,
+        discoveredProducts: new Map(),
+        draftCheckout: { ...draft },
+      });
+
+      const currentOrderState = draft.orderState ?? conversation.stage;
+
+      // Deterministic interactive quick-action handling (Cancel / Confirm Order / Cart / Checkout).
       if (ev.interactiveId === 'CANCEL_CHECKOUT') {
         await this.waCustomers.updateConversationDraft(conversation.id, null, {
           status: WhatsAppConversationStatus.ACTIVE,
@@ -420,18 +438,133 @@ export class WhatsAppService implements OnModuleInit {
         return {};
       }
 
-      if (ev.interactiveId && ev.interactiveId.startsWith('CONFIRM_ORDER:')) {
-        const expectedHash = ev.interactiveId.slice('CONFIRM_ORDER:'.length);
-        if (draft.confirmationHash && draft.confirmationHash === expectedHash) {
-          const directCtx: ToolExecutionContext = {
-            conversationId: conversation.id,
-            customerId: waCustomer.customerId,
-            lang,
-            model: this.settings.geminiModel,
-            allowOrderConfirmation: true,
-            discoveredProducts: new Map(),
-            draftCheckout: { ...draft },
-          };
+      const isCancelOrderIntent =
+        ev.interactiveId === 'cancel_order' ||
+        ((currentOrderState === 'AWAITING_ADDRESS' || currentOrderState === 'AWAITING_CONFIRMATION') &&
+          /^(إلغاء|الغاء|إلغاء الطلب|الغاء الطلب|cancel|cancel order)$/i.test(ev.textBody.trim()));
+
+      if (isCancelOrderIntent) {
+        await this.waCustomers.updateConversationDraft(
+          conversation.id,
+          { orderState: 'CANCELLED' },
+          { status: WhatsAppConversationStatus.ACTIVE, stage: 'CANCELLED' },
+        );
+        const msg =
+          lang === 'ar'
+            ? 'تم إلغاء الطلب الحالي. يمكنك متابعة التسوق أو البدء بطلب جديد في أي وقت.'
+            : 'Your current order has been cancelled. You can continue shopping or start a new order anytime.';
+        await this.sendAndLogText(conversation.id, ev.waId, msg);
+        await this.markEventProcessed(eventId);
+        return {};
+      }
+
+      if (ev.interactiveId && ev.interactiveId.startsWith('add_to_cart:')) {
+        const skuOrId = ev.interactiveId.slice('add_to_cart:'.length).trim();
+        const directCtx = buildDirectCtx(false);
+        const res = await this.tools.executeTool(
+          'add_to_cart',
+          { sku: skuOrId, productId: skuOrId, quantity: 1 },
+          directCtx,
+        );
+        if (res.ok === true) {
+          const cartData = (res.cart ?? {}) as { summary?: { itemCount?: number; total?: string; currency?: string } };
+          const count = cartData.summary?.itemCount ?? 1;
+          const total = cartData.summary?.total ?? '0.00';
+          const currency = cartData.summary?.currency ?? 'YER';
+          const msg =
+            lang === 'ar'
+              ? `تمت إضافة المنتج إلى السلة ✅\nعدد الأصناف في السلة: ${count}\nالإجمالي المبدئي: ${total} ${currency}`
+              : `Added to your cart ✅\nItems in cart: ${count}\nSubtotal: ${total} ${currency}`;
+          await this.sendAndLogButtons(conversation.id, ev.waId, msg, [
+            { id: 'view_cart', title: lang === 'ar' ? 'عرض السلة' : 'View Cart' },
+            { id: 'checkout', title: lang === 'ar' ? 'إتمام الطلب' : 'Checkout' },
+          ]);
+        } else {
+          const errMsg =
+            lang === 'ar'
+              ? 'تعذر إضافة المنتج حالياً. يرجى التأكد من توفره أو اختيار منتج آخر.'
+              : 'Could not add that item right now. Please check availability or choose another item.';
+          await this.sendAndLogText(conversation.id, ev.waId, errMsg);
+        }
+        await this.markEventProcessed(eventId);
+        return {};
+      }
+
+      if (ev.interactiveId === 'view_cart') {
+        const directCtx = buildDirectCtx(false);
+        const res = await this.tools.executeTool('calculate_cart', {}, directCtx);
+        const cartData = (res.cart ?? {}) as {
+          items?: Array<{ nameAr?: string; nameEn?: string; quantity?: number; unitPrice?: string; lineTotal?: string }>;
+          summary?: { total?: string; currency?: string };
+        };
+        const items = cartData.items ?? [];
+        if (!items.length) {
+          const emptyMsg = lang === 'ar' ? 'سلتك فارغة حالياً.' : 'Your cart is currently empty.';
+          await this.sendAndLogText(conversation.id, ev.waId, emptyMsg);
+        } else {
+          const lines = items.map((it, idx) => {
+            const name = lang === 'ar' ? it.nameAr || it.nameEn || 'منتج' : it.nameEn || it.nameAr || 'Item';
+            return `${idx + 1}. ${name} × ${it.quantity ?? 1} (${it.lineTotal ?? it.unitPrice ?? '0'} YER)`;
+          });
+          const total = cartData.summary?.total ?? '0.00';
+          const msg =
+            lang === 'ar'
+              ? `محتويات سلتك:\n${lines.join('\n')}\n\nالإجمالي: ${total} YER`
+              : `Your cart:\n${lines.join('\n')}\n\nTotal: ${total} YER`;
+          await this.sendAndLogButtons(conversation.id, ev.waId, msg, [
+            { id: 'checkout', title: lang === 'ar' ? 'إتمام الطلب' : 'Checkout' },
+            { id: 'cancel_order', title: lang === 'ar' ? 'إلغاء الطلب' : 'Cancel Order' },
+          ]);
+        }
+        await this.markEventProcessed(eventId);
+        return {};
+      }
+
+      if (ev.interactiveId === 'checkout') {
+        const directCtx = buildDirectCtx(false);
+        const res = await this.tools.executeTool('calculate_cart', {}, directCtx);
+        const cartData = (res.cart ?? {}) as { items?: unknown[] };
+        if (!cartData.items?.length) {
+          const emptyMsg =
+            lang === 'ar'
+              ? 'سلتك فارغة حالياً. أضف منتجات أولاً ثم اضغط إتمام الطلب.'
+              : 'Your cart is empty. Add products first before checking out.';
+          await this.sendAndLogText(conversation.id, ev.waId, emptyMsg);
+          await this.markEventProcessed(eventId);
+          return {};
+        }
+
+        const nextDraft: WhatsAppDraftCheckout = {
+          ...directCtx.draftCheckout,
+          orderState: 'AWAITING_ADDRESS',
+        };
+        await this.waCustomers.updateConversationDraft(conversation.id, nextDraft, {
+          status: WhatsAppConversationStatus.ACTIVE,
+          stage: 'AWAITING_ADDRESS',
+        });
+        const promptMsg =
+          lang === 'ar'
+            ? 'ممتاز! لإتمام طلبك، يرجى إرسال عنوان التوصيل نصياً (المدينة، الحي، أقرب معلم) أو مشاركة موقعك عبر واتساب.'
+            : 'Great! To complete your order, please send your delivery address (city, area, landmark) or share your WhatsApp location pin.';
+        await this.sendAndLogText(conversation.id, ev.waId, promptMsg);
+        await this.markEventProcessed(eventId);
+        return {};
+      }
+
+      const isConfirmOrderTrigger =
+        ev.interactiveId === 'confirm_order' ||
+        (ev.interactiveId && ev.interactiveId.startsWith('CONFIRM_ORDER:')) ||
+        ((conversation.status === WhatsAppConversationStatus.AWAITING_CONFIRMATION ||
+          currentOrderState === 'AWAITING_CONFIRMATION') &&
+          /^(تأكيد|تاكيد|تأكيد الطلب|تاكيد الطلب|نعم|موافق|confirm|confirm order|yes)$/i.test(ev.textBody.trim()));
+
+      if (isConfirmOrderTrigger) {
+        const hashMatches =
+          !ev.interactiveId ||
+          ev.interactiveId === 'confirm_order' ||
+          (draft.confirmationHash && ev.interactiveId === `CONFIRM_ORDER:${draft.confirmationHash}`);
+        if (hashMatches && draft.confirmationHash && draft.confirmationIdempotencyKey) {
+          const directCtx = buildDirectCtx(true);
           const result = await this.tools.executeTool('confirm_order', { confirmed: true }, directCtx);
           if (result.ok === true && typeof result.orderNumber === 'string') {
             const msg =
@@ -446,6 +579,73 @@ export class WhatsAppService implements OnModuleInit {
             return { orderNumber: result.orderNumber };
           }
         }
+      }
+
+      // Deterministic address collection when conversation is in AWAITING_ADDRESS.
+      if (
+        currentOrderState === 'AWAITING_ADDRESS' &&
+        !ev.interactiveId &&
+        (ev.messageType === 'LOCATION' || Boolean(ev.textBody.trim()))
+      ) {
+        const addressText =
+          ev.messageType === 'LOCATION' && ev.location
+            ? ev.location.address || ev.location.name || `${ev.location.latitude},${ev.location.longitude}`
+            : ev.textBody.trim();
+        const deliveryDetails: Record<string, unknown> = {
+          fullAddressText: addressText,
+          areaOrDistrict: ev.location?.name || addressText.slice(0, 80),
+          ...(ev.location
+            ? {
+                latitude: ev.location.latitude,
+                longitude: ev.location.longitude,
+              }
+            : {}),
+        };
+        const directCtx = buildDirectCtx(false);
+        directCtx.draftCheckout = {
+          ...directCtx.draftCheckout,
+          orderState: 'AWAITING_ADDRESS',
+          deliveryAddressText: addressText,
+          ...(ev.location ? { deliveryLocation: ev.location } : {}),
+          deliveryMethod: DeliveryMethod.CUSTOM_LOCATION,
+          deliveryDetails,
+          legacyPaymentMethod: directCtx.draftCheckout.legacyPaymentMethod ?? PaymentMethod.CASH_ON_DELIVERY,
+        };
+        const quoteRes = await this.tools.executeTool(
+          'calculate_cart',
+          {
+            deliveryMethod: DeliveryMethod.CUSTOM_LOCATION,
+            deliveryDetails,
+            legacyPaymentMethod: directCtx.draftCheckout.legacyPaymentMethod,
+          },
+          directCtx,
+        );
+        if (quoteRes.ok === true && quoteRes.readyToConfirm === true && directCtx.draftCheckout.confirmationHash) {
+          const cartData = (quoteRes.cart ?? {}) as {
+            items?: Array<{ nameAr?: string; nameEn?: string; quantity?: number; lineTotal?: string; unitPrice?: string }>;
+          };
+          const quote = (quoteRes.quote ?? {}) as { totalAmount?: string; currency?: string };
+          const itemLines = (cartData.items ?? []).map((it, idx) => {
+            const name = lang === 'ar' ? it.nameAr || it.nameEn || 'منتج' : it.nameEn || it.nameAr || 'Item';
+            return `${idx + 1}. ${name} × ${it.quantity ?? 1} (${it.lineTotal ?? it.unitPrice ?? '0'} ${quote.currency ?? 'YER'})`;
+          });
+          const summaryMsg =
+            lang === 'ar'
+              ? `ملخص طلبك:\n${itemLines.join('\n')}\n\nالعنوان: ${addressText}\nالإجمالي النهائي: *${quote.totalAmount ?? '0.00'} ${quote.currency ?? 'YER'}*\n\nهل ترغب في تأكيد الطلب؟`
+              : `Order Summary:\n${itemLines.join('\n')}\n\nAddress: ${addressText}\nFinal Total: *${quote.totalAmount ?? '0.00'} ${quote.currency ?? 'YER'}*\n\nWould you like to confirm this order?`;
+          await this.sendAndLogButtons(conversation.id, ev.waId, summaryMsg, [
+            { id: 'confirm_order', title: lang === 'ar' ? 'تأكيد الطلب' : 'Confirm Order' },
+            { id: 'cancel_order', title: lang === 'ar' ? 'إلغاء الطلب' : 'Cancel Order' },
+          ]);
+        } else {
+          const retryMsg =
+            lang === 'ar'
+              ? 'تعذر تجهيز ملخص الطلب حالياً. يرجى التأكد من المنتجات في السلة وإرسال عنوان واضح.'
+              : 'Could not prepare the order summary right now. Please check your cart items and provide a clear delivery address.';
+          await this.sendAndLogText(conversation.id, ev.waId, retryMsg);
+        }
+        await this.markEventProcessed(eventId);
+        return {};
       }
 
       // Download inbound image if customer sent a product photo.

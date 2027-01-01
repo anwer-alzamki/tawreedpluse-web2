@@ -84,15 +84,15 @@ export const WHATSAPP_TOOL_DEFINITIONS: AiToolDefinition[] = [
   },
   {
     name: 'add_to_cart',
-    description: 'Add a published product (and variantId when required) to the customer cart. Enforces stock and quantity limits.',
+    description: 'Add a published product (by productId UUID or sku, and variantId when required) to the customer cart. Enforces stock and quantity limits.',
     parameters: {
       type: 'OBJECT',
       properties: {
-        productId: { type: 'STRING', description: 'Product UUID.' },
+        productId: { type: 'STRING', description: 'Product UUID (or SKU).' },
+        sku: { type: 'STRING', description: 'Product SKU when productId UUID is not provided.' },
         variantId: { type: 'STRING', description: 'Variant UUID when product has variants.' },
         quantity: { type: 'INTEGER', description: 'Positive quantity to add (default 1).' },
       },
-      required: ['productId'],
     },
   },
   {
@@ -534,30 +534,53 @@ export class WhatsAppCommerceToolsService {
     };
   }
 
-  private async invalidateDraftConfirmation(ctx: ToolExecutionContext) {
-    if (ctx.draftCheckout.confirmationHash || ctx.draftCheckout.confirmationIdempotencyKey) {
-      ctx.draftCheckout = {
-        ...ctx.draftCheckout,
-        confirmationHash: undefined,
-        confirmationIdempotencyKey: undefined,
-        quotedTotalYER: undefined,
+  private async syncCartState(ctx: ToolExecutionContext, items: unknown[]) {
+    const cartSnapshot = (Array.isArray(items) ? items : []).map((raw) => {
+      const it = (raw ?? {}) as Record<string, unknown>;
+      const prod = (it.product ?? {}) as Record<string, unknown>;
+      return {
+        productId: String(it.productId ?? prod.id ?? ''),
+        sku: String(it.sku ?? prod.sku ?? ''),
+        quantity: Number(it.quantity ?? 1),
+        unitPrice: String(it.unitPrice ?? it.price ?? prod.price ?? '0'),
       };
-      await this.waCustomers.updateConversationDraft(ctx.conversationId, ctx.draftCheckout, {
-        status: WhatsAppConversationStatus.ACTIVE,
-        stage: 'CART',
-      });
-    }
+    });
+    const orderState = cartSnapshot.length > 0 ? ('CART_BUILDING' as const) : ('IDLE' as const);
+    ctx.draftCheckout = {
+      ...ctx.draftCheckout,
+      orderState,
+      cartSnapshot,
+      confirmationHash: undefined,
+      confirmationIdempotencyKey: undefined,
+      quotedTotalYER: undefined,
+    };
+    await this.waCustomers.updateConversationDraft(ctx.conversationId, ctx.draftCheckout, {
+      status: WhatsAppConversationStatus.ACTIVE,
+      stage: orderState,
+    });
   }
 
   private async addToCart(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<Record<string, unknown>> {
-    const productId = typeof args.productId === 'string' ? args.productId.trim() : '';
+    const rawProductId = typeof args.productId === 'string' ? args.productId.trim() : '';
+    const rawSku = typeof args.sku === 'string' ? args.sku.trim() : '';
     const variantId = typeof args.variantId === 'string' && args.variantId.trim() ? args.variantId.trim() : undefined;
     const quantity = typeof args.quantity === 'number' && Number.isInteger(args.quantity) && args.quantity > 0 ? args.quantity : 1;
-    if (!UUID_RE.test(productId)) return { ok: false, errorCode: 'INVALID_PRODUCT_ID', message: 'Invalid productId' };
+
+    let productId = rawProductId;
+    if (!UUID_RE.test(productId)) {
+      const skuLookup = rawSku || rawProductId;
+      if (!skuLookup) return { ok: false, errorCode: 'INVALID_PRODUCT_ID', message: 'Invalid productId' };
+      const bySku = await this.prisma.product.findFirst({
+        where: { sku: { equals: skuLookup, mode: 'insensitive' }, ...VISIBLE },
+        select: { id: true },
+      });
+      if (!bySku) return { ok: false, errorCode: 'INVALID_PRODUCT_ID', message: 'Invalid productId' };
+      productId = bySku.id;
+    }
     if (variantId && !UUID_RE.test(variantId)) return { ok: false, errorCode: 'INVALID_VARIANT_ID', message: 'Invalid variantId' };
 
     const cart = await this.cart.add(ctx.customerId, productId, variantId, quantity, ctx.lang);
-    await this.invalidateDraftConfirmation(ctx);
+    await this.syncCartState(ctx, cart.items as unknown[]);
     return { ok: true, cart: compactCart(cart) };
   }
 
@@ -568,20 +591,20 @@ export class WhatsAppCommerceToolsService {
     if (quantity <= 0) return { ok: false, errorCode: 'INVALID_QUANTITY', message: 'Quantity must be at least 1' };
 
     const cart = await this.cart.update(ctx.customerId, itemId, quantity, ctx.lang);
-    await this.invalidateDraftConfirmation(ctx);
+    await this.syncCartState(ctx, cart.items as unknown[]);
     return { ok: true, cart: compactCart(cart) };
   }
 
   private async removeFromCart(args: Record<string, unknown>, ctx: ToolExecutionContext): Promise<Record<string, unknown>> {
     if (args.clearAll === true) {
       await this.cart.clear(ctx.customerId);
-      await this.invalidateDraftConfirmation(ctx);
+      await this.syncCartState(ctx, []);
       return { ok: true, cleared: true, cart: { items: [], summary: { itemCount: 0, total: '0.00', currency: BASE_CURRENCY } } };
     }
     const itemId = typeof args.itemId === 'string' ? args.itemId.trim() : '';
     if (!UUID_RE.test(itemId)) return { ok: false, errorCode: 'INVALID_ITEM_ID', message: 'Invalid cart itemId' };
     const cart = await this.cart.remove(ctx.customerId, itemId, ctx.lang);
-    await this.invalidateDraftConfirmation(ctx);
+    await this.syncCartState(ctx, cart.items as unknown[]);
     return { ok: true, cart: compactCart(cart) };
   }
 
@@ -787,8 +810,22 @@ export class WhatsAppCommerceToolsService {
           ? `wa:${ctx.conversationId}:${quoteHash.slice(0, 16)}`
           : undefined;
 
+    const cartSnapshot = cartRows.map((row) => ({
+      productId: row.productId,
+      sku: row.product.sku,
+      quantity: row.quantity,
+      unitPrice: money(unitPrice(row.product, row.variant)),
+    }));
+    const nextOrderState = readyToConfirm
+      ? ('AWAITING_CONFIRMATION' as const)
+      : merged.orderState === 'AWAITING_ADDRESS'
+        ? ('AWAITING_ADDRESS' as const)
+        : ('CART_BUILDING' as const);
+
     ctx.draftCheckout = {
       ...merged,
+      orderState: nextOrderState,
+      cartSnapshot,
       confirmationHash: quoteHash,
       confirmationIdempotencyKey: idempotencyKey,
       quotedTotalYER: money(totals.totalAmount),
@@ -797,7 +834,7 @@ export class WhatsAppCommerceToolsService {
 
     await this.waCustomers.updateConversationDraft(ctx.conversationId, ctx.draftCheckout, {
       status: readyToConfirm ? WhatsAppConversationStatus.AWAITING_CONFIRMATION : WhatsAppConversationStatus.ACTIVE,
-      stage: readyToConfirm ? 'CONFIRMATION' : 'CHECKOUT',
+      stage: nextOrderState,
     });
 
     return {
@@ -899,10 +936,10 @@ export class WhatsAppCommerceToolsService {
     );
 
     ctx.createdOrderId = created.id;
-    ctx.draftCheckout = {};
+    ctx.draftCheckout = { orderState: 'CONFIRMED', draftOrderId: created.id };
     await this.waCustomers.updateConversationDraft(ctx.conversationId, null, {
       status: WhatsAppConversationStatus.COMPLETED,
-      stage: 'ORDER_PLACED',
+      stage: 'IDLE',
       lastOrderId: created.id,
     });
 

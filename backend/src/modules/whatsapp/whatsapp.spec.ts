@@ -785,4 +785,268 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
       await app.close();
     }
   });
+
+  it('parses valid Meta location messages and rejects out-of-range coordinates', () => {
+    const events = parseWebhookEvents({
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              field: 'messages',
+              value: {
+                messaging_product: 'whatsapp',
+                messages: [
+                  {
+                    id: 'wamid.loc.ok',
+                    from: '967771918046',
+                    type: 'location',
+                    location: {
+                      latitude: 12.7855,
+                      longitude: 45.0187,
+                      name: 'Khormaksar',
+                      address: 'Aden, Khormaksar',
+                    },
+                  },
+                  {
+                    id: 'wamid.loc.bad',
+                    from: '967771918046',
+                    type: 'location',
+                    location: {
+                      latitude: 999,
+                      longitude: 45.0,
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(events).toHaveLength(2);
+    expect(events[0]).toMatchObject({
+      kind: 'message',
+      messageType: 'LOCATION',
+      supported: true,
+      textBody: 'Aden, Khormaksar',
+      location: {
+        latitude: 12.7855,
+        longitude: 45.0187,
+        name: 'Khormaksar',
+        address: 'Aden, Khormaksar',
+      },
+    });
+    expect(events[1]).toMatchObject({
+      kind: 'message',
+      messageType: 'SYSTEM',
+      supported: false,
+    });
+  });
+
+  it('runs deterministic WhatsApp order state machine: add_to_cart:<sku> -> checkout -> location -> confirm_order -> IDLE', async () => {
+    const convState: { stage: string; draftCheckout: Record<string, unknown> | null; status: string } = {
+      stage: 'IDLE',
+      draftCheckout: {},
+      status: 'ACTIVE',
+    };
+    const executeTool = jest.fn(async (name: string, _args: Record<string, unknown>, ctx: Record<string, any>) => {
+      if (name === 'add_to_cart') {
+        ctx.draftCheckout = {
+          ...ctx.draftCheckout,
+          orderState: 'CART_BUILDING',
+          cartSnapshot: [{ productId: 'prod-1', sku: 'OFF-001', quantity: 1, unitPrice: '2500.00' }],
+        };
+        convState.stage = 'CART_BUILDING';
+        convState.draftCheckout = ctx.draftCheckout;
+        return {
+          ok: true,
+          cart: {
+            items: [{ nameAr: 'ورق A4', quantity: 1, unitPrice: '2500.00', lineTotal: '2500.00' }],
+            summary: { itemCount: 1, total: '2500.00', currency: 'YER' },
+          },
+        };
+      }
+      if (name === 'calculate_cart') {
+        const hasAddress = Boolean(ctx.draftCheckout?.deliveryAddressText);
+        ctx.draftCheckout = {
+          ...ctx.draftCheckout,
+          orderState: hasAddress ? 'AWAITING_CONFIRMATION' : 'CART_BUILDING',
+          confirmationHash: hasAddress ? 'hash-123' : undefined,
+          confirmationIdempotencyKey: hasAddress ? 'wa:conv-1:hash-123' : undefined,
+          quotedTotalYER: '2500.00',
+          quotedCurrency: 'YER',
+        };
+        convState.stage = ctx.draftCheckout.orderState as string;
+        convState.status = hasAddress ? 'AWAITING_CONFIRMATION' : 'ACTIVE';
+        convState.draftCheckout = ctx.draftCheckout;
+        return {
+          ok: true,
+          readyToConfirm: hasAddress,
+          cart: {
+            items: [{ nameAr: 'ورق A4', quantity: 1, unitPrice: '2500.00', lineTotal: '2500.00' }],
+            summary: { itemCount: 1, total: '2500.00', currency: 'YER' },
+          },
+          quote: { totalAmount: '2500.00', currency: 'YER' },
+        };
+      }
+      if (name === 'confirm_order') {
+        convState.stage = 'IDLE';
+        convState.status = 'COMPLETED';
+        convState.draftCheckout = null;
+        return {
+          ok: true,
+          orderId: 'ord-1',
+          orderNumber: 'ORD-2027-0001',
+          totalAmount: '2500.00',
+          currency: 'YER',
+        };
+      }
+      return { ok: false };
+    });
+
+    const sentButtons: Array<{ buttons: Array<{ id: string; title: string }> }> = [];
+    const sentTexts: string[] = [];
+
+    let currentEvent: Record<string, unknown> = {};
+    const prismaMock: any = {
+      appSetting: {
+        findUnique: jest.fn(async () => ({ value: { manualSendEnabled: true, autoReplyEnabled: true } })),
+      },
+      whatsAppWebhookEvent: {
+        update: jest.fn(async () => ({})),
+        updateMany: jest.fn(async () => ({ count: 1 })),
+        findUnique: jest.fn(async ({ where }: { where: { id: string } }) => ({
+          id: where.id,
+          payload: currentEvent,
+        })),
+      },
+      whatsAppMessage: {
+        findFirst: jest.fn(async () => null),
+        create: jest.fn(async () => ({ id: 'm-out-1' })),
+        update: jest.fn(async () => ({})),
+      },
+    };
+    const waCustomersMock: any = {
+      resolveOrCreate: jest.fn(async () => ({ id: 'wc-1', customerId: 'cust-1', locale: 'ar', customer: { fullName: 'أحمد' } })),
+      getOrCreateConversation: jest.fn(async () => ({ id: 'conv-1', status: convState.status, stage: convState.stage, draftCheckout: convState.draftCheckout })),
+      updateLocale: jest.fn(async () => ({})),
+      recordInboundMessage: jest.fn(async () => ({})),
+      recordOutboundMessage: jest.fn(async () => ({})),
+      updateConversationDraft: jest.fn(async (_id: string, draft: Record<string, unknown> | null, extra?: Record<string, unknown>) => {
+        convState.draftCheckout = draft;
+        if (typeof extra?.stage === 'string') convState.stage = extra.stage;
+        if (typeof extra?.status === 'string') convState.status = extra.status;
+      }),
+    };
+    const waClientMock: any = {
+      canSend: true,
+      markAsRead: jest.fn(async () => undefined),
+      sendText: jest.fn(async (_to: string, body: string) => {
+        sentTexts.push(body);
+        return { status: 'SENT', externalMessageId: 'wamid.out.txt' };
+      }),
+      sendInteractiveButtons: jest.fn(async (_to: string, _body: string, buttons: Array<{ id: string; title: string }>) => {
+        sentButtons.push({ buttons });
+        return { status: 'SENT', externalMessageId: 'wamid.out.btn' };
+      }),
+    };
+    const cacheMock: any = {
+      get: jest.fn(async () => null),
+      set: jest.fn(async () => undefined),
+      increment: jest.fn(async () => 1),
+      atomicUpdate: jest.fn(async (_k: string, _ttl: number, fn: (c: any) => any) => fn(null)),
+    };
+    const svc = new WhatsAppService(
+      prismaMock,
+      {
+        get: jest.fn(() => ({
+          enabled: true,
+          autoReplyEnabled: true,
+          phoneNumberId: '1487778661096002',
+          geminiModel: 'gemini-flash-lite-latest',
+          rateLimitPerMinute: 100,
+          rateLimitPerDay: 1000,
+        })),
+      } as any,
+      cacheMock,
+      { enqueue: jest.fn() } as any,
+      waClientMock,
+      waCustomersMock,
+      {} as any,
+      { executeTool } as any,
+      {} as any,
+      {} as any,
+      { handleInboundGate: jest.fn(async () => ({ handled: false })) } as any,
+      {} as any,
+    );
+
+    currentEvent = {
+      kind: 'message',
+      dedupKey: 'msg:add',
+      externalMessageId: 'wamid.add',
+      waId: '967771918046',
+      messageType: 'INTERACTIVE',
+      rawMessageType: 'interactive',
+      supported: true,
+      textBody: 'إضافة',
+      interactiveId: 'add_to_cart:OFF-001',
+      raw: { id: 'wamid.add', from: '967771918046' },
+    };
+    await (svc as any).processInboundEvent('ev-add');
+    expect(convState.stage).toBe('CART_BUILDING');
+    expect(sentButtons[0].buttons.map((b) => b.id)).toEqual(['view_cart', 'checkout']);
+
+    currentEvent = {
+      kind: 'message',
+      dedupKey: 'msg:chk',
+      externalMessageId: 'wamid.chk',
+      waId: '967771918046',
+      messageType: 'INTERACTIVE',
+      rawMessageType: 'interactive',
+      supported: true,
+      textBody: 'إتمام الطلب',
+      interactiveId: 'checkout',
+      raw: { id: 'wamid.chk', from: '967771918046' },
+    };
+    await (svc as any).processInboundEvent('ev-chk');
+    expect(convState.stage).toBe('AWAITING_ADDRESS');
+
+    currentEvent = {
+      kind: 'message',
+      dedupKey: 'msg:loc',
+      externalMessageId: 'wamid.loc',
+      waId: '967771918046',
+      messageType: 'LOCATION',
+      rawMessageType: 'location',
+      supported: true,
+      textBody: 'عدن، كريتر',
+      location: { latitude: 12.7794, longitude: 45.0367, address: 'عدن، كريتر' },
+      raw: { id: 'wamid.loc', from: '967771918046' },
+    };
+    await (svc as any).processInboundEvent('ev-loc');
+    expect(convState.stage).toBe('AWAITING_CONFIRMATION');
+    expect(sentButtons[1].buttons).toEqual([
+      { id: 'confirm_order', title: 'تأكيد الطلب' },
+      { id: 'cancel_order', title: 'إلغاء الطلب' },
+    ]);
+
+    currentEvent = {
+      kind: 'message',
+      dedupKey: 'msg:cnf',
+      externalMessageId: 'wamid.cnf',
+      waId: '967771918046',
+      messageType: 'INTERACTIVE',
+      rawMessageType: 'interactive',
+      supported: true,
+      textBody: 'تأكيد الطلب',
+      interactiveId: 'confirm_order',
+      raw: { id: 'wamid.cnf', from: '967771918046' },
+    };
+    const confirmRes = await (svc as any).processInboundEvent('ev-cnf');
+    expect(confirmRes).toEqual({ orderNumber: 'ORD-2027-0001' });
+    expect(convState.stage).toBe('IDLE');
+    expect(sentTexts.some((t) => t.includes('ORD-2027-0001'))).toBe(true);
+  });
 });

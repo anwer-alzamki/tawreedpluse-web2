@@ -42,7 +42,7 @@ export function detectMessageLanguage(text: string, fallback: Lang = 'ar'): Lang
 }
 
 export function isExplicitConfirmationMessage(text: string, interactiveId?: string): boolean {
-  if (interactiveId && interactiveId.startsWith('CONFIRM_ORDER:')) return true;
+  if (interactiveId === 'confirm_order' || (interactiveId && interactiveId.startsWith('CONFIRM_ORDER:'))) return true;
   const cleaned = text.trim();
   if (!cleaned) return false;
   return CONFIRMATION_INTENT_RE.test(cleaned);
@@ -303,11 +303,21 @@ export class GeminiCommerceService {
     }
 
     const stateSummary = JSON.stringify({
-      customerName: input.customerName,
       preferredLanguage: input.lang,
       conversationStatus: input.conversationStatus,
+      orderState: ctx.draftCheckout.orderState ?? 'IDLE',
       allowOrderConfirmation,
-      draftCheckout: ctx.draftCheckout,
+      hasAddress: Boolean(
+        ctx.draftCheckout.deliveryAddressText ||
+          ctx.draftCheckout.deliveryLocation ||
+          ctx.draftCheckout.deliveryDetails,
+      ),
+      cartItemCount: ctx.draftCheckout.cartSnapshot?.length ?? 0,
+      deliveryMethod: ctx.draftCheckout.deliveryMethod ?? null,
+      paymentMethodId: ctx.draftCheckout.paymentMethodId ?? null,
+      legacyPaymentMethod: ctx.draftCheckout.legacyPaymentMethod ?? null,
+      quotedTotalYER: ctx.draftCheckout.quotedTotalYER ?? null,
+      quotedCurrency: ctx.draftCheckout.quotedCurrency ?? null,
     });
 
     const userPrompt = input.interactiveId
