@@ -61,6 +61,8 @@ export const STOREFRONT_COPY: Record<
     welcomeNewChoice: string;
     countryCodeLabel: string;
     returningPhonePlaceholder: string;
+    goToCartAndInvoice: string;
+    addAnotherProduct: string;
   }
 > = {
   ar: {
@@ -120,7 +122,7 @@ export const STOREFRONT_COPY: Record<
     submitLogin: "دخول ومتابعة الطلب",
     submitRegister: "إنشاء حساب ومتابعة الطلب",
     switchLang: "English",
-    addedConfirmation: "تمام، أضفت لك {qty} من {name}. تحب تضيف شيء ثاني؟",
+    addedConfirmation: "تمام، أضفت لك {qty} من {name} إلى السلة ✅\nهل تريد إضافة منتج آخر أو الانتقال إلى السلة والفاتورة؟",
     currencyLabel: "ر.ي",
     noImageAlt: "صورة منتج غير متوفرة",
     priceHiddenNotice: "سجّل بيانات نشاطك التجاري لمعرفة الأسعار.",
@@ -128,6 +130,8 @@ export const STOREFRONT_COPY: Record<
     welcomeNewChoice: "تسجيل عميل جديد",
     countryCodeLabel: "رمز الدولة",
     returningPhonePlaceholder: "أدخل رقم الجوال (مثال: 771234567)",
+    goToCartAndInvoice: "الانتقال إلى السلة والفاتورة",
+    addAnotherProduct: "إضافة منتج آخر",
   },
   en: {
     brandTitle: "Tawreed Plus",
@@ -186,7 +190,7 @@ export const STOREFRONT_COPY: Record<
     submitLogin: "Sign in & Continue",
     submitRegister: "Create Account & Continue",
     switchLang: "العربية",
-    addedConfirmation: "Done, added {qty} of {name} to your order. Would you like to add anything else?",
+    addedConfirmation: "Added {qty} of {name} to your cart ✅\nWould you like to add another product or go to your cart and invoice?",
     currencyLabel: "YER",
     noImageAlt: "Product image unavailable",
     priceHiddenNotice: "Complete your business information to view product prices.",
@@ -194,5 +198,7 @@ export const STOREFRONT_COPY: Record<
     welcomeNewChoice: "New customer",
     countryCodeLabel: "Country code",
     returningPhonePlaceholder: "Enter mobile number (e.g. 771234567)",
+    goToCartAndInvoice: "Go to cart & invoice",
+    addAnotherProduct: "Add another product",
   },
 };

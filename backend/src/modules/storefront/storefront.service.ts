@@ -114,7 +114,9 @@ WEBSITE CONVERSATIONAL STOREFRONT CONTEXT:
 - Never use a phone number or generic placeholder as the customer's name; if \`customerName\` is omitted in \`CURRENT_SESSION_STATE\`, omit the name naturally.
 - Never invent products, prices, stock, discounts, or offers that were not returned by a catalog tool, and respect backend price-gating (\`pricesHidden: true\`).
 - Never claim an order is confirmed unless \`confirm_order\` returned \`ok: true\` with a real \`orderNumber\`.
-- ALL actions happen strictly inside this chat: never direct or link the customer to a login page, account page, or external website. If a phone number or verification is required, ask for it directly inside this chat.`;
+- ALL actions happen strictly inside this chat: never direct or link the customer to a login page, account page, or external website. If a phone number or verification is required, ask for it directly inside this chat.
+- When the customer selects a product or confirms adding it (e.g., "أريد طلب..." or "نعم"), call \`add_to_cart\` immediately—do NOT ask again before calling \`add_to_cart\`, and do NOT repeat the same product in \`productIdsToShow\`.
+- After adding an item to the cart, ask concisely: "هل تريد إضافة منتج آخر أو الانتقال إلى السلة والفاتورة؟" (or English equivalent).`;
 
 @Injectable()
 export class StorefrontService {
@@ -466,6 +468,67 @@ export class StorefrontService {
           : 'Show me available products without prices since business details are not registered'
       : dto.message;
 
+    const trimmedEffective = effectiveMessage.trim();
+    const isGoToCartIntent =
+      !onboardingOutcome.shouldStartDiscovery &&
+      /^(?:الانتقال\s+(?:إلى|الى)\s+السلة(?:\s+والفاتورة)?|عرض\s+السلة|السلة\s+والفاتورة|go\s+to\s+cart(?:\s*(?:&|and)\s*invoice)?|view\s+cart)$/i.test(
+        trimmedEffective,
+      );
+    const isAddAnotherIntent =
+      !onboardingOutcome.shouldStartDiscovery &&
+      /^(?:إضافة\s+منتج\s+آخر|اضافة\s+منتج\s+اخر|منتج\s+آخر|add\s+another(?:\s+product|\s+item)?)$/i.test(
+        trimmedEffective,
+      );
+
+    if (isGoToCartIntent || isAddAnotherIntent) {
+      if (isGoToCartIntent && customerId && pricesUnlocked) {
+        const summaryRes = await this.tools.buildAuthoritativeSummary(ctx);
+        if (summaryRes.ok === true && summaryRes.summary) {
+          ctx.latestOrderSummary = summaryRes.summary as StorefrontOrderSummaryView;
+        }
+      }
+      const hasItems = Boolean(ctx.latestOrderSummary && ctx.latestOrderSummary.items.length > 0);
+      const quickReplyText = isGoToCartIntent
+        ? hasItems
+          ? lang === 'ar'
+            ? 'إليك ملخص سلتك والفاتورة الحالية أدناه. يمكنك تعديل الكميات أو تأكيد الطلب مباشرة.'
+            : 'Here is your current cart and invoice summary below. You can adjust quantities or confirm your order directly.'
+          : lang === 'ar'
+            ? 'سلتك فارغة حالياً. اكتب اسم المنتج الذي تبحث عنه وسأعرضه لك فوراً.'
+            : 'Your cart is currently empty. Type the product name you are looking for and I will show it right away.'
+        : lang === 'ar'
+          ? 'بكل سرور! اكتب اسم المنتج أو الفئة التي تود إضافتها وسأعرض لك الخيارات المتوفرة.'
+          : 'Sure! Type the product name or category you would like to add and I will show you available options.';
+
+      const assistantTurn: StorefrontTurn = {
+        id: randomUUID(),
+        role: 'assistant',
+        text: quickReplyText,
+        language: lang,
+        orderSummary: ctx.latestOrderSummary ?? null,
+        createdOrder: null,
+        createdAt: new Date().toISOString(),
+      };
+      conv.turns.push(userTurn, assistantTurn);
+      await this.saveConversation(conv);
+      const response: StorefrontChatResult = {
+        conversationId: conv.id,
+        guestSessionId,
+        language: lang,
+        usedFallback: false,
+        pricesUnlocked,
+        onboarding: conv.onboarding,
+        turn: assistantTurn,
+        recentProducts: conv.recentProducts,
+        orderSummary: ctx.latestOrderSummary ?? null,
+        createdOrder: null,
+      };
+      if (clientMessageId) {
+        await this.cache.set(idemCacheKey(ownerKey, clientMessageId), response, IDEM_TTL_SECONDS);
+      }
+      return response;
+    }
+
     const waCfg = this.config.get<AppConfig['whatsapp']>('whatsapp');
     const model = waCfg?.geminiModel || this.gemini.model || 'gemini-flash-lite-latest';
     const timeoutMs = Math.min(waCfg?.geminiTimeoutMs ?? 12_000, 12_000);
@@ -475,6 +538,7 @@ export class StorefrontService {
     let productIdsToShow: string[] = [];
     let usedFallback = false;
     let authRequired = false;
+    let cartMutated = false;
 
     if (!this.gemini.enabled) {
       const fb = await this.deterministicFallback(onboardingOutcome.shouldStartDiscovery ? '' : effectiveMessage, ctx);
@@ -531,6 +595,9 @@ export class StorefrontService {
           executeTool: async (name, args) => {
             const res = await this.tools.executeTool(name, args, ctx);
             if (res.errorCode === 'AUTH_REQUIRED') authRequired = true;
+            if ((name === 'add_to_cart' || name === 'update_cart') && res.ok === true) {
+              cartMutated = true;
+            }
             return res;
           },
         });
@@ -546,20 +613,28 @@ export class StorefrontService {
       }
     }
 
+    const lastAssistantTurn = [...conv.turns].reverse().find((t) => t.role === 'assistant');
+    const lastAssistantCardIds = new Set((lastAssistantTurn?.productCards ?? []).map((c) => c.productId));
+    const suppressRepeatedCards =
+      cartMutated || (!onboardingOutcome.shouldStartDiscovery && isExplicitConfirmationMessage(effectiveMessage));
+
     const cards: StorefrontProductCard[] = [];
     const seen = new Set<string>();
-    for (const pid of productIdsToShow) {
-      if (cards.length >= 4 || seen.has(pid)) continue;
-      const found = ctx.discoveredProducts.get(pid);
-      if (found) {
-        seen.add(pid);
-        cards.push(found);
+    if (!cartMutated) {
+      for (const pid of productIdsToShow) {
+        if (cards.length >= 4 || seen.has(pid)) continue;
+        if (suppressRepeatedCards && lastAssistantCardIds.has(pid)) continue;
+        const found = ctx.discoveredProducts.get(pid);
+        if (found) {
+          seen.add(pid);
+          cards.push(found);
+        }
       }
-    }
-    if (!cards.length && ctx.discoveredProducts.size > 0 && usedFallback) {
-      for (const card of ctx.discoveredProducts.values()) {
-        if (cards.length >= 4) break;
-        cards.push(card);
+      if (!cards.length && ctx.discoveredProducts.size > 0 && usedFallback && !suppressRepeatedCards) {
+        for (const card of ctx.discoveredProducts.values()) {
+          if (cards.length >= 4) break;
+          cards.push(card);
+        }
       }
     }
 
@@ -568,6 +643,27 @@ export class StorefrontService {
       if (summaryRes.ok === true && summaryRes.summary) {
         ctx.latestOrderSummary = summaryRes.summary as StorefrontOrderSummaryView;
       }
+    }
+
+    let postAddChoices: StorefrontChoice[] | undefined;
+    if (cartMutated) {
+      const followUpQuestion =
+        lang === 'ar'
+          ? 'هل تريد إضافة منتج آخر أو الانتقال إلى السلة والفاتورة؟'
+          : 'Would you like to add another product or go to your cart and invoice?';
+      if (!/(?:السلة\s+والفاتورة|cart\s*(?:and|&)\s*invoice)/i.test(replyText)) {
+        replyText = replyText ? `${replyText}\n\n${followUpQuestion}` : followUpQuestion;
+      }
+      postAddChoices =
+        lang === 'ar'
+          ? [
+              { label: 'الانتقال إلى السلة والفاتورة', value: 'الانتقال إلى السلة والفاتورة' },
+              { label: 'إضافة منتج آخر', value: 'إضافة منتج آخر' },
+            ]
+          : [
+              { label: 'Go to cart & invoice', value: 'Go to cart & invoice' },
+              { label: 'Add another product', value: 'Add another product' },
+            ];
     }
 
     conv.draftCheckout = ctx.draftCheckout;
@@ -580,6 +676,7 @@ export class StorefrontService {
       role: 'assistant',
       text: replyText,
       language: lang,
+      ...(postAddChoices ? { choices: postAddChoices } : {}),
       productCards: cards.length ? cards : undefined,
       orderSummary: ctx.latestOrderSummary ?? null,
       createdOrder: ctx.createdOrder ?? null,

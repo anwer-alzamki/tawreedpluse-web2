@@ -234,6 +234,10 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
           role: "assistant",
           text: confirmText,
           language: lang,
+          choices: [
+            { label: copy.goToCartAndInvoice, value: copy.goToCartAndInvoice },
+            { label: copy.addAnotherProduct, value: copy.addAnotherProduct },
+          ],
           orderSummary: res.summary ?? null,
           createdAt: new Date().toISOString(),
         },
