@@ -927,7 +927,9 @@ export class WhatsAppCommerceToolsService {
         ? ('AWAITING_PAYMENT_METHOD' as const)
         : merged.orderState === 'AWAITING_ADDRESS'
           ? ('AWAITING_ADDRESS' as const)
-          : ('CART_BUILDING' as const);
+          : merged.orderState === 'CART_CONFIRMATION'
+            ? ('CART_CONFIRMATION' as const)
+            : ('CART_BUILDING' as const);
 
     ctx.draftCheckout = {
       ...merged,

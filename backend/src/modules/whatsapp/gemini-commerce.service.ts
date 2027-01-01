@@ -87,6 +87,7 @@ STRICT COMMERCIAL RULES:
 8. When a customer asks for multiple product types in one message (e.g., "أقلام ودفاتر" or "pens and notebooks"), search each requested item separately via \`search_products\` before answering availability. Never claim a product is unavailable from one narrow search.
 9. Always prioritize the customer's explicit current request. Use their registered business name or activity ONLY as supplementary context when relevant—NEVER suggest unrelated categories (such as groceries, food, or cleaning supplies) merely because their registered business is a grocery store.
 10. ONLY state that a product is unavailable / "غير متوفر" if \`search_products\` returned \`ok: true\` AND \`products\` is empty (\`[]\`) after searching each requested item. If \`search_products\` returns \`ok: false\` or \`availabilityStatus: "SEARCH_ERROR"\`, NEVER tell the customer the product is out of stock—apologize briefly and set \`"needsHumanReview": true\`. If \`ok: true\` with no relevant products, state availability accurately and ask one brief clarifying question; suggest alternatives ONLY when they actually appeared in \`search_products\` results.
+11. When \`orderState\` is \`"IDLE"\` with \`hasRecentOrder: true\` and \`cartItemCount: 0\`, NEVER suggest continuing checkout or confirming a previous order—suggest browsing the catalog or adding new products to start a fresh cart. Only offer "إكمال الطلب" (\`continue_checkout\`) when \`cartItemCount > 0\`.
 
 OUTPUT FORMAT:
 Return a valid JSON object ONLY (no markdown fences) with this exact shape:
@@ -253,6 +254,7 @@ export class GeminiCommerceService {
     customerName: string;
     conversationStatus: WhatsAppConversationStatus;
     draftCheckout: WhatsAppDraftCheckout;
+    hasRecentOrder?: boolean;
     messageText: string;
     interactiveId?: string;
     inlineImage?: ChatCompletionInlinePart;
@@ -307,6 +309,7 @@ export class GeminiCommerceService {
       preferredLanguage: input.lang,
       conversationStatus: input.conversationStatus,
       orderState: ctx.draftCheckout.orderState ?? 'IDLE',
+      hasRecentOrder: Boolean(input.hasRecentOrder),
       allowOrderConfirmation,
       hasAddress: Boolean(
         ctx.draftCheckout.deliveryAddressText ||

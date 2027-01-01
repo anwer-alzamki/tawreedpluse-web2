@@ -429,7 +429,8 @@ export class WhatsAppService implements OnModuleInit {
 
       const isCancelOrderIntent =
         ev.interactiveId === 'cancel_order' ||
-        ((currentOrderState === 'AWAITING_ADDRESS' ||
+        ((currentOrderState === 'CART_CONFIRMATION' ||
+          currentOrderState === 'AWAITING_ADDRESS' ||
           currentOrderState === 'AWAITING_PAYMENT_METHOD' ||
           currentOrderState === 'AWAITING_CONFIRMATION') &&
           /^(إلغاء|الغاء|إلغاء الطلب|الغاء الطلب|cancel|cancel order)$/i.test(ev.textBody.trim()));
@@ -511,15 +512,77 @@ export class WhatsAppService implements OnModuleInit {
         return {};
       }
 
-      if (ev.interactiveId === 'checkout') {
+      const isContinueCheckoutTrigger =
+        ev.interactiveId === 'continue_checkout' ||
+        ev.interactiveId === 'checkout' ||
+        ((currentOrderState === 'IDLE' || currentOrderState === 'CART_BUILDING') &&
+          /^(إكمال الطلب|اكمال الطلب|إتمام الطلب|اتمام الطلب|continue checkout|checkout)$/i.test(ev.textBody.trim()));
+
+      if (isContinueCheckoutTrigger) {
+        const directCtx = buildDirectCtx(false);
+        const res = await this.tools.executeTool('calculate_cart', {}, directCtx);
+        const cartData = (res.cart ?? {}) as {
+          items?: Array<{ nameAr?: string; nameEn?: string; quantity?: number; unitPrice?: string; lineTotal?: string }>;
+          summary?: { subtotal?: string; total?: string; currency?: string };
+        };
+        const items = cartData.items ?? [];
+        if (!items.length) {
+          const emptyMsg = conversation.lastOrderId
+            ? lang === 'ar'
+              ? 'تم إرسال طلبك السابق بنجاح، وسلتك الحالية فارغة. أرسل اسم المنتج الذي تود إضافته لبدء سلة جديدة!'
+              : 'Your previous order has been submitted and your current cart is empty. Send any product name to start a new cart!'
+            : lang === 'ar'
+              ? 'سلتك فارغة حالياً. أضف منتجات أولاً ثم اضغط إكمال الطلب.'
+              : 'Your cart is empty. Add products first before continuing checkout.';
+          await this.sendAndLogText(conversation.id, ev.waId, emptyMsg);
+          await this.markEventProcessed(eventId);
+          return {};
+        }
+
+        const nextDraft: WhatsAppDraftCheckout = {
+          ...directCtx.draftCheckout,
+          orderState: 'CART_CONFIRMATION',
+        };
+        await this.waCustomers.updateConversationDraft(conversation.id, nextDraft, {
+          status: WhatsAppConversationStatus.ACTIVE,
+          stage: 'CART_CONFIRMATION',
+        });
+        const itemLines = items.map((it, idx) => {
+          const name = lang === 'ar' ? it.nameAr || it.nameEn || 'منتج' : it.nameEn || it.nameAr || 'Item';
+          return `${idx + 1}. ${name} × ${it.quantity ?? 1} — ${it.lineTotal ?? it.unitPrice ?? '0'} ${cartData.summary?.currency ?? 'YER'}`;
+        });
+        const subtotal = cartData.summary?.subtotal ?? cartData.summary?.total ?? '0.00';
+        const currency = cartData.summary?.currency ?? 'YER';
+        const cartConfirmMsg =
+          lang === 'ar'
+            ? `مراجعة السلة قبل إدخال العنوان:\n${itemLines.join('\n')}\n\nالمجموع الفرعي: *${subtotal} ${currency}*\nهل تود تأكيد السلة والمتابعة؟`
+            : `Review your cart before entering your address:\n${itemLines.join('\n')}\n\nSubtotal: *${subtotal} ${currency}*\nWould you like to confirm your cart and continue?`;
+        await this.sendAndLogButtons(conversation.id, ev.waId, cartConfirmMsg, [
+          { id: 'confirm_cart', title: lang === 'ar' ? 'تأكيد السلة' : 'Confirm Cart' },
+          { id: 'edit_cart', title: lang === 'ar' ? 'تعديل السلة' : 'Edit Cart' },
+        ]);
+        await this.markEventProcessed(eventId);
+        return {};
+      }
+
+      const isConfirmCartTrigger =
+        ev.interactiveId === 'confirm_cart' ||
+        (currentOrderState === 'CART_CONFIRMATION' &&
+          /^(تأكيد|تاكيد|تأكيد السلة|تاكيد السلة|نعم|موافق|confirm|confirm cart|yes)$/i.test(ev.textBody.trim()));
+
+      if (isConfirmCartTrigger) {
         const directCtx = buildDirectCtx(false);
         const res = await this.tools.executeTool('calculate_cart', {}, directCtx);
         const cartData = (res.cart ?? {}) as { items?: unknown[] };
         if (!cartData.items?.length) {
+          await this.waCustomers.updateConversationDraft(conversation.id, { orderState: 'IDLE' }, {
+            status: WhatsAppConversationStatus.ACTIVE,
+            stage: 'IDLE',
+          });
           const emptyMsg =
             lang === 'ar'
-              ? 'سلتك فارغة حالياً. أضف منتجات أولاً ثم اضغط إتمام الطلب.'
-              : 'Your cart is empty. Add products first before checking out.';
+              ? 'سلتك فارغة حالياً. أرسل اسم المنتج الذي تود إضافته لبدء سلة جديدة.'
+              : 'Your cart is currently empty. Send a product name to start a new cart.';
           await this.sendAndLogText(conversation.id, ev.waId, emptyMsg);
           await this.markEventProcessed(eventId);
           return {};
@@ -535,9 +598,32 @@ export class WhatsAppService implements OnModuleInit {
         });
         const promptMsg =
           lang === 'ar'
-            ? 'ممتاز! لإتمام طلبك، يرجى إرسال عنوان التوصيل نصياً (المدينة، الحي، أقرب معلم) أو مشاركة موقعك عبر واتساب.'
-            : 'Great! To complete your order, please send your delivery address (city, area, landmark) or share your WhatsApp location pin.';
+            ? 'تم تأكيد السلة ✅\nلإتمام طلبك، يرجى إرسال عنوان التوصيل نصياً (المدينة، الحي، أقرب معلم) أو مشاركة موقعك عبر واتساب.'
+            : 'Cart confirmed ✅\nTo complete your order, please send your delivery address (city, area, landmark) or share your WhatsApp location pin.';
         await this.sendAndLogText(conversation.id, ev.waId, promptMsg);
+        await this.markEventProcessed(eventId);
+        return {};
+      }
+
+      const isEditCartTrigger =
+        ev.interactiveId === 'edit_cart' ||
+        (currentOrderState === 'CART_CONFIRMATION' &&
+          /^(تعديل|تعديل السلة|edit|edit cart)$/i.test(ev.textBody.trim()));
+
+      if (isEditCartTrigger) {
+        const nextDraft: WhatsAppDraftCheckout = {
+          ...draft,
+          orderState: 'CART_BUILDING',
+        };
+        await this.waCustomers.updateConversationDraft(conversation.id, nextDraft, {
+          status: WhatsAppConversationStatus.ACTIVE,
+          stage: 'CART_BUILDING',
+        });
+        const editMsg =
+          lang === 'ar'
+            ? 'يمكنك الآن تعديل سلتك كما تحب. أرسل اسم المنتج أو الكمية المطلوبة لإضافتها أو تعديلها.'
+            : 'You can now update your cart. Send the product name or quantity you want to add, update, or remove.';
+        await this.sendAndLogText(conversation.id, ev.waId, editMsg);
         await this.markEventProcessed(eventId);
         return {};
       }
@@ -566,11 +652,11 @@ export class WhatsAppService implements OnModuleInit {
             const msg =
               lang === 'ar'
                 ? useApprovalTool
-                  ? `تم رفع طلبك للاعتماد بنجاح!\nرقم الطلب: *${result.orderNumber}*\nالحالة: قيد الاعتماد\nالإجمالي: ${result.totalAmount} ${result.currency}\nشكراً لتسوقك من توريد بلس (tawreedpluse.ye).`
-                  : `تم تأكيد طلبك بنجاح!\nرقم الطلب: *${result.orderNumber}*\nالإجمالي: ${result.totalAmount} ${result.currency}\nشكراً لتسوقك من توريد بلس (tawreedpluse.ye).`
+                  ? `تم رفع طلبك للاعتماد بنجاح!\nرقم الطلب: *${result.orderNumber}*\nالحالة: قيد الاعتماد\nالإجمالي: ${result.totalAmount} ${result.currency}\n\nتم تفريغ السلة. إذا حاب تبدأ طلب جديد، أرسل اسم المنتج أو اطلب تصفح الكتالوج!`
+                  : `تم تأكيد طلبك بنجاح!\nرقم الطلب: *${result.orderNumber}*\nالإجمالي: ${result.totalAmount} ${result.currency}\n\nتم تفريغ السلة. إذا حاب تبدأ طلب جديد، أرسل اسم المنتج أو اطلب تصفح الكتالوج!`
                 : useApprovalTool
-                  ? `Your order has been submitted for approval!\nOrder Number: *${result.orderNumber}*\nStatus: Pending Approval\nTotal: ${result.totalAmount} ${result.currency}\nThank you for shopping with Tawreed Plus (tawreedpluse.ye).`
-                  : `Your order has been confirmed!\nOrder Number: *${result.orderNumber}*\nTotal: ${result.totalAmount} ${result.currency}\nThank you for shopping with Tawreed Plus (tawreedpluse.ye).`;
+                  ? `Your order has been submitted for approval!\nOrder Number: *${result.orderNumber}*\nStatus: Pending Approval\nTotal: ${result.totalAmount} ${result.currency}\n\nYour cart is now cleared. Send any product name to browse or add items to a new cart!`
+                  : `Your order has been confirmed!\nOrder Number: *${result.orderNumber}*\nTotal: ${result.totalAmount} ${result.currency}\n\nYour cart is now cleared. Send any product name to browse or add items to a new cart!`;
             await this.sendAndLogText(conversation.id, ev.waId, msg);
             if (typeof result.orderId === 'string') {
               await this.deliverInvoiceSafely(result.orderId, ev.waId);
@@ -728,6 +814,7 @@ export class WhatsAppService implements OnModuleInit {
         customerName: waCustomer.customer.fullName,
         conversationStatus: conversation.status,
         draftCheckout: draft,
+        hasRecentOrder: Boolean(conversation.lastOrderId),
         messageText: ev.textBody,
         interactiveId: ev.interactiveId,
         inlineImage,

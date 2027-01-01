@@ -102,6 +102,7 @@ export type NormalizedWebhookEvent = NormalizedInboundEvent | NormalizedStatusEv
 export type WhatsAppOrderState =
   | 'IDLE'
   | 'CART_BUILDING'
+  | 'CART_CONFIRMATION'
   | 'AWAITING_ADDRESS'
   | 'AWAITING_PAYMENT_METHOD'
   | 'AWAITING_CONFIRMATION'

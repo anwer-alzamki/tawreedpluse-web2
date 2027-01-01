@@ -1020,11 +1020,30 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
       messageType: 'INTERACTIVE',
       rawMessageType: 'interactive',
       supported: true,
-      textBody: 'إتمام الطلب',
-      interactiveId: 'checkout',
+      textBody: 'إكمال الطلب',
+      interactiveId: 'continue_checkout',
       raw: { id: 'wamid.chk', from: '967771918046' },
     };
     await (svc as any).processInboundEvent('ev-chk');
+    expect(convState.stage).toBe('CART_CONFIRMATION');
+    expect(sentButtons[1].buttons).toEqual([
+      { id: 'confirm_cart', title: 'تأكيد السلة' },
+      { id: 'edit_cart', title: 'تعديل السلة' },
+    ]);
+
+    currentEvent = {
+      kind: 'message',
+      dedupKey: 'msg:ccart',
+      externalMessageId: 'wamid.ccart',
+      waId: '967771918046',
+      messageType: 'INTERACTIVE',
+      rawMessageType: 'interactive',
+      supported: true,
+      textBody: 'تأكيد السلة',
+      interactiveId: 'confirm_cart',
+      raw: { id: 'wamid.ccart', from: '967771918046' },
+    };
+    await (svc as any).processInboundEvent('ev-ccart');
     expect(convState.stage).toBe('AWAITING_ADDRESS');
 
     currentEvent = {
@@ -1041,7 +1060,7 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
     };
     await (svc as any).processInboundEvent('ev-loc');
     expect(convState.stage).toBe('AWAITING_PAYMENT_METHOD');
-    expect(sentButtons[1].buttons.map((b) => b.id)).toEqual(['PAY_COD', 'PAY_KURAIMI', 'PAY_BANK_TRANSFER']);
+    expect(sentButtons[2].buttons.map((b) => b.id)).toEqual(['PAY_COD', 'PAY_KURAIMI', 'PAY_BANK_TRANSFER']);
 
     currentEvent = {
       kind: 'message',
@@ -1057,7 +1076,7 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
     };
     await (svc as any).processInboundEvent('ev-pay');
     expect(convState.stage).toBe('AWAITING_CONFIRMATION');
-    expect(sentButtons[2].buttons).toEqual([
+    expect(sentButtons[3].buttons).toEqual([
       { id: 'confirm_order', title: 'تأكيد الطلب' },
       { id: 'cancel_order', title: 'إلغاء الطلب' },
     ]);
