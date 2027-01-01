@@ -1043,12 +1043,9 @@ export class WhatsAppCommerceToolsService {
     );
 
     const approvalSubmission = args.approvalSubmission === true;
-    const nextStage = approvalSubmission ? 'SUBMITTED_FOR_APPROVAL' : 'IDLE';
+    const nextStage = 'IDLE';
     ctx.createdOrderId = created.id;
-    ctx.draftCheckout = {
-      orderState: approvalSubmission ? 'SUBMITTED_FOR_APPROVAL' : 'CONFIRMED',
-      draftOrderId: created.id,
-    };
+    ctx.draftCheckout = { orderState: 'IDLE' };
     await this.waCustomers.updateConversationDraft(ctx.conversationId, null, {
       status: WhatsAppConversationStatus.COMPLETED,
       stage: nextStage,

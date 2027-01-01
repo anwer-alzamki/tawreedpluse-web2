@@ -266,7 +266,8 @@ export class GeminiCommerceService {
     const maxCards = waCfg?.maxProductCards ?? 4;
 
     const allowOrderConfirmation =
-      input.conversationStatus === WhatsAppConversationStatus.AWAITING_CONFIRMATION &&
+      (input.conversationStatus === WhatsAppConversationStatus.AWAITING_CONFIRMATION ||
+        input.draftCheckout?.orderState === 'AWAITING_CONFIRMATION') &&
       isExplicitConfirmationMessage(input.messageText, input.interactiveId);
 
     const ctx: ToolExecutionContext = {
@@ -395,6 +396,26 @@ export class GeminiCommerceService {
   ): Promise<GeminiCommerceReply> {
     const cleaned = messageText.trim();
     const isAr = ctx.lang === 'ar';
+
+    if (ctx.allowOrderConfirmation && ctx.draftCheckout?.confirmationHash) {
+      const submitResult = await this.tools.executeTool('submit_order_for_approval', { confirmed: true }, ctx);
+      if (submitResult.ok === true) {
+        const orderNumber =
+          typeof submitResult.orderNumber === 'string' && submitResult.orderNumber.trim()
+            ? submitResult.orderNumber
+            : ctx.createdOrderId ?? '';
+        return {
+          replyText: isAr
+            ? `تم استلام وتأكيد طلبك بنجاح! رقم الطلب: ${orderNumber}. فريقنا سيقوم بمراجعته والتواصل معك قريباً.`
+            : `Your order has been submitted and confirmed! Order number: ${orderNumber}. Our team will review it and follow up with you shortly.`,
+          productCards: [],
+          quickAction: 'NONE',
+          draftCheckout: ctx.draftCheckout,
+          createdOrderId: ctx.createdOrderId,
+          usedFallback: true,
+        };
+      }
+    }
 
     if (cleaned.length >= 2) {
       const searchResult = await this.tools.executeTool('search_products', { query: cleaned, limit: maxCards }, ctx);

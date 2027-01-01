@@ -905,7 +905,7 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
         };
       }
       if (name === 'submit_order_for_approval' || name === 'confirm_order') {
-        convState.stage = 'SUBMITTED_FOR_APPROVAL';
+        convState.stage = 'IDLE';
         convState.status = 'COMPLETED';
         convState.draftCheckout = null;
         return {
@@ -1076,7 +1076,7 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
     };
     const confirmRes = await (svc as any).processInboundEvent('ev-cnf');
     expect(confirmRes).toEqual({ orderNumber: 'ORD-2027-0001' });
-    expect(convState.stage).toBe('SUBMITTED_FOR_APPROVAL');
+    expect(convState.stage).toBe('IDLE');
     expect(sentTexts.some((t) => t.includes('ORD-2027-0001'))).toBe(true);
 
     // Webhook retry idempotency: already-processed event is skipped without duplicate submission.

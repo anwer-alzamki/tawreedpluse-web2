@@ -361,18 +361,7 @@ export class WhatsAppService implements OnModuleInit {
         return { receiveOnly: true };
       }
 
-      if (await this.isDisplayNameBlocked()) {
-        this.logger.warn(
-          JSON.stringify({
-            event: 'whatsapp.auto_reply.circuit_open',
-            eventId,
-            conversationId: conversation.id,
-            reason: 'meta_131037_display_name_unapproved',
-          }),
-        );
-        await this.markEventProcessed(eventId);
-        return { receiveOnly: true };
-      }
+      const circuitOpen = await this.isDisplayNameBlocked();
 
       if (ev.supported === false) {
         await this.markEventProcessed(eventId);
@@ -713,6 +702,19 @@ export class WhatsAppService implements OnModuleInit {
         return {};
       }
 
+      if (circuitOpen) {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'whatsapp.auto_reply.circuit_open',
+            eventId,
+            conversationId: conversation.id,
+            reason: 'meta_131037_display_name_unapproved',
+          }),
+        );
+        await this.markEventProcessed(eventId);
+        return { receiveOnly: true };
+      }
+
       // Download inbound image if customer sent a product photo.
       let inlineImage: { mimeType: string; data: string } | undefined;
       if (ev.messageType === 'IMAGE' && ev.mediaId) {
@@ -809,6 +811,21 @@ export class WhatsAppService implements OnModuleInit {
   }
 
   private async sendAndLogText(conversationId: string, toWaId: string, text: string) {
+    if (await this.isDisplayNameBlocked()) {
+      await this.waCustomers.recordOutboundMessage({
+        conversationId,
+        type: WhatsAppMessageType.TEXT,
+        status: WhatsAppMessageStatus.FAILED,
+        textBody: text,
+        errorCode: '131037',
+        errorMessage: 'meta_131037_display_name_unapproved',
+      });
+      return {
+        status: 'FAILED' as const,
+        errorCode: '131037',
+        errorMessage: 'meta_131037_display_name_unapproved',
+      };
+    }
     const res = await this.waClient.sendText(toWaId, text);
     const is131037 = res.errorCode === '131037';
     if (is131037) await this.tripDisplayNameCircuitBreaker();
@@ -861,6 +878,22 @@ export class WhatsAppService implements OnModuleInit {
     bodyText: string,
     buttons: Array<{ id: string; title: string }>,
   ) {
+    if (await this.isDisplayNameBlocked()) {
+      await this.waCustomers.recordOutboundMessage({
+        conversationId,
+        type: WhatsAppMessageType.INTERACTIVE,
+        status: WhatsAppMessageStatus.FAILED,
+        textBody: bodyText,
+        payload: { buttons },
+        errorCode: '131037',
+        errorMessage: 'meta_131037_display_name_unapproved',
+      });
+      return {
+        status: 'FAILED' as const,
+        errorCode: '131037',
+        errorMessage: 'meta_131037_display_name_unapproved',
+      };
+    }
     const res = await this.waClient.sendInteractiveButtons(toWaId, bodyText, buttons, {
       footerText: 'tawreedpluse.ye',
     });
