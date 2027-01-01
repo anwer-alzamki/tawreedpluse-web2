@@ -28,7 +28,7 @@ import {
   type StorefrontChoice,
   type StorefrontOnboardingState,
 } from './storefront-onboarding';
-import { normalizeStorefrontPhone } from './storefront-phone';
+import { looksLikePhoneInput, normalizeStorefrontPhone } from './storefront-phone';
 import { WhatsAppOtpService } from './whatsapp-otp.service';
 import {
   STOREFRONT_READ_ONLY_TOOLS,
@@ -58,6 +58,7 @@ export interface StorefrontTurn {
   orderSummary?: StorefrontOrderSummaryView | null;
   createdOrder?: { id: string; orderNumber: string; status: string; totalAmount: string; currency: string } | null;
   authRequired?: boolean;
+  phoneRequired?: boolean;
   createdAt: string;
 }
 
@@ -472,6 +473,156 @@ export class StorefrontService {
       : dto.message;
 
     const trimmedEffective = effectiveMessage.trim();
+    let hasCapturedPhone = Boolean(effectiveCustomerId || conv.onboarding?.customerPhone);
+    if (!onboardingOutcome.shouldStartDiscovery && looksLikePhoneInput(trimmedEffective)) {
+      if (hasCapturedPhone) {
+        if (effectiveCustomerId && pricesUnlocked) {
+          const summaryRes = await this.tools.buildAuthoritativeSummary(ctx);
+          if (summaryRes.ok === true && summaryRes.summary) {
+            ctx.latestOrderSummary = summaryRes.summary as StorefrontOrderSummaryView;
+          }
+        }
+        const alreadySavedText =
+          lang === 'ar'
+            ? 'رقم هاتفك مسجل لدينا بالفعل ✅ يمكنك متابعة طلبك أو إضافة المنتجات إلى السلة مباشرة.'
+            : 'Your phone number is already saved ✅ You can continue your order or add products to your cart directly.';
+        const assistantTurn: StorefrontTurn = {
+          id: randomUUID(),
+          role: 'assistant',
+          text: alreadySavedText,
+          language: lang,
+          orderSummary: ctx.latestOrderSummary ?? null,
+          createdOrder: null,
+          createdAt: new Date().toISOString(),
+        };
+        conv.turns.push(userTurn, assistantTurn);
+        await this.saveConversation(conv);
+        const response: StorefrontChatResult = {
+          conversationId: conv.id,
+          guestSessionId,
+          language: lang,
+          usedFallback: false,
+          pricesUnlocked,
+          onboarding: conv.onboarding,
+          turn: assistantTurn,
+          recentProducts: conv.recentProducts,
+          orderSummary: ctx.latestOrderSummary ?? null,
+          createdOrder: null,
+        };
+        if (clientMessageId) {
+          await this.cache.set(idemCacheKey(ownerKey, clientMessageId), response, IDEM_TTL_SECONDS);
+        }
+        return response;
+      }
+
+      const normalizedPhone = normalizeStorefrontPhone(trimmedEffective);
+      if (!normalizedPhone) {
+        const invalidMsg =
+          lang === 'ar'
+            ? 'يرجى كتابة رقم هاتف صحيح مع رمز الدولة (مثال: +967771234567 أو 00967771234567).'
+            : 'Please enter a valid mobile number with country code (e.g. +967771234567 or 00967771234567).';
+        const assistantTurn: StorefrontTurn = {
+          id: randomUUID(),
+          role: 'assistant',
+          text: invalidMsg,
+          language: lang,
+          phoneRequired: true,
+          orderSummary: null,
+          createdOrder: null,
+          createdAt: new Date().toISOString(),
+        };
+        conv.turns.push(userTurn, assistantTurn);
+        await this.saveConversation(conv);
+        return {
+          conversationId: conv.id,
+          guestSessionId,
+          language: lang,
+          usedFallback: false,
+          pricesUnlocked,
+          onboarding: conv.onboarding,
+          turn: assistantTurn,
+          recentProducts: conv.recentProducts,
+          orderSummary: null,
+          createdOrder: null,
+        };
+      }
+
+      const existingMatch = await this.handleNewCustomerPhoneCheck(conv, lang, normalizedPhone);
+      if (existingMatch) {
+        pricesUnlocked = existingMatch.pricesUnlocked;
+        const assistantTurn: StorefrontTurn = {
+          id: randomUUID(),
+          role: 'assistant',
+          text: existingMatch.replyText,
+          language: lang,
+          ...(existingMatch.choices?.length === 2 ? { choices: existingMatch.choices } : {}),
+          orderSummary: null,
+          createdOrder: null,
+          createdAt: new Date().toISOString(),
+        };
+        conv.turns.push(userTurn, assistantTurn);
+        await this.saveConversation(conv);
+        return {
+          conversationId: conv.id,
+          guestSessionId,
+          language: lang,
+          usedFallback: false,
+          pricesUnlocked,
+          onboarding: conv.onboarding,
+          turn: assistantTurn,
+          recentProducts: conv.recentProducts,
+          orderSummary: null,
+          createdOrder: null,
+        };
+      }
+
+      conv.onboarding = {
+        ...(conv.onboarding ?? buildInitialOnboardingState()),
+        customerPhone: normalizedPhone,
+      };
+      await this.persistOnboardingProfile(customerId, guestSessionId, conv);
+      hasCapturedPhone = Boolean(customerId ?? conv.persistedCustomerId ?? conv.onboarding.customerPhone);
+      const nextCustomerId = customerId ?? conv.persistedCustomerId ?? null;
+      if (nextCustomerId && pricesUnlocked) {
+        ctx.customerId = nextCustomerId;
+        const summaryRes = await this.tools.buildAuthoritativeSummary(ctx);
+        if (summaryRes.ok === true && summaryRes.summary) {
+          ctx.latestOrderSummary = summaryRes.summary as StorefrontOrderSummaryView;
+        }
+      }
+      const savedMsg =
+        lang === 'ar'
+          ? 'تم تسجيل رقم هاتفك بنجاح ✅ يمكنك الآن إضافة المنتجات أو متابعة طلبك مباشرة.'
+          : 'Your phone number has been saved ✅ You can now add products or continue your order directly.';
+      const assistantTurn: StorefrontTurn = {
+        id: randomUUID(),
+        role: 'assistant',
+        text: savedMsg,
+        language: lang,
+        orderSummary: ctx.latestOrderSummary ?? null,
+        createdOrder: null,
+        createdAt: new Date().toISOString(),
+      };
+      conv.turns.push(userTurn, assistantTurn);
+      await this.saveConversation(conv);
+      const response: StorefrontChatResult = {
+        conversationId: conv.id,
+        guestSessionId,
+        language: lang,
+        usedFallback: false,
+        pricesUnlocked,
+        onboarding: conv.onboarding,
+        turn: assistantTurn,
+        recentProducts: conv.recentProducts,
+        orderSummary: ctx.latestOrderSummary ?? null,
+        createdOrder: null,
+      };
+      if (clientMessageId) {
+        await this.cache.set(idemCacheKey(ownerKey, clientMessageId), response, IDEM_TTL_SECONDS);
+      }
+      return response;
+    }
+
     const isGoToCartIntent =
       !onboardingOutcome.shouldStartDiscovery &&
       /^(?:الانتقال\s+(?:إلى|الى)\s+السلة(?:\s+والفاتورة)?|عرض\s+السلة|السلة\s+والفاتورة|go\s+to\s+cart(?:\s*(?:&|and)\s*invoice)?|view\s+cart)$/i.test(
@@ -557,7 +708,8 @@ export class StorefrontService {
       const verifiedName = sanitizeCustomerDisplayName(conv.onboarding.customerName) ?? sanitizeCustomerDisplayName(customerName);
       const stateSummary = JSON.stringify({
         authenticated: Boolean(effectiveCustomerId),
-        customerPhoneRegistered: Boolean(effectiveCustomerId || conv.onboarding?.customerPhone),
+        customerPhoneRegistered: hasCapturedPhone,
+        hasCapturedPhone,
         pricesUnlocked,
         customerName: verifiedName,
         businessName: conv.onboarding.businessName || undefined,
@@ -680,6 +832,13 @@ export class StorefrontService {
       conv.recentProducts = [c, ...conv.recentProducts.filter((p) => p.productId !== c.productId)].slice(0, 8);
     }
 
+    const phoneRequestedInText =
+      !hasCapturedPhone &&
+      (authRequired ||
+        /(?:يرجى\s+(?:تزويدي|كتابة|إدخال)\s+رقم\s+هاتفك|أدخل\s+رقم\s+هاتفك|share\s+your\s+(?:mobile\s+)?phone\s+number)/i.test(
+          replyText,
+        ));
+
     const assistantTurn: StorefrontTurn = {
       id: randomUUID(),
       role: 'assistant',
@@ -690,6 +849,7 @@ export class StorefrontService {
       orderSummary: ctx.latestOrderSummary ?? null,
       createdOrder: ctx.createdOrder ?? null,
       authRequired: authRequired || undefined,
+      phoneRequired: phoneRequestedInText || undefined,
       createdAt: new Date().toISOString(),
     };
 

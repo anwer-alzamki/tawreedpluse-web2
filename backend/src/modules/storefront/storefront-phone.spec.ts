@@ -12,6 +12,8 @@ describe('storefront-phone', () => {
     expect(normalizeStorefrontPhone('+967771234567')).toBe('+967771234567');
     expect(normalizeStorefrontPhone('+9670771234567')).toBe('+967771234567');
     expect(normalizeStorefrontPhone('00967771234567')).toBe('+967771234567');
+    expect(normalizeStorefrontPhone('00967771873938')).toBe('+967771873938');
+    expect(normalizeStorefrontPhone('9670771873938')).toBe('+967771873938');
     expect(normalizeStorefrontPhone('967771234567')).toBe('+967771234567');
     expect(normalizeStorefrontPhone('٧٧١٢٣٤٥٦٧')).toBe('+967771234567');
     expect(normalizeStorefrontPhone('0771 234 567')).toBe('+967771234567');
@@ -31,6 +33,7 @@ describe('storefront-phone', () => {
 
   it('detects phone-like input safely', () => {
     expect(looksLikePhoneInput('771234567')).toBe(true);
+    expect(looksLikePhoneInput('00967771873938')).toBe(true);
     expect(looksLikePhoneInput('+967 771 234 567')).toBe(true);
     expect(looksLikePhoneInput('أحمد علي')).toBe(false);
   });

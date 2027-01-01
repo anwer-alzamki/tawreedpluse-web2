@@ -67,7 +67,9 @@ export function normalizeStorefrontPhone(
   } else {
     const digits = cleaned.replace(/\D/g, '');
     if (!digits) return null;
-    if (digits.startsWith(cc) && digits.length >= cc.length + 8) {
+    if (digits.startsWith(`${cc}0`)) {
+      candidate = `+${cc}${digits.slice(cc.length + 1)}`;
+    } else if (digits.startsWith(cc) && digits.length >= cc.length + 8) {
       candidate = `+${digits}`;
     } else if (digits.startsWith('0')) {
       candidate = `+${cc}${digits.replace(/^0+/, '')}`;

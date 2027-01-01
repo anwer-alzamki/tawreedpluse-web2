@@ -82,6 +82,8 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
   const [orderSummary, setOrderSummary] = useState<StorefrontOrderSummary | null>(null);
   const [inputText, setInputText] = useState("");
   const [countryCode, setCountryCode] = useState("967");
+  const [inlinePhoneInput, setInlinePhoneInput] = useState("");
+  const [submittedPhoneTurns, setSubmittedPhoneTurns] = useState<Record<string, boolean>>({});
   const [isSending, setIsSending] = useState(false);
   const [lastFailedAttempt, setLastFailedAttempt] = useState<{ text: string; clientMessageId: string } | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -130,8 +132,15 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
     setDetailQty(1);
   };
 
+  const lastTurn = turns[turns.length - 1];
   const isPhoneInputStage =
-    onboardingStage === "awaiting_returning_phone" || onboardingStage === "awaiting_customer_phone";
+    onboardingStage === "awaiting_returning_phone" ||
+    onboardingStage === "awaiting_customer_phone" ||
+    Boolean(
+      lastTurn?.role === "assistant" &&
+        (lastTurn.phoneRequired || lastTurn.authRequired) &&
+        !submittedPhoneTurns[lastTurn.id],
+    );
 
   const handleSendMessage = async (textOverride?: string, retryClientMessageId?: string) => {
     const rawText = (textOverride ?? inputText).trim();
@@ -449,6 +458,57 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
                           );
                         })}
                       </div>
+                    )}
+
+                  {/* Inline Phone Number Input Bar */}
+                  {turn.id === lastTurn?.id &&
+                    turn.role === "assistant" &&
+                    (turn.phoneRequired || turn.authRequired) &&
+                    !submittedPhoneTurns[turn.id] && (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const formatted = formatInternationalPhoneInput(countryCode, inlinePhoneInput);
+                          if (!formatted || isSending) return;
+                          setSubmittedPhoneTurns((prev) => ({ ...prev, [turn.id]: true }));
+                          setInlinePhoneInput("");
+                          void handleSendMessage(formatted);
+                        }}
+                        className="flex w-full max-w-[88%] flex-wrap items-center gap-2 rounded-xl border border-border bg-card p-2.5 sm:max-w-[80%]"
+                      >
+                        <select
+                          value={countryCode}
+                          onChange={(e) => setCountryCode(e.target.value)}
+                          aria-label={copy.countryCodeLabel}
+                          disabled={isSending}
+                          dir="ltr"
+                          className="h-9 shrink-0 rounded-md border border-input bg-background px-2 text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                        >
+                          {COUNTRY_CALLING_CODES.map((opt) => (
+                            <option key={opt.code} value={opt.code}>
+                              {lang === "ar" ? opt.labelAr : opt.labelEn}
+                            </option>
+                          ))}
+                        </select>
+                        <Input
+                          type="tel"
+                          inputMode="tel"
+                          dir="ltr"
+                          value={inlinePhoneInput}
+                          onChange={(e) => setInlinePhoneInput(e.target.value)}
+                          placeholder={copy.returningPhonePlaceholder}
+                          aria-label={copy.returningPhonePlaceholder}
+                          disabled={isSending}
+                          className="h-9 min-w-[150px] flex-1"
+                        />
+                        <Button
+                          type="submit"
+                          size="sm"
+                          disabled={isSending || !inlinePhoneInput.trim()}
+                        >
+                          {copy.send}
+                        </Button>
+                      </form>
                     )}
 
                   {/* Inline Product Cards */}

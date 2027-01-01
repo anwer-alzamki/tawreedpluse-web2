@@ -82,6 +82,7 @@ export interface StorefrontTurn {
   orderSummary?: StorefrontOrderSummary | null;
   createdOrder?: StorefrontCreatedOrder | null;
   authRequired?: boolean;
+  phoneRequired?: boolean;
   createdAt: string;
 }
 

@@ -49,10 +49,13 @@ function normalizeArabicDigits(raw: string): string {
 }
 
 export function formatInternationalPhoneInput(countryCode: string, rawInput: string): string {
-  const ascii = normalizeArabicDigits(rawInput).trim();
+  const ascii = normalizeArabicDigits(rawInput).trim().replace(/[\s\-().]/g, "");
   if (!ascii) return "";
-  if (ascii.startsWith("+") || ascii.startsWith("00")) {
-    return ascii;
+  if (ascii.startsWith("+")) {
+    return `+${ascii.slice(1).replace(/\D/g, "")}`;
+  }
+  if (ascii.startsWith("00")) {
+    return `+${ascii.slice(2).replace(/\D/g, "")}`;
   }
   const cleanCountry = countryCode.replace(/\D/g, "") || "967";
   let digits = ascii.replace(/\D/g, "");
