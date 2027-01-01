@@ -7,7 +7,7 @@ import { DeliveryMethod, InvoiceDeliveryStatus, PaymentMethod, Prisma, Wholesale
 import { createHmac } from 'crypto';
 import { JWT_ACCEPTED_AUDIENCES, JWT_ACCEPTED_ISSUERS, JWT_AUDIENCE, JWT_ISSUER } from '../../common/types/principal';
 import { DEFAULT_DELIVERY_METHODS } from '../delivery/delivery.constants';
-import { detectMessageLanguage, isExplicitConfirmationMessage } from './gemini-commerce.service';
+import { COMMERCE_SYSTEM_PROMPT, detectMessageLanguage, isExplicitConfirmationMessage } from './gemini-commerce.service';
 import { InvoicePdfService } from './invoice-pdf.service';
 import { WhatsAppClient } from './whatsapp.client';
 import { WhatsAppWebhookController } from './whatsapp.controller';
@@ -1097,11 +1097,20 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
     expect(confirmRes).toEqual({ orderNumber: 'ORD-2027-0001' });
     expect(convState.stage).toBe('IDLE');
     expect(sentTexts.some((t) => t.includes('ORD-2027-0001'))).toBe(true);
+    for (const msg of sentTexts) {
+      expect(msg).not.toMatch(/https?:\/\/|\/login|تسجيل الدخول/i);
+    }
 
     // Webhook retry idempotency: already-processed event is skipped without duplicate submission.
     prismaMock.whatsAppWebhookEvent.updateMany.mockResolvedValueOnce({ count: 0 });
     const retryRes = await (svc as any).processInboundEvent('ev-cnf');
     expect(retryRes).toEqual({ skipped: true });
     expect(executeTool.mock.calls.filter((c) => c[0] === 'submit_order_for_approval')).toHaveLength(1);
+  });
+
+  it('COMMERCE_SYSTEM_PROMPT forbids external login/website redirects and enforces in-chat phone capture', () => {
+    expect(COMMERCE_SYSTEM_PROMPT).toContain('NEVER mention, direct, or link customers to a login page');
+    expect(COMMERCE_SYSTEM_PROMPT).toContain('ask for their phone number directly inside this chat');
+    expect(COMMERCE_SYSTEM_PROMPT).toContain('never ask a WhatsApp customer to log in or visit a website');
   });
 });

@@ -113,7 +113,8 @@ WEBSITE CONVERSATIONAL STOREFRONT CONTEXT:
 - If no relevant products are found or the request is ambiguous, ask one brief clarifying question. Only suggest alternatives that actually appeared in \`search_products\` results.
 - Never use a phone number or generic placeholder as the customer's name; if \`customerName\` is omitted in \`CURRENT_SESSION_STATE\`, omit the name naturally.
 - Never invent products, prices, stock, discounts, or offers that were not returned by a catalog tool, and respect backend price-gating (\`pricesHidden: true\`).
-- Never claim an order is confirmed unless \`confirm_order\` returned \`ok: true\` with a real \`orderNumber\`.`;
+- Never claim an order is confirmed unless \`confirm_order\` returned \`ok: true\` with a real \`orderNumber\`.
+- ALL actions happen strictly inside this chat: never direct or link the customer to a login page, account page, or external website. If a phone number or verification is required, ask for it directly inside this chat.`;
 
 @Injectable()
 export class StorefrontService {

@@ -280,8 +280,8 @@ export class StorefrontToolsService {
         errorCode: 'AUTH_REQUIRED',
         message:
           ctx.lang === 'ar'
-            ? 'يرجى تسجيل الدخول أو إنشاء حساب أولاً لحفظ الطلب ومتابعته.'
-            : 'Please sign in or create an account first to save and manage your order.',
+            ? 'يرجى تزويدنا برقم هاتفك (مع رمز الدولة مثل +967) هنا في المحادثة لحفظ الطلب ومتابعته.'
+            : 'Please share your mobile phone number (including country code such as +967) right here in this chat so we can save and track your order.',
       };
     }
 
