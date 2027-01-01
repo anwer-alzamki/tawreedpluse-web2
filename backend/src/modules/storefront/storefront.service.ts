@@ -116,7 +116,8 @@ WEBSITE CONVERSATIONAL STOREFRONT CONTEXT:
 - Never claim an order is confirmed unless \`confirm_order\` returned \`ok: true\` with a real \`orderNumber\`.
 - ALL actions happen strictly inside this chat: never direct or link the customer to a login page, account page, or external website. If a phone number or verification is required, ask for it directly inside this chat.
 - When the customer selects a product or confirms adding it (e.g., "أريد طلب..." or "نعم"), call \`add_to_cart\` immediately—do NOT ask again before calling \`add_to_cart\`, and do NOT repeat the same product in \`productIdsToShow\`.
-- After adding an item to the cart, ask concisely: "هل تريد إضافة منتج آخر أو الانتقال إلى السلة والفاتورة؟" (or English equivalent).`;
+- After adding an item to the cart, ask concisely: "هل تريد إضافة منتج آخر أو الانتقال إلى السلة والفاتورة؟" (or English equivalent).
+- If \`customerPhoneRegistered\` or \`authenticated\` is \`true\` in \`CURRENT_SESSION_STATE\`, the customer's phone number is ALREADY registered—NEVER ask for their phone number again.`;
 
 @Injectable()
 export class StorefrontService {
@@ -302,11 +303,12 @@ export class StorefrontService {
     const conv = await this.cache.get<StorefrontConversationState>(convCacheKey(ownerKey, conversationId));
     if (!conv) throw new NotFoundException('Conversation not found');
     const pricesUnlocked = computeBusinessQualified(conv.onboarding ?? {});
+    const effectiveCustomerId = customerId ?? conv.persistedCustomerId ?? null;
     let orderSummary: StorefrontOrderSummaryView | null = null;
-    if (customerId && pricesUnlocked) {
+    if (effectiveCustomerId && pricesUnlocked) {
       const ctx: WebsiteToolContext = {
         conversationId: conv.id,
-        customerId,
+        customerId: effectiveCustomerId,
         lang: conv.language,
         pricesUnlocked,
         allowOrderConfirmation: false,
@@ -445,12 +447,13 @@ export class StorefrontService {
       };
     }
 
+    const effectiveCustomerId = customerId ?? conv.persistedCustomerId ?? null;
     const allowOrderConfirmation =
       pricesUnlocked && Boolean(conv.draftCheckout.confirmationHash) && isExplicitConfirmationMessage(dto.message);
 
     const ctx: WebsiteToolContext = {
       conversationId: conv.id,
-      customerId,
+      customerId: effectiveCustomerId,
       lang,
       pricesUnlocked,
       allowOrderConfirmation,
@@ -481,7 +484,7 @@ export class StorefrontService {
       );
 
     if (isGoToCartIntent || isAddAnotherIntent) {
-      if (isGoToCartIntent && customerId && pricesUnlocked) {
+      if (isGoToCartIntent && effectiveCustomerId && pricesUnlocked) {
         const summaryRes = await this.tools.buildAuthoritativeSummary(ctx);
         if (summaryRes.ok === true && summaryRes.summary) {
           ctx.latestOrderSummary = summaryRes.summary as StorefrontOrderSummaryView;
@@ -553,7 +556,8 @@ export class StorefrontService {
 
       const verifiedName = sanitizeCustomerDisplayName(conv.onboarding.customerName) ?? sanitizeCustomerDisplayName(customerName);
       const stateSummary = JSON.stringify({
-        authenticated: Boolean(customerId),
+        authenticated: Boolean(effectiveCustomerId),
+        customerPhoneRegistered: Boolean(effectiveCustomerId || conv.onboarding?.customerPhone),
         pricesUnlocked,
         customerName: verifiedName,
         businessName: conv.onboarding.businessName || undefined,
@@ -567,7 +571,7 @@ export class StorefrontService {
         draftCheckout: ctx.draftCheckout,
       });
 
-      const activeTools = customerId && pricesUnlocked
+      const activeTools = effectiveCustomerId && pricesUnlocked
         ? STOREFRONT_TOOL_DEFINITIONS
         : STOREFRONT_TOOL_DEFINITIONS.filter((t) => STOREFRONT_READ_ONLY_TOOLS.has(t.name));
 
@@ -638,15 +642,20 @@ export class StorefrontService {
       }
     }
 
-    if (customerId && !ctx.latestOrderSummary && !ctx.createdOrder) {
+    if (effectiveCustomerId && !ctx.latestOrderSummary && !ctx.createdOrder) {
       const summaryRes = await this.tools.buildAuthoritativeSummary(ctx);
       if (summaryRes.ok === true && summaryRes.summary) {
         ctx.latestOrderSummary = summaryRes.summary as StorefrontOrderSummaryView;
       }
     }
 
+    const asksPostAddQuestion =
+      /(?:هل\s+تريد\s+إضافة\s+منتج\s+آخر\s+أو\s+الانتقال\s+إلى\s+السلة\s+والفاتورة|add\s+another\s+product\s+or\s+go\s+to\s+your\s+cart\s+and\s+invoice)/i.test(
+        replyText,
+      );
+
     let postAddChoices: StorefrontChoice[] | undefined;
-    if (cartMutated) {
+    if (cartMutated || asksPostAddQuestion) {
       const followUpQuestion =
         lang === 'ar'
           ? 'هل تريد إضافة منتج آخر أو الانتقال إلى السلة والفاتورة؟'
