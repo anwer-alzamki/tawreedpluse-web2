@@ -49,6 +49,7 @@ export interface OnboardingStepResult {
   checkNewCustomerPhone?: { normalizedPhone: string };
   verifyReturningOtp?: { otpCode: string };
   resendReturningOtp?: boolean;
+  checkInboundVerification?: boolean;
   shouldStartDiscovery?: boolean;
   profileUpdated?: boolean;
 }
@@ -69,11 +70,11 @@ export function buildStepChoices(stage: OnboardingStage, lang: Lang): Storefront
     case 'awaiting_returning_otp':
       return isAr
         ? [
-            { label: 'إعادة إرسال الرمز', value: 'إعادة إرسال الرمز' },
+            { label: 'تحققت من الإرسال', value: 'تحققت من الإرسال' },
             { label: 'تسجيل عميل جديد', value: 'تسجيل عميل جديد' },
           ]
         : [
-            { label: 'Resend code', value: 'Resend code' },
+            { label: 'I sent the message', value: 'I sent the message' },
             { label: 'Register as new customer', value: 'Register as new customer' },
           ];
     case 'awaiting_returning_retry':
@@ -227,8 +228,8 @@ export function buildStepPrompt(stage: OnboardingStage, lang: Lang, state: Store
 
     case 'awaiting_returning_otp':
       return isAr
-        ? 'إذا كانت البيانات المدخلة مطابقة لحساب مسجل لدينا، فسيتم إرسال رمز تحقق (OTP) مكوّن من 6 أرقام عبر واتساب.\n\nالرجاء إدخال رمز التحقق لإتمام استرجاع بيانات متجرك:'
-        : 'If the details match a registered account, a 6-digit verification code (OTP) will be sent via WhatsApp.\n\nPlease enter the verification code to restore your store profile:';
+        ? 'لتأكيد ملكية رقمك واسترجاع بياناتك، أرسل أي رسالة من رقمك عبر واتساب إلى الرقم +1 (555) 983-8579 عبر الزر أدناه، ثم اضغط «تحققت من الإرسال»:'
+        : 'To verify ownership of your number and restore your profile, send any WhatsApp message from your number to +1 (555) 983-8579 using the button below, then tap "I sent the message":';
 
     case 'awaiting_returning_retry':
       return isAr
@@ -623,6 +624,15 @@ export function processOnboardingTurn(params: {
           replyText: buildStepPrompt('awaiting_customer_name', lang, next),
         };
       }
+      const CHECK_INBOUND_RE =
+        /^(?:تحققت\s*من\s*الإرسال|تحققت\s*من\s*الارسال|تم\s*الإرسال|تم\s*الارسال|أرسلت\s*الرسالة|ارسلت\s*الرسالة|i\s*sent\s*(?:the\s*)?message|check\s*verification|verified)[!.،؟?\s]*$/i;
+      if (CHECK_INBOUND_RE.test(trimmed)) {
+        return {
+          nextState: next,
+          handled: true,
+          checkInboundVerification: true,
+        };
+      }
       const RESEND_OTP_RE =
         /^(?:إعادة\s*إرسال\s*الرمز|اعادة\s*ارسال\s*الرمز|أرسل\s*الرمز\s*مجدداً|resend\s*code|resend\s*otp|resend)[!.،؟?\s]*$/i;
       if (RESEND_OTP_RE.test(trimmed)) {
@@ -639,8 +649,8 @@ export function processOnboardingTurn(params: {
           nextState: next,
           handled: true,
           replyText: isAr
-            ? 'يرجى إدخال رمز التحقق المكوّن من 6 أرقام الذي وصلك عبر واتساب، أو اختيار «إعادة إرسال الرمز».'
-            : 'Please enter the 6-digit verification code sent to your WhatsApp, or choose "Resend code".',
+            ? 'يرجى إرسال أي رسالة واتساب إلى +1 (555) 983-8579 عبر الزر أدناه، ثم الضغط على «تحققت من الإرسال».'
+            : 'Please send any WhatsApp message to +1 (555) 983-8579 using the button below, then tap "I sent the message".',
           choices: buildStepChoices('awaiting_returning_otp', lang),
         };
       }

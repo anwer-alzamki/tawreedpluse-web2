@@ -67,6 +67,8 @@ export interface StorefrontTurn {
   createdOrder?: { id: string; orderNumber: string; status: string; totalAmount: string; currency: string } | null;
   authRequired?: boolean;
   phoneRequired?: boolean;
+  verificationUrl?: string;
+  verificationPhoneDisplay?: string;
   createdAt: string;
 }
 
@@ -384,15 +386,23 @@ export class StorefrontService {
       createdAt: new Date().toISOString(),
     };
 
-    const returningAction = onboardingOutcome.checkNewCustomerPhone
+    const returningAction: {
+      replyText: string;
+      pricesUnlocked: boolean;
+      choices?: StorefrontChoice[];
+      verificationUrl?: string;
+      verificationPhoneDisplay?: string;
+    } | null = onboardingOutcome.checkNewCustomerPhone
       ? await this.handleNewCustomerPhoneCheck(conv, lang, onboardingOutcome.checkNewCustomerPhone.normalizedPhone)
       : onboardingOutcome.lookupReturningCustomer
         ? await this.handleReturningCustomerLookup(conv, lang, onboardingOutcome.lookupReturningCustomer)
-        : onboardingOutcome.verifyReturningOtp
-          ? await this.handleReturningOtpVerify(conv, lang, onboardingOutcome.verifyReturningOtp.otpCode)
-          : onboardingOutcome.resendReturningOtp
-            ? await this.handleReturningOtpResend(conv, lang)
-            : null;
+        : onboardingOutcome.checkInboundVerification
+          ? await this.handleInboundVerificationCheck(conv, lang)
+          : onboardingOutcome.verifyReturningOtp
+            ? await this.handleReturningOtpVerify(conv, lang, onboardingOutcome.verifyReturningOtp.otpCode)
+            : onboardingOutcome.resendReturningOtp
+              ? await this.handleReturningOtpResend(conv, lang)
+              : null;
 
     if (returningAction) {
       pricesUnlocked = returningAction.pricesUnlocked;
@@ -402,6 +412,10 @@ export class StorefrontService {
         text: returningAction.replyText,
         language: lang,
         ...(returningAction.choices?.length ? { choices: returningAction.choices } : {}),
+        ...(returningAction.verificationUrl ? { verificationUrl: returningAction.verificationUrl } : {}),
+        ...(returningAction.verificationPhoneDisplay
+          ? { verificationPhoneDisplay: returningAction.verificationPhoneDisplay }
+          : {}),
         orderSummary: null,
         createdOrder: null,
         createdAt: new Date().toISOString(),
@@ -1292,7 +1306,13 @@ export class StorefrontService {
     conv: StorefrontConversationState,
     lang: Lang,
     normalizedPhone: string,
-  ): Promise<{ replyText: string; pricesUnlocked: boolean; choices?: StorefrontChoice[] }> {
+  ): Promise<{
+    replyText: string;
+    pricesUnlocked: boolean;
+    choices?: StorefrontChoice[];
+    verificationUrl?: string;
+    verificationPhoneDisplay?: string;
+  }> {
     const existingCustomer =
       normalizedPhone && typeof this.prisma?.customer?.findFirst === 'function'
         ? await this.prisma.customer.findFirst({
@@ -1302,15 +1322,19 @@ export class StorefrontService {
         : null;
 
     if (existingCustomer) {
-      // Existing customer detected: pause new registration and initiate WhatsApp OTP
+      // Existing customer detected: pause new registration and initiate inbound WhatsApp proof-of-ownership
       // without disclosing whether the phone belongs to an existing customer.
+      let verificationUrl: string | undefined;
+      let verificationPhoneDisplay: string | undefined;
       if (this.whatsAppOtp) {
-        await this.whatsAppOtp.issueAndSendOtp({
+        const challenge = await this.whatsAppOtp.issueInboundVerificationChallenge({
           ownerKey: conv.ownerKey,
           conversationId: conv.id,
           customerId: existingCustomer.id,
-          phone: normalizedPhone,
+          normalizedPhone,
         });
+        verificationUrl = challenge.waMeUrl;
+        verificationPhoneDisplay = challenge.displayPhone;
       }
       const nextState: StorefrontOnboardingState = {
         ...(conv.onboarding ?? {}),
@@ -1324,6 +1348,8 @@ export class StorefrontService {
         replyText: buildStepPrompt('awaiting_returning_otp', lang, nextState),
         pricesUnlocked: false,
         choices: buildStepChoices('awaiting_returning_otp', lang),
+        verificationUrl,
+        verificationPhoneDisplay,
       };
     }
 
@@ -1347,7 +1373,13 @@ export class StorefrontService {
     conv: StorefrontConversationState,
     lang: Lang,
     lookup: { name: string; normalizedPhone: string },
-  ): Promise<{ replyText: string; pricesUnlocked: boolean; choices?: StorefrontChoice[] }> {
+  ): Promise<{
+    replyText: string;
+    pricesUnlocked: boolean;
+    choices?: StorefrontChoice[];
+    verificationUrl?: string;
+    verificationPhoneDisplay?: string;
+  }> {
     const attemptKey = `storefront:id-attempt:${conv.ownerKey}`;
     const attempts = await this.cache.increment(attemptKey, 15 * 60);
 
@@ -1381,17 +1413,21 @@ export class StorefrontService {
       Boolean(existingCustomer) &&
       existingCustomer!.fullName.trim().toLowerCase() === lookup.name.trim().toLowerCase();
 
-    if (existingCustomer && nameMatches && normalizedPhone && this.whatsAppOtp) {
-      await this.whatsAppOtp.issueAndSendOtp({
+    let verificationUrl: string | undefined;
+    let verificationPhoneDisplay: string | undefined;
+    if (this.whatsAppOtp && normalizedPhone) {
+      const challenge = await this.whatsAppOtp.issueInboundVerificationChallenge({
         ownerKey: conv.ownerKey,
         conversationId: conv.id,
-        customerId: existingCustomer.id,
-        phone: normalizedPhone,
+        customerId: existingCustomer && nameMatches ? existingCustomer.id : null,
+        normalizedPhone,
       });
+      verificationUrl = challenge.waMeUrl;
+      verificationPhoneDisplay = challenge.displayPhone;
     }
 
     // Always transition to awaiting_returning_otp with an identical generic prompt
-    // so customer existence is never revealed before OTP verification.
+    // so customer existence is never revealed before inbound WhatsApp verification.
     const nextState: StorefrontOnboardingState = {
       ...(conv.onboarding ?? {}),
       stage: 'awaiting_returning_otp',
@@ -1402,7 +1438,87 @@ export class StorefrontService {
       replyText: buildStepPrompt('awaiting_returning_otp', lang, nextState),
       pricesUnlocked: false,
       choices: buildStepChoices('awaiting_returning_otp', lang),
+      verificationUrl,
+      verificationPhoneDisplay,
     };
+  }
+
+  private async handleInboundVerificationCheck(
+    conv: StorefrontConversationState,
+    lang: Lang,
+  ): Promise<{
+    replyText: string;
+    pricesUnlocked: boolean;
+    choices?: StorefrontChoice[];
+    verificationUrl?: string;
+    verificationPhoneDisplay?: string;
+  }> {
+    if (!this.whatsAppOtp) {
+      const nextState: StorefrontOnboardingState = {
+        ...(conv.onboarding ?? {}),
+        stage: 'awaiting_returning_retry',
+        businessQualified: false,
+      };
+      conv.onboarding = nextState;
+      return {
+        replyText:
+          lang === 'ar'
+            ? 'تعذر التحقق من الرسالة حالياً. يمكنك إعادة المحاولة أو التسجيل كعميل جديد.'
+            : 'Unable to check verification right now. Please try again or register as a new customer.',
+        pricesUnlocked: false,
+        choices: buildStepChoices('awaiting_returning_retry', lang),
+      };
+    }
+
+    const status = await this.whatsAppOtp.checkInboundVerificationStatus(conv.ownerKey, conv.id);
+    if (!status.ok || !status.customerId) {
+      const nextState: StorefrontOnboardingState = {
+        ...(conv.onboarding ?? {}),
+        stage: 'awaiting_returning_otp',
+        businessQualified: false,
+      };
+      conv.onboarding = nextState;
+      return {
+        replyText:
+          lang === 'ar'
+            ? 'لم تصلنا رسالة التحقق عبر واتساب بعد إلى الرقم +1 (555) 983-8579.\n\nاضغط على زر «إرسال رسالة واتساب» أدناه وأرسل الرسالة الجاهزة كما هي، ثم اضغط «تحققت من الإرسال».'
+            : 'We have not received your WhatsApp verification message to +1 (555) 983-8579 yet.\n\nTap the "Send WhatsApp message" button below and send the pre-filled message, then tap "I sent the message".',
+        pricesUnlocked: false,
+        choices: buildStepChoices('awaiting_returning_otp', lang),
+        verificationUrl: status.waMeUrl,
+        verificationPhoneDisplay: status.waMeUrl ? '+1 (555) 983-8579' : undefined,
+      };
+    }
+
+    const existingCustomer = this.prisma
+      ? await this.prisma.customer.findFirst({
+          where: { id: status.customerId, deletedAt: null },
+          select: {
+            id: true,
+            fullName: true,
+            businessName: true,
+            city: true,
+            isWholesaleBuyer: true,
+            qualificationNotes: true,
+          },
+        })
+      : null;
+
+    if (!existingCustomer) {
+      const nextState: StorefrontOnboardingState = {
+        ...(conv.onboarding ?? {}),
+        stage: 'awaiting_returning_retry',
+        businessQualified: false,
+      };
+      conv.onboarding = nextState;
+      return {
+        replyText: buildStepPrompt('awaiting_returning_retry', lang, nextState),
+        pricesUnlocked: false,
+        choices: buildStepChoices('awaiting_returning_retry', lang),
+      };
+    }
+
+    return this.restoreReturningCustomerProfile(conv, lang, existingCustomer, status.normalizedPhone);
   }
 
   private async handleReturningOtpVerify(
@@ -1497,6 +1613,22 @@ export class StorefrontService {
       };
     }
 
+    return this.restoreReturningCustomerProfile(conv, lang, existingCustomer, verification.normalizedPhone);
+  }
+
+  private async restoreReturningCustomerProfile(
+    conv: StorefrontConversationState,
+    lang: Lang,
+    existingCustomer: {
+      id: string;
+      fullName: string;
+      businessName: string | null;
+      city: string | null;
+      isWholesaleBuyer: boolean | null;
+      qualificationNotes: string | null;
+    },
+    normalizedPhone?: string,
+  ): Promise<{ replyText: string; pricesUnlocked: boolean; choices?: StorefrontChoice[] }> {
     let notesBusinessActivity: string | undefined;
     let notesPurchasingType: 'wholesale' | 'retail' | 'personal' | undefined;
     if (existingCustomer.qualificationNotes) {
@@ -1535,7 +1667,7 @@ export class StorefrontService {
     const restoredState: StorefrontOnboardingState = {
       stage: 'onboarding_completed',
       customerName: existingCustomer.fullName.trim(),
-      customerPhone: verification.normalizedPhone,
+      customerPhone: normalizedPhone,
       phoneVerified: true,
       businessName: existingCustomer.businessName?.trim() || undefined,
       businessLocation: existingCustomer.city?.trim() || undefined,

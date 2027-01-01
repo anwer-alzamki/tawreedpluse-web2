@@ -1,7 +1,11 @@
 import { ConfigService } from '@nestjs/config';
 import type { CacheService } from '../../common/cache/cache.service';
 import type { WhatsAppClient } from '../whatsapp/whatsapp.client';
-import { WhatsAppOtpService, type StoredOtpChallenge } from './whatsapp-otp.service';
+import {
+  WhatsAppOtpService,
+  confirmInboundVerificationChallenge,
+  type StoredOtpChallenge,
+} from './whatsapp-otp.service';
 
 describe('WhatsAppOtpService', () => {
   let cacheMap: Map<string, unknown>;
@@ -431,5 +435,46 @@ describe('WhatsAppOtpService', () => {
     } finally {
       process.env.NODE_ENV = prevEnv;
     }
+  });
+
+  it('inbound verification: issues wa.me URL, confirms via webhook without outbound sends, and enforces single-use + token matching', async () => {
+    const challenge = await service.issueInboundVerificationChallenge({
+      ownerKey: 'guest:inb-1',
+      conversationId: 'conv-inb-1',
+      customerId: 'cust-inb-1',
+      normalizedPhone: '+967771234567',
+    });
+
+    expect(challenge.displayPhone).toBe('+1 (555) 983-8579');
+    expect(challenge.waMeUrl).toBe(`https://wa.me/15559838579?text=VERIFY-${challenge.shortToken}`);
+
+    // Pending before inbound webhook arrives
+    const beforeWebhook = await service.checkInboundVerificationStatus('guest:inb-1', 'conv-inb-1');
+    expect(beforeWebhook.ok).toBe(false);
+    expect(beforeWebhook.waMeUrl).toBe(challenge.waMeUrl);
+
+    // Mismatched VERIFY-* token is rejected
+    const wrongToken = await confirmInboundVerificationChallenge(cacheMock, '+967771234567', 'VERIFY-WRONGTKN');
+    expect(wrongToken.matched).toBe(false);
+
+    // Correct token confirms challenge
+    const matched = await confirmInboundVerificationChallenge(
+      cacheMock,
+      '967771234567',
+      `verify-${challenge.shortToken.toLowerCase()}`,
+    );
+    expect(matched.matched).toBe(true);
+
+    // First status check succeeds and consumes challenge
+    const verified = await service.checkInboundVerificationStatus('guest:inb-1', 'conv-inb-1');
+    expect(verified).toEqual({
+      ok: true,
+      customerId: 'cust-inb-1',
+      normalizedPhone: '+967771234567',
+    });
+
+    // Single-use: second check fails
+    const replay = await service.checkInboundVerificationStatus('guest:inb-1', 'conv-inb-1');
+    expect(replay.ok).toBe(false);
   });
 });

@@ -459,36 +459,43 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
         where: { phone: '+967771234567', deletedAt: null },
       }),
     );
-    expect(sendTemplateSpy).toHaveBeenCalledTimes(1);
+    expect(sendTemplateSpy).not.toHaveBeenCalled();
     expect(r3.onboarding.stage).toBe('awaiting_returning_otp');
     expect(r3.pricesUnlocked).toBe(false);
     expect(r3.turn.text).not.toContain('Aden Stationery');
+    expect(r3.turn.verificationUrl).toMatch(/^https:\/\/wa\.me\/15559838579\?text=VERIFY-[A-Z0-9]+$/);
+    expect(r3.turn.verificationPhoneDisplay).toBe('+1 (555) 983-8579');
 
-    // Wrong OTP does not unlock prices or restore profile
-    const sentComponents = sendTemplateSpy.mock.calls[0][3] as Array<{ parameters: Array<{ text: string }> }>;
-    const otpCode = sentComponents[0].parameters[0].text;
-    const wrongOtp = otpCode === '123456' ? '654321' : '123456';
-
-    const wrongRes = await service.chat(null, null, {
+    // Checking before webhook inbound message arrives keeps prices locked
+    const pendingRes = await service.chat(null, null, {
       conversationId: r1.conversationId,
       guestSessionId: r1.guestSessionId,
-      message: wrongOtp,
+      message: 'I sent the message',
       language: 'en',
     });
-    expect(wrongRes.onboarding.stage).toBe('awaiting_returning_otp');
-    expect(wrongRes.pricesUnlocked).toBe(false);
+    expect(pendingRes.onboarding.stage).toBe('awaiting_returning_otp');
+    expect(pendingRes.pricesUnlocked).toBe(false);
+    expect(pendingRes.turn.verificationUrl).toBe(r3.turn.verificationUrl);
 
-    // Correct OTP restores profile and unlocks business pricing
+    // Webhook auto-confirms inbound WhatsApp message -> "I sent the message" restores profile
+    const shortToken = r3.turn.verificationUrl!.split('VERIFY-')[1];
+    const confirmed = await (service as any).whatsAppOtp.confirmInboundVerificationFromWebhook(
+      '+967771234567',
+      `VERIFY-${shortToken}`,
+    );
+    expect(confirmed.matched).toBe(true);
+
     const okRes = await service.chat(null, null, {
       conversationId: r1.conversationId,
       guestSessionId: r1.guestSessionId,
-      message: otpCode,
+      message: 'I sent the message',
       language: 'en',
     });
     expect(customerUpsertSpy).not.toHaveBeenCalled();
     expect(okRes.onboarding.stage).toBe('onboarding_completed');
     expect(okRes.pricesUnlocked).toBe(true);
     expect(okRes.turn.text).toContain('Aden Stationery');
+    expect(okRes.turn.choices).toHaveLength(3);
   });
 
   it('16. Returns identical generic OTP prompt on name mismatch or missing phone without revealing customer existence', async () => {
@@ -604,7 +611,8 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
     expect(existingHit.onboarding.stage).toBe('awaiting_returning_otp');
     expect(existingHit.pricesUnlocked).toBe(false);
     expect(existingHit.turn.text).not.toContain('متجر الهدى');
-    expect(sendTemplateSpy).toHaveBeenCalledTimes(1);
+    expect(existingHit.turn.verificationUrl).toMatch(/^https:\/\/wa\.me\/15559838579\?text=VERIFY-[A-Z0-9]+$/);
+    expect(sendTemplateSpy).not.toHaveBeenCalled();
   });
 
   it('20. Infers business activity from Arabic and English business names automatically', () => {

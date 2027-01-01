@@ -1174,4 +1174,116 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
     expect(COMMERCE_SYSTEM_PROMPT).toContain('ask for their phone number directly inside this chat');
     expect(COMMERCE_SYSTEM_PROMPT).toContain('never ask a WhatsApp customer to log in or visit a website');
   });
+
+  it('auto-confirms inbound VERIFY-* challenge in processInboundEvent without outbound Meta sends when #131037 circuit is open', async () => {
+    const cacheStore = new Map<string, unknown>();
+    const cacheMock = {
+      get: jest.fn(async (k: string) => cacheStore.get(k) ?? null),
+      set: jest.fn(async (k: string, v: unknown) => {
+        cacheStore.set(k, v);
+      }),
+      del: jest.fn(async (k: string) => {
+        cacheStore.delete(k);
+      }),
+    } as any;
+    const { WhatsAppOtpService } = await import('../storefront/whatsapp-otp.service');
+    const otpSvc = new WhatsAppOtpService(
+      cacheMock,
+      { get: jest.fn(() => ({ phoneNumberId: '1487778661096002' })) } as any,
+      { canSend: false } as any,
+    );
+    const challenge = await otpSvc.issueInboundVerificationChallenge({
+      ownerKey: 'guest:verify-1',
+      conversationId: 'conv-verify-1',
+      customerId: 'cust-verify-1',
+      normalizedPhone: '+967771918046',
+    });
+    expect(challenge.waMeUrl).toBe(`https://wa.me/15559838579?text=VERIFY-${challenge.shortToken}`);
+
+    // Open #131037 circuit breaker
+    cacheStore.set('wa:circuit:131037:1487778661096002', { blocked: true });
+
+    const sendTextMock = jest.fn();
+    const prismaMock: any = {
+      whatsAppWebhookEvent: {
+        findUnique: jest.fn(async () => ({
+          id: 'ev-verify-1',
+          payload: {
+            kind: 'message',
+            dedupKey: 'msg:verify1',
+            externalMessageId: 'wamid.verify.1',
+            waId: '967771918046',
+            messageType: 'TEXT',
+            rawMessageType: 'text',
+            supported: true,
+            textBody: `VERIFY-${challenge.shortToken}`,
+            raw: { id: 'wamid.verify.1', from: '967771918046' },
+          },
+          processedAt: null,
+        })),
+        updateMany: jest.fn(async () => ({ count: 1 })),
+        update: jest.fn(async () => ({})),
+      },
+      whatsAppConversation: {
+        upsert: jest.fn(async () => ({ id: 'wa-conv-v1', customerId: null })),
+        update: jest.fn(async () => ({})),
+      },
+      whatsAppMessage: {
+        findUnique: jest.fn(async () => null),
+        create: jest.fn(async () => ({ id: 'wa-msg-v1' })),
+      },
+      customer: {
+        findFirst: jest.fn(async () => null),
+      },
+      systemSetting: {
+        findUnique: jest.fn(async () => null),
+      },
+    };
+
+    const waCustomersMock: any = {
+      resolveOrCreate: jest.fn(async () => ({ id: 'wc-v1', customerId: null, locale: 'ar' })),
+      getOrCreateConversation: jest.fn(async () => ({ id: 'wa-conv-v1', status: 'OPEN', stage: 'IDLE', draftCheckout: null })),
+      updateLocale: jest.fn(async () => ({})),
+      recordInboundMessage: jest.fn(async () => ({})),
+    };
+
+    const svc = new WhatsAppService(
+      prismaMock,
+      {
+        get: jest.fn(() => ({
+          enabled: true,
+          autoReplyEnabled: true,
+          phoneNumberId: '1487778661096002',
+        })),
+      } as any,
+      cacheMock,
+      { enqueue: jest.fn() } as any,
+      { canSend: true, sendText: sendTextMock, markAsRead: jest.fn(async () => undefined) } as any,
+      waCustomersMock,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      { handleInboundGate: jest.fn(async () => ({ handled: false })) } as any,
+      {} as any,
+    );
+
+    const res = await (svc as any).processInboundEvent('ev-verify-1');
+    expect(res).toEqual({ verifiedInbound: true });
+
+    // Outbound Meta send must NOT be triggered while #131037 circuit is open
+    expect(sendTextMock).not.toHaveBeenCalled();
+
+    // First status check succeeds and consumes the single-use challenge
+    const firstCheck = await otpSvc.checkInboundVerificationStatus('guest:verify-1', 'conv-verify-1');
+    expect(firstCheck).toEqual({
+      ok: true,
+      customerId: 'cust-verify-1',
+      normalizedPhone: '+967771918046',
+    });
+
+    // Replay check fails because the challenge was consumed
+    const replayCheck = await otpSvc.checkInboundVerificationStatus('guest:verify-1', 'conv-verify-1');
+    expect(replayCheck.ok).toBe(false);
+  });
 });

@@ -40,6 +40,7 @@ import { InvoicePdfService } from './invoice-pdf.service';
 import { WhatsAppClient } from './whatsapp.client';
 import { WhatsAppCommerceToolsService, type ToolExecutionContext } from './whatsapp-commerce.tools';
 import { WhatsAppCustomerService } from './whatsapp-customer.service';
+import { confirmInboundVerificationChallenge } from '../storefront/whatsapp-otp.service';
 import { WholesaleQualificationService } from './wholesale-qualification.service';
 import {
   isValidMetaPayloadShape,
@@ -287,7 +288,7 @@ export class WhatsAppService implements OnModuleInit {
 
   async processInboundEvent(
     eventId: string,
-  ): Promise<{ skipped?: boolean; blockedUnverified?: boolean; receiveOnly?: boolean; unsupportedType?: string; orderNumber?: string }> {
+  ): Promise<{ skipped?: boolean; blockedUnverified?: boolean; receiveOnly?: boolean; unsupportedType?: string; orderNumber?: string; verifiedInbound?: boolean }> {
     const claimed = await this.prisma.whatsAppWebhookEvent.updateMany({
       where: {
         id: eventId,
@@ -338,6 +339,17 @@ export class WhatsAppService implements OnModuleInit {
           ...(ev.timestampIso ? { timestampIso: ev.timestampIso } : {}),
         },
       });
+
+      const inboundVerify = await confirmInboundVerificationChallenge(
+        this.cache,
+        ev.waId,
+        ev.textBody,
+        this.logger,
+      );
+      if (inboundVerify.matched && /^VERIFY-/i.test(ev.textBody.trim())) {
+        await this.markEventProcessed(eventId);
+        return { verifiedInbound: true };
+      }
 
       const controls = await this.getStoredControls();
       const receiveOnly = !(this.canAutoReply() && this.waClient.canSend && controls.autoReplyEnabled);
