@@ -1732,6 +1732,23 @@ export class StorefrontService {
     return res;
   }
 
+  private buildPhoneLookupVariants(normalizedPhone: string): string[] {
+    const variants = new Set<string>();
+    const clean = normalizedPhone.trim();
+    if (!clean) return [];
+    variants.add(clean);
+    const digits = clean.replace(/^\+/, '');
+    if (digits) {
+      variants.add(digits);
+      variants.add(`00${digits}`);
+      if (digits.startsWith('967') && digits.length === 12) {
+        variants.add(digits.slice(3));
+        variants.add(`0${digits.slice(3)}`);
+      }
+    }
+    return Array.from(variants);
+  }
+
   private async handleNewCustomerPhoneCheck(
     conv: StorefrontConversationState,
     lang: Lang,
@@ -1743,10 +1760,11 @@ export class StorefrontService {
     verificationUrl?: string;
     verificationPhoneDisplay?: string;
   }> {
+    const phoneVariants = normalizedPhone ? this.buildPhoneLookupVariants(normalizedPhone) : [];
     const existingCustomer =
-      normalizedPhone && typeof this.prisma?.customer?.findFirst === 'function'
+      phoneVariants.length && typeof this.prisma?.customer?.findFirst === 'function'
         ? await this.prisma.customer.findFirst({
-            where: { phone: normalizedPhone, deletedAt: null },
+            where: { phone: { in: phoneVariants }, deletedAt: null },
             select: { id: true, fullName: true },
           })
         : null;
@@ -1832,26 +1850,14 @@ export class StorefrontService {
     }
 
     const normalizedPhone = normalizeStorefrontPhone(lookup.normalizedPhone);
+    const phoneVariants = normalizedPhone ? this.buildPhoneLookupVariants(normalizedPhone) : [];
     const existingCustomer =
-      normalizedPhone && this.prisma
+      phoneVariants.length && this.prisma
         ? await this.prisma.customer.findFirst({
-            where: { phone: normalizedPhone, deletedAt: null },
+            where: { phone: { in: phoneVariants }, deletedAt: null },
             select: { id: true, fullName: true },
           })
         : null;
-
-    const normalizeNameForLookup = (value: string) =>
-      value
-        .trim()
-        .toLowerCase()
-        .replace(/[أإآ]/g, 'ا')
-        .replace(/ة/g, 'ه')
-        .replace(/ى/g, 'ي')
-        .replace(/\s+/g, ' ');
-
-    const nameMatches =
-      Boolean(existingCustomer) &&
-      normalizeNameForLookup(existingCustomer!.fullName) === normalizeNameForLookup(lookup.name);
 
     let verificationUrl: string | undefined;
     let verificationPhoneDisplay: string | undefined;
@@ -1859,7 +1865,7 @@ export class StorefrontService {
       const challenge = await this.whatsAppOtp.issueInboundVerificationChallenge({
         ownerKey: conv.ownerKey,
         conversationId: conv.id,
-        customerId: existingCustomer && nameMatches ? existingCustomer.id : null,
+        customerId: existingCustomer ? existingCustomer.id : null,
         normalizedPhone,
       });
       verificationUrl = challenge.waMeUrl;
@@ -1871,7 +1877,7 @@ export class StorefrontService {
     const nextState: StorefrontOnboardingState = {
       ...(conv.onboarding ?? {}),
       stage: 'awaiting_returning_otp',
-      ...(existingCustomer && nameMatches && normalizedPhone ? { returningCandidatePhone: normalizedPhone } : {}),
+      ...(normalizedPhone ? { returningCandidatePhone: normalizedPhone } : {}),
       ...(verificationUrl ? { returningVerificationUrl: verificationUrl } : {}),
       businessQualified: false,
     };
@@ -1920,11 +1926,22 @@ export class StorefrontService {
     if (!status.ok || !status.customerId) {
       let retryUrl = status.waMeUrl ?? conv.onboarding?.returningVerificationUrl;
       if (!retryUrl) {
+        const candidatePhone = conv.onboarding?.returningCandidatePhone
+          ? normalizeStorefrontPhone(conv.onboarding.returningCandidatePhone)
+          : null;
+        const candidateVariants = candidatePhone ? this.buildPhoneLookupVariants(candidatePhone) : [];
+        const matchedCustomer =
+          candidateVariants.length && this.prisma
+            ? await this.prisma.customer.findFirst({
+                where: { phone: { in: candidateVariants }, deletedAt: null },
+                select: { id: true },
+              })
+            : null;
         const reissued = await this.whatsAppOtp.issueInboundVerificationChallenge({
           ownerKey: conv.ownerKey,
           conversationId: conv.id,
-          customerId: null,
-          normalizedPhone: conv.onboarding?.returningCandidatePhone ?? null,
+          customerId: matchedCustomer?.id ?? null,
+          normalizedPhone: candidatePhone,
         });
         retryUrl = reissued.waMeUrl;
       }

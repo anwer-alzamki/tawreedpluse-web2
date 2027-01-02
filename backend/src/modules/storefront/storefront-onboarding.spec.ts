@@ -456,7 +456,7 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
     });
     expect(customerFindFirstSpy).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { phone: '+967771234567', deletedAt: null },
+        where: { phone: { in: expect.arrayContaining(['+967771234567']) }, deletedAt: null },
       }),
     );
     expect(sendTemplateSpy).not.toHaveBeenCalled();
@@ -860,5 +860,70 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
       { id: 'change_payment', label: 'تغيير طريقة الدفع', value: 'تغيير طريقة الدفع' },
     ]);
     expect(rConfirmView.turn.text).toMatch(/8,025 ر\.ي$/);
+  });
+
+  it('24. Verifies returning customer (عميل حالي) انور + +967771918046 via inbound webhook, preserves wa.me on retry, and returns recovery buttons', async () => {
+    customerFindFirstSpy.mockResolvedValue({
+      id: 'cust-anwer-1',
+      fullName: 'انور الزمكي',
+      businessName: 'مؤسسة أنور التجارية',
+      city: 'عدن',
+      isWholesaleBuyer: true,
+      qualificationNotes: JSON.stringify({ businessActivity: 'تجارة عامة', purchasingType: 'wholesale' }),
+    });
+
+    const r1 = await service.chat(null, null, { message: 'عميل حالي', language: 'ar' });
+    await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: 'انور',
+      language: 'ar',
+    });
+    const rChallenge = await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: '+967771918046',
+      language: 'ar',
+    });
+
+    expect(rChallenge.onboarding.stage).toBe('awaiting_returning_otp');
+    expect(rChallenge.pricesUnlocked).toBe(false);
+    expect(rChallenge.turn.verificationUrl).toMatch(/^https:\/\/wa\.me\/15559838579\?text=VERIFY-[A-Z0-9]+$/);
+    const expectedUrl = rChallenge.turn.verificationUrl!;
+
+    // Retry before webhook arrival keeps wa.me URL
+    const rRetry = await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: 'تحققت من الإرسال',
+      language: 'ar',
+    });
+    expect(rRetry.pricesUnlocked).toBe(false);
+    expect(rRetry.turn.text).toContain('لم تصلنا رسالة التحقق');
+    expect(rRetry.turn.verificationUrl).toBe(expectedUrl);
+
+    // Inbound webhook confirms VERIFY-* token
+    const shortToken = expectedUrl.split('VERIFY-')[1];
+    const confirmed = await (service as any).whatsAppOtp.confirmInboundVerificationFromWebhook(
+      '00967771918046',
+      `VERIFY-${shortToken}`,
+    );
+    expect(confirmed.matched).toBe(true);
+
+    // Customer taps "تحققت من الإرسال" -> profile restored, prices unlocked, 3 recovery buttons returned
+    const rVerified = await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: 'تحققت من الإرسال',
+      language: 'ar',
+    });
+    expect(rVerified.onboarding.stage).toBe('onboarding_completed');
+    expect(rVerified.onboarding.phoneVerified).toBe(true);
+    expect(rVerified.pricesUnlocked).toBe(true);
+    expect(rVerified.turn.choices).toEqual([
+      { label: 'طلباتي', value: 'طلباتي' },
+      { label: 'سلتي', value: 'سلتي' },
+      { label: 'حالة طلباتي', value: 'حالة طلباتي' },
+    ]);
   });
 });
