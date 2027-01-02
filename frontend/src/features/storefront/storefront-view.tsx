@@ -171,6 +171,7 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
     setIsSending(true);
 
     try {
+      const prevPricesUnlocked = pricesUnlocked;
       const res = await storefrontService.chat(
         {
           message: text,
@@ -183,16 +184,63 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
       );
       setConversationId(res.conversationId);
       persistConversationId(res.conversationId);
+      const nextGuestSessionId = res.guestSessionId ?? guestSessionId ?? undefined;
       if (res.guestSessionId && res.guestSessionId !== guestSessionId) {
         setGuestSessionId(res.guestSessionId);
       }
       if (res.onboarding?.stage) {
         setOnboardingStage(res.onboarding.stage);
       }
-      setPricesUnlocked(Boolean(res.pricesUnlocked));
-      setTurns((prev) => [...prev.slice(0, -1), optimisticUser, res.turn]);
-      if (res.recentProducts?.length) setRecentProducts(res.recentProducts);
-      if (res.orderSummary !== undefined) setOrderSummary(res.orderSummary);
+
+      let resolvedPricesUnlocked = Boolean(res.pricesUnlocked);
+      let resolvedRecentProducts = res.recentProducts ?? [];
+      let resolvedOrderSummary = res.orderSummary;
+
+      if (resolvedPricesUnlocked && !prevPricesUnlocked && res.conversationId) {
+        try {
+          const freshConv = await storefrontService.getConversation(res.conversationId, nextGuestSessionId, lang);
+          resolvedPricesUnlocked = Boolean(freshConv.pricesUnlocked ?? resolvedPricesUnlocked);
+          if (freshConv.recentProducts?.length) {
+            resolvedRecentProducts = freshConv.recentProducts;
+          }
+          if (freshConv.orderSummary !== undefined) {
+            resolvedOrderSummary = freshConv.orderSummary;
+          }
+          if (freshConv.onboarding?.stage) {
+            setOnboardingStage(freshConv.onboarding.stage);
+          }
+        } catch {
+          // Non-fatal: continue with chat response payload
+        }
+      }
+
+      setPricesUnlocked(resolvedPricesUnlocked);
+      if (resolvedRecentProducts.length) {
+        setRecentProducts(resolvedRecentProducts);
+      }
+      if (resolvedOrderSummary !== undefined) {
+        setOrderSummary(resolvedOrderSummary);
+      }
+
+      const hydratedByKey = new Map<string, StorefrontProductCard>();
+      for (const item of resolvedRecentProducts) {
+        if (item.productId) hydratedByKey.set(item.productId, item);
+        if (item.sku) hydratedByKey.set(item.sku, item);
+      }
+      if (detailProduct) {
+        const refreshedDetail = hydratedByKey.get(detailProduct.productId) ?? hydratedByKey.get(detailProduct.sku);
+        if (refreshedDetail) setDetailProduct(refreshedDetail);
+      }
+
+      setTurns((prev) => {
+        const nextTurns = [...prev.slice(0, -1), optimisticUser, res.turn];
+        if (!resolvedPricesUnlocked || hydratedByKey.size === 0) return nextTurns;
+        return nextTurns.map((t) =>
+          t.productCards?.length
+            ? { ...t, productCards: t.productCards.map((pc) => hydratedByKey.get(pc.productId) ?? hydratedByKey.get(pc.sku) ?? pc) }
+            : t,
+        );
+      });
     } catch (err) {
       setTurns((prev) => prev.filter((t) => t.id !== optimisticUser.id));
       setLastFailedAttempt({ text, clientMessageId });

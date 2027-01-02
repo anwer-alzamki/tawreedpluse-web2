@@ -311,10 +311,60 @@ export class StorefrontService {
     return false;
   }
 
+  private async rehydrateRecentProductsIfUnlocked(
+    conv: StorefrontConversationState,
+    pricesUnlocked: boolean,
+  ): Promise<void> {
+    if (!pricesUnlocked || !conv.recentProducts?.length) return;
+    const needsRefresh = conv.recentProducts.some((p) => p.priceHidden || p.finalPrice === null);
+    if (!needsRefresh) return;
+
+    const updated: StorefrontProductCard[] = [];
+    for (const card of conv.recentProducts) {
+      if (!card.priceHidden && card.finalPrice !== null) {
+        updated.push(card);
+        continue;
+      }
+      try {
+        const fresh = await this.productsPublic.get(card.slug || card.productId, conv.language, true);
+        if (fresh && typeof fresh === 'object') {
+          const f = fresh as Record<string, unknown>;
+          updated.push({
+            ...card,
+            priceHidden: false,
+            price: f.price != null ? String(f.price) : card.price,
+            discountPrice: f.discountPrice != null ? String(f.discountPrice) : card.discountPrice,
+            finalPrice: f.finalPrice != null ? String(f.finalPrice) : f.price != null ? String(f.price) : card.finalPrice,
+            currency: typeof f.currency === 'string' ? f.currency : card.currency,
+          });
+          continue;
+        }
+      } catch {
+        // Keep existing card if lookup fails
+      }
+      updated.push(card);
+    }
+    conv.recentProducts = updated;
+
+    const byKey = new Map<string, StorefrontProductCard>();
+    for (const item of updated) {
+      if (item.productId) byKey.set(item.productId, item);
+      if (item.sku) byKey.set(item.sku, item);
+    }
+    for (const turn of conv.turns) {
+      if (turn.productCards?.length) {
+        turn.productCards = turn.productCards.map((pc) => byKey.get(pc.productId) ?? byKey.get(pc.sku) ?? pc);
+      }
+    }
+  }
+
   async getConversation(ownerKey: string, conversationId: string, customerId: string | null) {
     const conv = await this.cache.get<StorefrontConversationState>(convCacheKey(ownerKey, conversationId));
     if (!conv) throw new NotFoundException('Conversation not found');
     const pricesUnlocked = computeBusinessQualified(conv.onboarding ?? {});
+    if (pricesUnlocked) {
+      await this.rehydrateRecentProductsIfUnlocked(conv, true);
+    }
     const effectiveCustomerId = customerId ?? conv.persistedCustomerId ?? null;
     let orderSummary: StorefrontOrderSummaryView | null = null;
     if (effectiveCustomerId && pricesUnlocked) {
@@ -407,6 +457,9 @@ export class StorefrontService {
 
     if (returningAction) {
       pricesUnlocked = returningAction.pricesUnlocked;
+      if (pricesUnlocked) {
+        await this.rehydrateRecentProductsIfUnlocked(conv, true);
+      }
       const assistantTurn: StorefrontTurn = {
         id: randomUUID(),
         role: 'assistant',
@@ -1657,12 +1710,10 @@ export class StorefrontService {
       }
     }
 
-    const customerType: 'business' | 'individual' | undefined =
-      existingCustomer.businessName?.trim() || existingCustomer.isWholesaleBuyer === true
-        ? 'business'
-        : existingCustomer.isWholesaleBuyer === false
-          ? 'individual'
-          : undefined;
+    const customerType: 'business' | 'individual' =
+      existingCustomer.isWholesaleBuyer === false && !existingCustomer.businessName?.trim()
+        ? 'individual'
+        : 'business';
 
     const purchasingType: 'wholesale' | 'retail' | 'personal' | undefined =
       notesPurchasingType ??
@@ -1670,7 +1721,7 @@ export class StorefrontService {
         ? 'wholesale'
         : existingCustomer.isWholesaleBuyer === false
           ? 'personal'
-          : undefined);
+          : 'wholesale');
 
     const restoredState: StorefrontOnboardingState = {
       stage: 'onboarding_completed',
@@ -1682,7 +1733,7 @@ export class StorefrontService {
       businessActivity: notesBusinessActivity,
       customerType,
       purchasingType,
-      businessQualified: false,
+      businessQualified: customerType !== 'individual',
       offersPermission: true,
       offersDeclined: false,
     };

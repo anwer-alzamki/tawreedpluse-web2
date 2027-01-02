@@ -663,4 +663,98 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
       }),
     );
   });
+
+  it('22. Unlocks and rehydrates OFF-010 price after VERIFIED returning-customer confirmation without requiring a second business-activity prompt', async () => {
+    // Returning customer in neondb with minimal profile (no qualificationNotes/businessActivity)
+    customerFindFirstSpy.mockResolvedValue({
+      id: 'cust-off010',
+      fullName: 'سالم العامري',
+      businessName: 'مكتبة السلام',
+      city: null,
+      isWholesaleBuyer: true,
+      qualificationNotes: null,
+    });
+
+    const r1 = await service.chat(null, null, { message: 'عميل حالي', language: 'ar' });
+    await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: 'سالم العامري',
+      language: 'ar',
+    });
+    const rChallenge = await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: '771234567',
+      language: 'ar',
+    });
+
+    // Simulate OFF-010 previously cached with priceHidden=true before verification
+    const convKey = `storefront:conv:guest:${r1.guestSessionId}:${r1.conversationId}`;
+    const cachedConv = cacheMap.get(convKey) as Record<string, unknown>;
+    cachedConv.recentProducts = [
+      {
+        productId: 'prod-off-010',
+        sku: 'OFF-010',
+        slug: 'off-010-tape',
+        name: 'شريط لاصق شفاف',
+        shortDescription: 'شريط لاصق شفاف',
+        price: null,
+        discountPrice: null,
+        finalPrice: null,
+        priceHidden: true,
+        currency: 'YER',
+        inStock: true,
+        availableQuantity: 50,
+        imageUrl: null,
+        images: [],
+        unitLabel: 'ROLL',
+        variants: [],
+      },
+    ];
+    cacheMap.set(convKey, cachedConv);
+
+    // Mock productsPublic.get to return OFF-010 with price when includePrices=true
+    (service as any).productsPublic.get = jest.fn(async (_idOrSlug: string, _lang: string, includePrices: boolean) => ({
+      id: 'prod-off-010',
+      sku: 'OFF-010',
+      slug: 'off-010-tape',
+      priceHidden: !includePrices,
+      price: includePrices ? '850.00' : null,
+      discountPrice: null,
+      finalPrice: includePrices ? '850.00' : null,
+      currency: 'YER',
+    }));
+
+    // Webhook confirms VERIFY-* token
+    const shortToken = rChallenge.turn.verificationUrl!.split('VERIFY-')[1];
+    const confirmed = await (service as any).whatsAppOtp.confirmInboundVerificationFromWebhook(
+      '+967771234567',
+      `VERIFY-${shortToken}`,
+    );
+    expect(confirmed.matched).toBe(true);
+
+    // Customer taps "تحققت من الإرسال" -> prices unlock and OFF-010 is rehydrated with price
+    const rVerified = await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: 'تحققت من الإرسال',
+      language: 'ar',
+    });
+    expect(rVerified.onboarding.stage).toBe('onboarding_completed');
+    expect(rVerified.onboarding.phoneVerified).toBe(true);
+    expect(rVerified.pricesUnlocked).toBe(true);
+    expect(rVerified.recentProducts[0]).toMatchObject({
+      sku: 'OFF-010',
+      priceHidden: false,
+      finalPrice: '850.00',
+      currency: 'YER',
+    });
+
+    // Session hydration endpoint (getConversation) also returns unlocked prices + OFF-010 price
+    const hydrated = await service.getConversation(`guest:${r1.guestSessionId}`, r1.conversationId, null);
+    expect(hydrated.pricesUnlocked).toBe(true);
+    expect(hydrated.recentProducts[0].priceHidden).toBe(false);
+    expect(hydrated.recentProducts[0].finalPrice).toBe('850.00');
+  });
 });

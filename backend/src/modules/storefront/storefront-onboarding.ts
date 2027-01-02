@@ -113,6 +113,8 @@ export function buildStepChoices(stage: OnboardingStage, lang: Lang): Storefront
 }
 
 export function computeBusinessQualified(state: Partial<StorefrontOnboardingState>): boolean {
+  if (state.customerType === 'individual') return false;
+  if (state.phoneVerified === true && state.businessQualified === true) return true;
   if (state.customerType !== 'business') return false;
   if (!state.customerName?.trim()) return false;
   if (!state.businessName?.trim()) return false;
