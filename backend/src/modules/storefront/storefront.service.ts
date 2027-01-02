@@ -1550,8 +1550,13 @@ export class StorefrontService {
       ctx.draftCheckout.orderState = 'AWAITING_CONFIRMATION';
       conv.draftCheckout = ctx.draftCheckout;
       replyText = replyText
-        .replace(/(?:اكتب|أرسل|رد\s+بـ?)\s*[«"']?(?:أؤكد\s+الطلب|اؤكد\s+الطلب|تأكيد\s+الطلب|نعم\s+أؤكد)[»"']?/gi, 'اضغط على زر «تأكيد الطلب» أدناه')
-        .replace(/\b(?:type|send|reply\s+with)\s*["']?(?:confirm\s+order|confirm)["']?/gi, 'tap "Confirm Order" below');
+        .replace(
+          /(?:(?:يرجى\s+)?(?:كتابة|إرسال|اكتب|أرسل|رد\s+بـ?)\s*[«"']?(?:نعم\s+متأكد|متأكد|أؤكد\s+الطلب|اؤكد\s+الطلب|تأكيد\s+الطلب|نعم\s+أؤكد|نعم)[»"']?|(?:\b|[\s،])[«"']?نعم\s+متأكد[»"']?(?:\s+للتأكيد)?)/gi,
+          ' اضغط على زر «تأكيد الطلب» أدناه',
+        )
+        .replace(/\b(?:type|send|reply\s+with)\s*["']?(?:confirm\s+order|confirm|yes\s+confirm)["']?/gi, 'tap "Confirm Order" below')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
     }
 
     const awaitingConfirmationActions: StorefrontAction[] | undefined = isAwaitingConfirmation

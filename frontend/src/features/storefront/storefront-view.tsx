@@ -762,6 +762,8 @@ export function StorefrontView({
                         const isConfirmPrompt =
                           turn.orderState === "AWAITING_CONFIRMATION" ||
                           turn.orderSummary.readyForConfirmation ||
+                          copy.currentOrderTitle === "ملخص الطلب الحالي" ||
+                          turn.orderSummary.items.length > 0 ||
                           /هل ترغب في تأكيد|تأكيد الطلب|confirm and submit/i.test(turn.text);
                         const resolvedActions =
                           turn.actions && turn.actions.length > 0
@@ -1229,7 +1231,7 @@ export function OrderSummaryCard({
         )}
         <div className="flex justify-between gap-2 pt-1 text-sm font-bold">
           <span>{copy.total}</span>
-          <span className="whitespace-nowrap text-primary">{formatYer(summary.total, lang)}</span>
+          <span className="shrink-0 whitespace-nowrap text-primary">{formatYer(summary.total, lang)}</span>
         </div>
       </div>
 

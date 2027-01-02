@@ -1003,7 +1003,7 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
     }));
     (service as any).gemini.chat = jest.fn(async () => ({
       content: JSON.stringify({
-        replyText: 'ملخص طلبك جاهز. اكتب "أؤكد الطلب" لإتمام الطلب.',
+        replyText: 'ملخص طلبك جاهز. اكتب "نعم متأكد" أو "أؤكد الطلب" لإتمام الطلب.',
         productIdsToShow: [],
       }),
     }));
@@ -1018,7 +1018,9 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
       language: 'ar',
     });
     expect(rConfirm.turn.orderState).toBe('AWAITING_CONFIRMATION');
+    expect(rConfirm.turn.text).not.toMatch(/نعم\s+متأكد/);
     expect(rConfirm.turn.text).not.toMatch(/اكتب\s*[«"']?أؤكد الطلب/);
     expect(rConfirm.turn.text).toContain('اضغط على زر «تأكيد الطلب» أدناه');
+    expect(rConfirm.turn.actions?.map((a) => a.id)).toEqual(['confirm_order', 'edit_address', 'change_payment']);
   });
 });
