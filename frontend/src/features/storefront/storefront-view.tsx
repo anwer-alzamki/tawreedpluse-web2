@@ -85,6 +85,8 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
   const [inlinePhoneInput, setInlinePhoneInput] = useState("");
   const [submittedPhoneTurns, setSubmittedPhoneTurns] = useState<Record<string, boolean>>({});
   const [isSending, setIsSending] = useState(false);
+  const [pendingVerificationUrl, setPendingVerificationUrl] = useState<string | null>(null);
+  const [pendingVerificationPhone, setPendingVerificationPhone] = useState<string | null>(null);
   const [lastFailedAttempt, setLastFailedAttempt] = useState<{ text: string; clientMessageId: string } | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
@@ -216,6 +218,25 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
         } catch {
           // Non-fatal: continue with chat response payload
         }
+      }
+
+      const turnActionUrl = res.turn.actions?.find((a) => a.waUrl || a.url || a.link);
+      const turnVerificationHref =
+        res.turn.verificationUrl ||
+        res.turn.waUrl ||
+        turnActionUrl?.waUrl ||
+        turnActionUrl?.url ||
+        turnActionUrl?.link;
+      if (turnVerificationHref) {
+        setPendingVerificationUrl(turnVerificationHref);
+        setPendingVerificationPhone(res.turn.verificationPhoneDisplay ?? "+1 (555) 983-8579");
+      } else if (
+        resolvedPricesUnlocked ||
+        res.onboarding?.stage === "onboarding_completed" ||
+        res.onboarding?.stage === "awaiting_customer_name"
+      ) {
+        setPendingVerificationUrl(null);
+        setPendingVerificationPhone(null);
       }
 
       setPricesUnlocked(resolvedPricesUnlocked);
@@ -494,15 +515,20 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
 
                     {(() => {
                       const verificationAction = turn.actions?.find((a) => a.waUrl || a.url || a.link);
+                      const isRetryOrPendingTurn =
+                        onboardingStage === "awaiting_returning_otp" || turn.text.includes("لم تصلنا رسالة التحقق");
                       const verificationHref =
                         turn.verificationUrl ||
                         turn.waUrl ||
                         verificationAction?.waUrl ||
                         verificationAction?.url ||
-                        verificationAction?.link;
+                        verificationAction?.link ||
+                        (isRetryOrPendingTurn ? pendingVerificationUrl : null);
                       if (turn.role !== "assistant" || !verificationHref || turnIdx !== turns.length - 1) {
                         return null;
                       }
+                      const displayPhone =
+                        turn.verificationPhoneDisplay ?? pendingVerificationPhone ?? "+1 (555) 983-8579";
                       return (
                         <div className="flex w-full max-w-[88%] flex-wrap gap-2 sm:max-w-[80%]">
                           <a
@@ -512,8 +538,8 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
                             className="inline-flex min-h-10 flex-1 items-center justify-center gap-2 rounded-md bg-emerald-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition-colors hover:bg-emerald-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600"
                           >
                             {turn.language === "ar"
-                              ? `إرسال رسالة واتساب إلى ${turn.verificationPhoneDisplay ?? "+1 (555) 983-8579"}`
-                              : `Send WhatsApp message to ${turn.verificationPhoneDisplay ?? "+1 (555) 983-8579"}`}
+                              ? `إرسال رسالة واتساب إلى ${displayPhone}`
+                              : `Send WhatsApp message to ${displayPhone}`}
                           </a>
                         </div>
                       );

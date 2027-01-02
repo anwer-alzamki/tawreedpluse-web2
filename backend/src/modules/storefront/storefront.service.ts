@@ -1397,6 +1397,7 @@ export class StorefrontService {
         stage: 'awaiting_returning_otp',
         returningCandidateName: conv.onboarding?.customerName,
         returningCandidatePhone: normalizedPhone,
+        ...(verificationUrl ? { returningVerificationUrl: verificationUrl } : {}),
         businessQualified: false,
       };
       conv.onboarding = nextState;

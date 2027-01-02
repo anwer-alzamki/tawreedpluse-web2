@@ -839,9 +839,17 @@ export async function confirmInboundVerificationChallenge(
       await cache.del(challenge.tokenKey);
     }
 
+    const maskedPhone =
+      challenge.normalizedPhone.length >= 6
+        ? `${challenge.normalizedPhone.slice(0, 4)}***${challenge.normalizedPhone.slice(-3)}`
+        : '***';
+
     logger?.log(
       JSON.stringify({
         event: 'storefront.inbound_verification_confirmed',
+        challengeId: challenge.challengeId,
+        maskedPhone,
+        previousStatus: challenge.status ?? 'PENDING',
         status: 'VERIFIED',
         conversationId: challenge.conversationId,
       }),
