@@ -62,7 +62,13 @@ function ProductThumbnail({
   );
 }
 
-export function StorefrontView({ initialLang = "ar" }: { initialLang?: StorefrontLang }) {
+export function StorefrontView({
+  initialLang = "ar",
+  initialTurns = [],
+}: {
+  initialLang?: StorefrontLang;
+  initialTurns?: StorefrontTurn[];
+}) {
   const [lang, setLang] = useState<StorefrontLang>(initialLang);
   const copy = STOREFRONT_COPY[lang];
   const {
@@ -76,7 +82,7 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
   const [conversationId, setConversationId] = useState<string | undefined>(persistedConversationId ?? undefined);
   const [onboardingStage, setOnboardingStage] = useState<StorefrontOnboardingStage>("awaiting_customer_name");
   const [pricesUnlocked, setPricesUnlocked] = useState(false);
-  const [turns, setTurns] = useState<StorefrontTurn[]>([]);
+  const [turns, setTurns] = useState<StorefrontTurn[]>(initialTurns);
   const [selectedChoices, setSelectedChoices] = useState<Record<string, string>>({});
   const [recentProducts, setRecentProducts] = useState<StorefrontProductCard[]>([]);
   const [orderSummary, setOrderSummary] = useState<StorefrontOrderSummary | null>(null);
@@ -723,16 +729,21 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
                       <OrderSummaryCard
                         summary={turn.orderSummary}
                         lang={lang}
+                        isAwaitingConfirmation={turn.orderState === "AWAITING_CONFIRMATION"}
                         isMutating={isMutatingOrder}
                         onUpdateQty={handleUpdateQty}
                         onRemoveItem={handleRemoveItem}
                         onConfirmOrder={handleConfirmOrder}
                       />
                       {(() => {
+                        const isConfirmPrompt =
+                          turn.orderState === "AWAITING_CONFIRMATION" ||
+                          turn.orderSummary.readyForConfirmation ||
+                          /هل ترغب في تأكيد|تأكيد الطلب|confirm and submit/i.test(turn.text);
                         const resolvedActions =
                           turn.actions && turn.actions.length > 0
                             ? turn.actions
-                            : turn.orderState === "AWAITING_CONFIRMATION" || turn.orderSummary.readyForConfirmation
+                            : isConfirmPrompt
                               ? [
                                   {
                                     id: "confirm_order",
@@ -1081,10 +1092,11 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
   );
 }
 
-function OrderSummaryCard({
+export function OrderSummaryCard({
   summary,
   lang,
   compact = false,
+  isAwaitingConfirmation = false,
   isMutating,
   onUpdateQty,
   onRemoveItem,
@@ -1093,12 +1105,25 @@ function OrderSummaryCard({
   summary: StorefrontOrderSummary;
   lang: StorefrontLang;
   compact?: boolean;
+  isAwaitingConfirmation?: boolean;
   isMutating: boolean;
   onUpdateQty: (itemId: string, qty: number, maxAvail: number) => Promise<void>;
   onRemoveItem: (itemId: string) => Promise<void>;
   onConfirmOrder: (quoteHash: string) => Promise<void>;
 }) {
   const copy = STOREFRONT_COPY[lang];
+  const numericDelta = Math.max(
+    0,
+    Number(summary.total || 0) - Number(summary.subtotal || 0) + Number(summary.discountAmount || 0),
+  );
+  const resolvedShippingFee =
+    summary.shippingFee !== null
+      ? summary.shippingFee
+      : numericDelta > 0
+        ? String(numericDelta)
+        : summary.readyForConfirmation || isAwaitingConfirmation
+          ? "0.00"
+          : null;
   return (
     <div className="w-full rounded-xl border border-border bg-card p-3.5 shadow-sm">
       <div className="mb-2.5 flex items-center justify-between">
@@ -1164,11 +1189,7 @@ function OrderSummaryCard({
         <div className="flex justify-between gap-2">
           <span className="text-muted-foreground">{copy.deliveryFee}</span>
           <span className="whitespace-nowrap">
-            {summary.shippingFee !== null
-              ? formatYer(summary.shippingFee, lang)
-              : summary.readyForConfirmation
-                ? formatYer("0.00", lang)
-                : copy.deliveryPending}
+            {resolvedShippingFee !== null ? formatYer(resolvedShippingFee, lang) : copy.deliveryPending}
           </span>
         </div>
         {Number(summary.discountAmount) > 0 && (

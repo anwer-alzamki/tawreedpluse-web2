@@ -104,4 +104,60 @@ describe("Storefront Conversational Commerce UI", () => {
       global.fetch = originalFetch;
     }
   });
+
+  it("renders تأكيد الطلب action bar and numeric delivery fee on AWAITING_CONFIRMATION even when actions is empty", () => {
+    const html = renderToStaticMarkup(
+      <StorefrontView
+        initialLang="ar"
+        initialTurns={[
+          {
+            id: "turn-await-1",
+            role: "assistant",
+            text: "ملخص طلبك جاهز.\nالإجمالي النهائي: 8,000 + 25 = 8,025 ر.ي",
+            language: "ar",
+            orderState: "AWAITING_CONFIRMATION",
+            actions: [],
+            orderSummary: {
+              items: [
+                {
+                  itemId: "it-1",
+                  productId: "prod-1",
+                  variantId: null,
+                  name: "ورق A4",
+                  variantTitle: null,
+                  imageUrl: null,
+                  quantity: 2,
+                  unitPrice: "4000.00",
+                  lineTotal: "8000.00",
+                  inStock: true,
+                  availableQuantity: 10,
+                },
+              ],
+              itemCount: 2,
+              subtotal: "8000.00",
+              discountAmount: "0.00",
+              shippingFee: null,
+              taxAmount: "0.00",
+              total: "8025.00",
+              currency: "YER",
+              deliveryMethod: "HOME_DELIVERY",
+              deliveryVerified: false,
+              paymentMethodName: "الكريمي",
+              quoteHash: "qh-1",
+              readyForConfirmation: false,
+              missingFields: [],
+            },
+            createdOrder: null,
+            createdAt: new Date().toISOString(),
+          },
+        ]}
+      />,
+    );
+    expect(html).toContain("ملخص الطلب الحالي");
+    expect(html).toContain("تأكيد الطلب");
+    expect(html).toContain("تعديل العنوان");
+    expect(html).toContain("تغيير طريقة الدفع");
+    expect(html).not.toContain("تُحسب عند تحديد التوصيل");
+    expect(html).toContain("ر.ي");
+  });
 });
