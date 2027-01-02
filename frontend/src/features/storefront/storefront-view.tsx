@@ -736,8 +736,8 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
                               ? [
                                   {
                                     id: "confirm_order",
-                                    label: lang === "ar" ? "تأكيد نهائي" : "Final Confirm",
-                                    value: lang === "ar" ? "تأكيد نهائي" : "Final Confirm",
+                                    label: lang === "ar" ? "تأكيد الطلب" : "Confirm Order",
+                                    value: lang === "ar" ? "تأكيد الطلب" : "Confirm Order",
                                   },
                                   {
                                     id: "edit_address",
@@ -1156,14 +1156,14 @@ function OrderSummaryCard({
         ))}
       </ul>
 
-      <div className="mt-3 space-y-1 border-t border-border pt-2.5 text-xs">
-        <div className="flex justify-between">
+      <div dir={lang === "ar" ? "rtl" : "ltr"} className="mt-3 space-y-1 border-t border-border pt-2.5 text-xs">
+        <div className="flex justify-between gap-2">
           <span className="text-muted-foreground">{copy.subtotal}</span>
-          <span className="font-medium">{formatYer(summary.subtotal, lang)}</span>
+          <span className="whitespace-nowrap font-medium">{formatYer(summary.subtotal, lang)}</span>
         </div>
-        <div className="flex justify-between">
+        <div className="flex justify-between gap-2">
           <span className="text-muted-foreground">{copy.deliveryFee}</span>
-          <span>
+          <span className="whitespace-nowrap">
             {summary.shippingFee !== null
               ? formatYer(summary.shippingFee, lang)
               : summary.readyForConfirmation
@@ -1172,14 +1172,14 @@ function OrderSummaryCard({
           </span>
         </div>
         {Number(summary.discountAmount) > 0 && (
-          <div className="flex justify-between text-emerald-600">
+          <div className="flex justify-between gap-2 text-emerald-600">
             <span>{copy.discount}</span>
-            <span>-{formatYer(summary.discountAmount, lang)}</span>
+            <span className="whitespace-nowrap">-{formatYer(summary.discountAmount, lang)}</span>
           </div>
         )}
-        <div className="flex justify-between pt-1 text-sm font-bold">
+        <div className="flex justify-between gap-2 pt-1 text-sm font-bold">
           <span>{copy.total}</span>
-          <span className="text-primary">{formatYer(summary.total, lang)}</span>
+          <span className="whitespace-nowrap text-primary">{formatYer(summary.total, lang)}</span>
         </div>
       </div>
 

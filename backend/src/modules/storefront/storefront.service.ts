@@ -1268,12 +1268,12 @@ export class StorefrontService {
     const awaitingConfirmationActions: StorefrontAction[] | undefined = isAwaitingConfirmation
       ? lang === 'ar'
         ? [
-            { id: 'confirm_order', label: 'تأكيد نهائي', value: 'تأكيد نهائي' },
+            { id: 'confirm_order', label: 'تأكيد الطلب', value: 'تأكيد الطلب' },
             { id: 'edit_address', label: 'تعديل العنوان', value: 'تعديل العنوان' },
             { id: 'change_payment', label: 'تغيير طريقة الدفع', value: 'تغيير طريقة الدفع' },
           ]
         : [
-            { id: 'confirm_order', label: 'Final Confirm', value: 'Final Confirm' },
+            { id: 'confirm_order', label: 'Confirm Order', value: 'Confirm Order' },
             { id: 'edit_address', label: 'Edit Address', value: 'Edit Address' },
             { id: 'change_payment', label: 'Change Payment', value: 'Change Payment' },
           ]
