@@ -1007,7 +1007,7 @@ export class StorefrontService {
       );
     const isContinueCheckoutWebIntent =
       !onboardingOutcome.shouldStartDiscovery &&
-      /^(?:إكمال\s+الطلب|اكمال\s+الطلب|continue\s+checkout)$/i.test(trimmedEffective);
+      /^(?:الاستمرار\s+في\s+إكمال\s+الطلب|إكمال\s+الطلب|اكمال\s+الطلب|continue\s+checkout)$/i.test(trimmedEffective);
     const isCheckOrdersWebIntent =
       !onboardingOutcome.shouldStartDiscovery &&
       /^(?:طلباتي|حالة\s+طلباتي|التأكد\s+من\s+طلبي|my\s+orders|order\s+status|check\s+my\s+order)$/i.test(trimmedEffective);
@@ -1483,22 +1483,25 @@ export class StorefrontService {
 
     let postAddChoices: StorefrontChoice[] | undefined;
     if (cartMutated || asksPostAddQuestion) {
+      if (!ctx.createdOrder && ctx.draftCheckout.orderState !== 'AWAITING_CONFIRMATION') {
+        ctx.draftCheckout.orderState = 'CART_BUILDING';
+      }
       const followUpQuestion =
         lang === 'ar'
-          ? 'هل تريد إضافة منتج آخر أو الانتقال إلى السلة والفاتورة؟'
-          : 'Would you like to add another product or go to your cart and invoice?';
-      if (!/(?:السلة\s+والفاتورة|cart\s*(?:and|&)\s*invoice)/i.test(replyText)) {
+          ? 'تمت إضافة المنتج إلى السلة ✅ هل تريد إضافة منتج آخر أم الاستمرار في إكمال الطلب؟'
+          : 'Added to your cart ✅ Would you like to add another product or continue checkout?';
+      if (!/(?:الاستمرار\s+في\s+إكمال\s+الطلب|السلة\s+والفاتورة|continue\s+checkout)/i.test(replyText)) {
         replyText = replyText ? `${replyText}\n\n${followUpQuestion}` : followUpQuestion;
       }
       postAddChoices =
         lang === 'ar'
           ? [
-              { label: 'الانتقال إلى السلة والفاتورة', value: 'الانتقال إلى السلة والفاتورة' },
               { label: 'إضافة منتج آخر', value: 'إضافة منتج آخر' },
+              { label: 'الاستمرار في إكمال الطلب', value: 'الاستمرار في إكمال الطلب' },
             ]
           : [
-              { label: 'Go to cart & invoice', value: 'Go to cart & invoice' },
               { label: 'Add another product', value: 'Add another product' },
+              { label: 'Continue checkout', value: 'Continue checkout' },
             ];
     }
 

@@ -473,17 +473,22 @@ export class WhatsAppService implements OnModuleInit {
           directCtx,
         );
         if (res.ok === true) {
+          await this.waCustomers.updateConversationDraft(
+            conversation.id,
+            { ...directCtx.draftCheckout, orderState: 'CART_BUILDING' },
+            { status: WhatsAppConversationStatus.ACTIVE, stage: 'CART_BUILDING' },
+          );
           const cartData = (res.cart ?? {}) as { summary?: { itemCount?: number; total?: string; currency?: string } };
           const count = cartData.summary?.itemCount ?? 1;
           const total = cartData.summary?.total ?? '0.00';
           const currency = cartData.summary?.currency ?? 'YER';
           const msg =
             lang === 'ar'
-              ? `تمت إضافة المنتج إلى السلة ✅\nعدد الأصناف في السلة: ${count}\nالإجمالي المبدئي: ${total} ${currency}`
-              : `Added to your cart ✅\nItems in cart: ${count}\nSubtotal: ${total} ${currency}`;
+              ? `تمت إضافة المنتج إلى السلة ✅ (${count} صنف · ${total} ${currency})\nهل تريد إضافة منتج آخر أم الاستمرار في إكمال الطلب؟`
+              : `Added to your cart ✅ (${count} item(s) · ${total} ${currency})\nWould you like to add another item or continue checkout?`;
           await this.sendAndLogButtons(conversation.id, ev.waId, msg, [
-            { id: 'view_cart', title: lang === 'ar' ? 'عرض السلة' : 'View Cart' },
-            { id: 'checkout', title: lang === 'ar' ? 'إتمام الطلب' : 'Checkout' },
+            { id: 'add_more_items', title: lang === 'ar' ? 'إضافة منتج آخر' : 'Add another item' },
+            { id: 'continue_checkout', title: lang === 'ar' ? 'إكمال الطلب' : 'Continue checkout' },
           ]);
         } else {
           const errMsg =

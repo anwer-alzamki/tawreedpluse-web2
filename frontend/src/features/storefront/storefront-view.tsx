@@ -338,11 +338,20 @@ export function StorefrontView({
           role: "assistant",
           text: confirmText,
           language: lang,
-          choices: [
-            { label: copy.goToCartAndInvoice, value: copy.goToCartAndInvoice },
-            { label: copy.addAnotherProduct, value: copy.addAnotherProduct },
+          orderState: "CART_BUILDING",
+          actions: [
+            {
+              id: "add_more_items",
+              label: lang === "ar" ? "إضافة منتج آخر" : "Add another item",
+              value: lang === "ar" ? "إضافة منتج آخر" : "Add another item",
+            },
+            {
+              id: "continue_checkout",
+              label: lang === "ar" ? "الاستمرار في إكمال الطلب" : "Continue checkout",
+              value: lang === "ar" ? "الاستمرار في إكمال الطلب" : "Continue checkout",
+            },
           ],
-          orderSummary: res.summary ?? null,
+          orderSummary: null,
           createdAt: new Date().toISOString(),
         },
       ]);

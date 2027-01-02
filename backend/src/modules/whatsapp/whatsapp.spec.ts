@@ -1011,7 +1011,7 @@ describe('WhatsAppService.verifyWebhook GET verification', () => {
     };
     await (svc as any).processInboundEvent('ev-add');
     expect(convState.stage).toBe('CART_BUILDING');
-    expect(sentButtons[0].buttons.map((b) => b.id)).toEqual(['view_cart', 'checkout']);
+    expect(sentButtons[0].buttons.map((b) => b.id)).toEqual(['add_more_items', 'continue_checkout']);
 
     currentEvent = {
       kind: 'message',

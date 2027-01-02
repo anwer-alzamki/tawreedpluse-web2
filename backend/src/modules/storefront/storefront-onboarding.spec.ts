@@ -1023,4 +1023,92 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
     expect(rConfirm.turn.text).toContain('اضغط على زر «تأكيد الطلب» أدناه');
     expect(rConfirm.turn.actions?.map((a) => a.id)).toEqual(['confirm_order', 'edit_address', 'change_payment']);
   });
+
+  it('26. Suppresses offer re-display on add_to_cart, sets CART_BUILDING, and returns add_more_items + continue_checkout choices', async () => {
+    customerFindFirstSpy.mockResolvedValue({
+      id: 'cust-add-26',
+      fullName: 'سالم العامري',
+      businessName: 'مكتبة السلام',
+      city: 'عدن',
+      isWholesaleBuyer: true,
+      qualificationNotes: JSON.stringify({ businessActivity: 'قرطاسية', purchasingType: 'wholesale' }),
+    });
+
+    const r1 = await service.chat(null, null, { message: 'عميل حالي', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'سالم العامري', language: 'ar' });
+    const rChallenge = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: '771234567', language: 'ar' });
+    const shortToken = rChallenge.turn.verificationUrl!.split('VERIFY-')[1];
+    await (service as any).whatsAppOtp.confirmInboundVerificationFromWebhook('+967771234567', `VERIFY-${shortToken}`);
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'تحققت من الإرسال', language: 'ar' });
+
+    const convKey = `storefront:conv:guest:${r1.guestSessionId}:${r1.conversationId}`;
+    const convObj = cacheMap.get(convKey) as Record<string, any>;
+    convObj.recentProducts = [
+      {
+        productId: 'prod-off-001',
+        sku: 'OFF-001',
+        slug: 'off-001',
+        name: 'ورق A4',
+        shortDescription: 'ورق A4',
+        price: '4500.00',
+        discountPrice: null,
+        finalPrice: '4500.00',
+        priceHidden: false,
+        currency: 'YER',
+        inStock: true,
+        availableQuantity: 10,
+        imageUrl: null,
+        images: [],
+        unitLabel: 'BOX',
+        variants: [],
+      },
+    ];
+    cacheMap.set(convKey, convObj);
+
+    (service as any).tools.executeTool = jest.fn(async (name: string) => {
+      if (name === 'add_to_cart') return { ok: true, cart: { summary: { itemCount: 1, total: '4500.00', currency: 'YER' } } };
+      return { ok: true };
+    });
+    (service as any).tools.buildAuthoritativeSummary = jest.fn(async () => ({
+      ok: true,
+      summary: {
+        items: [{ itemId: 'i1', productId: 'prod-off-001', variantId: null, name: 'ورق A4', variantTitle: null, imageUrl: null, quantity: 1, unitPrice: '4500.00', lineTotal: '4500.00', inStock: true, availableQuantity: 10 }],
+        itemCount: 1,
+        subtotal: '4500.00',
+        discountAmount: '0.00',
+        shippingFee: null,
+        taxAmount: '0.00',
+        total: '4500.00',
+        currency: 'YER',
+        deliveryMethod: null,
+        deliveryVerified: false,
+        paymentMethodName: null,
+        quoteHash: null,
+        readyForConfirmation: false,
+        missingFields: ['deliveryMethod'],
+      },
+    }));
+    (service as any).gemini.chat = jest.fn(async (_msgs: unknown, opts: { executeTool: (n: string, a: Record<string, unknown>) => Promise<unknown> }) => {
+      await opts.executeTool('add_to_cart', { productId: 'prod-off-001', quantity: 1 });
+      return {
+        content: JSON.stringify({
+          replyText: 'تمت إضافة ورق A4 إلى السلة.',
+          productIdsToShow: ['prod-off-001'],
+        }),
+      };
+    });
+
+    const rAdd = await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: 'أضف ورق A4 للسلة',
+      language: 'ar',
+    });
+    expect(rAdd.turn.orderState).toBe('CART_BUILDING');
+    expect(rAdd.turn.productCards).toBeUndefined();
+    expect(rAdd.turn.choices).toEqual([
+      { label: 'إضافة منتج آخر', value: 'إضافة منتج آخر' },
+      { label: 'الاستمرار في إكمال الطلب', value: 'الاستمرار في إكمال الطلب' },
+    ]);
+  });
 });
