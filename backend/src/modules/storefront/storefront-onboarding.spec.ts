@@ -757,4 +757,101 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
     expect(hydrated.recentProducts[0].priceHidden).toBe(false);
     expect(hydrated.recentProducts[0].finalPrice).toBe('850.00');
   });
+
+  it('23. Emits fulfillment selection buttons on ready cart and single consistent subtotal + deliveryFee total in AWAITING_CONFIRMATION', async () => {
+    customerFindFirstSpy.mockResolvedValue({
+      id: 'cust-fulfill-1',
+      fullName: 'سالم العامري',
+      businessName: 'مكتبة السلام',
+      city: 'عدن',
+      isWholesaleBuyer: true,
+      qualificationNotes: JSON.stringify({ businessActivity: 'قرطاسية', purchasingType: 'wholesale' }),
+    });
+
+    const r1 = await service.chat(null, null, { message: 'عميل حالي', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'سالم العامري', language: 'ar' });
+    const rChallenge = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: '771234567', language: 'ar' });
+    const shortToken = rChallenge.turn.verificationUrl!.split('VERIFY-')[1];
+    await (service as any).whatsAppOtp.confirmInboundVerificationFromWebhook('+967771234567', `VERIFY-${shortToken}`);
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'تحققت من الإرسال', language: 'ar' });
+
+    // Mock non-empty cart summary
+    (service as any).tools.buildAuthoritativeSummary = jest.fn(async () => ({
+      ok: true,
+      summary: {
+        items: [
+          {
+            itemId: 'it-1',
+            productId: 'prod-1',
+            variantId: null,
+            name: 'ورق A4',
+            variantTitle: null,
+            imageUrl: null,
+            quantity: 2,
+            unitPrice: '4000.00',
+            lineTotal: '8000.00',
+            inStock: true,
+            availableQuantity: 20,
+          },
+        ],
+        itemCount: 2,
+        subtotal: '8000.00',
+        discountAmount: '0.00',
+        shippingFee: '25.00',
+        taxAmount: '0.00',
+        total: '8025.00',
+        currency: 'YER',
+        deliveryMethod: null,
+        deliveryVerified: false,
+        paymentMethodName: null,
+        quoteHash: 'qh-1',
+        readyForConfirmation: false,
+        missingFields: [],
+      },
+    }));
+
+    // "إكمال الطلب" -> CART_CONFIRMATION with fulfillment buttons
+    const rCart = await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: 'إكمال الطلب',
+      language: 'ar',
+    });
+    expect(rCart.turn.orderState).toBe('CART_CONFIRMATION');
+    expect(rCart.turn.actions?.map((a) => a.id)).toEqual(['delivery_home', 'pickup_point', 'add_more_items']);
+
+    // "نقطة استلام" -> AWAITING_PAYMENT_METHOD with COD/KURAIMI/BANK_TRANSFER
+    const rPickup = await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: 'نقطة استلام',
+      language: 'ar',
+    });
+    expect(rPickup.turn.orderState).toBe('AWAITING_PAYMENT_METHOD');
+    expect(rPickup.turn.actions?.map((a) => a.id)).toEqual(['PAY_COD', 'PAY_KURAIMI', 'PAY_BANK_TRANSFER']);
+
+    // Gemini turn in AWAITING_CONFIRMATION strips conflicting total and outputs single 8,000 + 25 = 8,025 ر.ي line
+    const convKey = `storefront:conv:guest:${r1.guestSessionId}:${r1.conversationId}`;
+    const convObj = cacheMap.get(convKey) as Record<string, any>;
+    convObj.draftCheckout = { ...(convObj.draftCheckout ?? {}), orderState: 'AWAITING_CONFIRMATION', confirmationHash: 'ch-1' };
+    cacheMap.set(convKey, convObj);
+
+    (service as any).gemini.chatWithTools = jest.fn(async () => ({
+      content: JSON.stringify({
+        replyText: 'ملخص طلبك جاهز.\nالإجمالي: 9999 ر.ي\nالإجمالي النهائي: 8000 ر.ي',
+        productIdsToShow: [],
+      }),
+    }));
+
+    const rConfirmView = await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: 'الكريمي',
+      language: 'ar',
+    });
+    expect(rConfirmView.turn.orderState).toBe('AWAITING_CONFIRMATION');
+    expect(rConfirmView.turn.text).toContain('الإجمالي النهائي: 8,000 + 25 = 8,025 ر.ي');
+    expect(rConfirmView.turn.text).not.toContain('9999');
+    expect(rConfirmView.turn.actions?.map((a) => a.id)).toEqual(['confirm_order', 'edit_address', 'change_payment']);
+  });
 });

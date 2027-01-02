@@ -956,7 +956,17 @@ export class WhatsAppService implements OnModuleInit {
           const cartData = (quoteRes.cart ?? {}) as {
             items?: Array<{ nameAr?: string; nameEn?: string; quantity?: number; lineTotal?: string; unitPrice?: string }>;
           };
-          const quote = (quoteRes.quote ?? {}) as { totalAmount?: string; currency?: string };
+          const quote = (quoteRes.quote ?? {}) as {
+            subtotal?: string;
+            shippingFee?: string;
+            deliveryFee?: string;
+            totalAmount?: string;
+            currency?: string;
+          };
+          const subtotalNum = Number(quote.subtotal ?? quote.totalAmount ?? 0);
+          const deliveryNum = Number(quote.deliveryFee ?? quote.shippingFee ?? 0);
+          const totalNum = Number(quote.totalAmount ?? subtotalNum + deliveryNum);
+          const fmt = (n: number) => n.toLocaleString('en-US', { maximumFractionDigits: 2 });
           const itemLines = (cartData.items ?? []).map((it, idx) => {
             const name = lang === 'ar' ? it.nameAr || it.nameEn || 'منتج' : it.nameEn || it.nameAr || 'Item';
             return `${idx + 1}. ${name} × ${it.quantity ?? 1} (${it.lineTotal ?? it.unitPrice ?? '0'} ${quote.currency ?? 'YER'})`;
@@ -976,8 +986,8 @@ export class WhatsAppService implements OnModuleInit {
           const addressDisplay = draft.deliveryAddressText || '—';
           const summaryMsg =
             lang === 'ar'
-              ? `ملخص طلبك:\n${itemLines.join('\n')}\n\nالعنوان: ${addressDisplay}\nطريقة الدفع: ${payLabel}\nالإجمالي النهائي: *${quote.totalAmount ?? '0.00'} ${quote.currency ?? 'YER'}*\n\nهل ترغب في تأكيد ورفع الطلب للاعتماد؟`
-              : `Order Summary:\n${itemLines.join('\n')}\n\nAddress: ${addressDisplay}\nPayment: ${payLabel}\nFinal Total: *${quote.totalAmount ?? '0.00'} ${quote.currency ?? 'YER'}*\n\nWould you like to confirm and submit this order for approval?`;
+              ? `ملخص طلبك:\n${itemLines.join('\n')}\n\nالعنوان: ${addressDisplay}\nطريقة الدفع: ${payLabel}\nالإجمالي النهائي: *${fmt(subtotalNum)} + ${fmt(deliveryNum)} = ${fmt(totalNum)} ${quote.currency ?? 'YER'}*\n\nهل ترغب في تأكيد ورفع الطلب للاعتماد؟`
+              : `Order Summary:\n${itemLines.join('\n')}\n\nAddress: ${addressDisplay}\nPayment: ${payLabel}\nFinal Total: *${fmt(subtotalNum)} + ${fmt(deliveryNum)} = ${fmt(totalNum)} ${quote.currency ?? 'YER'}*\n\nWould you like to confirm and submit this order for approval?`;
           await this.sendAndLogButtons(conversation.id, ev.waId, summaryMsg, [
             { id: 'confirm_order', title: lang === 'ar' ? 'أؤكد الطلب' : 'Confirm Order' },
             { id: 'edit_address', title: lang === 'ar' ? 'تعديل العنوان' : 'Edit Address' },

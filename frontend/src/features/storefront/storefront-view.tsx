@@ -545,6 +545,33 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
                       );
                     })()}
 
+                    {!turn.orderSummary && !turn.createdOrder && turn.actions && turn.actions.length > 0 && turnIdx === turns.length - 1 && (
+                      <div
+                        role="group"
+                        aria-label={turn.language === "ar" ? "إجراءات الطلب" : "Order actions"}
+                        className="flex w-full max-w-[88%] flex-wrap gap-2 sm:max-w-[80%]"
+                      >
+                        {turn.actions.map((act) => {
+                          const isChosen = selectedVal === act.value;
+                          const isDisabled = isSending || Boolean(selectedVal);
+                          return (
+                            <Button
+                              key={act.id || act.value}
+                              type="button"
+                              size="sm"
+                              variant={act.id === "confirm_order" ? "default" : "outline"}
+                              disabled={isDisabled}
+                              aria-pressed={isChosen}
+                              onClick={() => handleChoiceSelect(turn.id, { label: act.label, value: act.value })}
+                              className="min-h-10 flex-1 sm:flex-initial"
+                            >
+                              {act.label}
+                            </Button>
+                          );
+                        })}
+                      </div>
+                    )}
+
                     {showChoices && turn.choices && (
                       <div
                         role="group"
