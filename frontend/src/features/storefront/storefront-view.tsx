@@ -440,20 +440,32 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
                       <p className="whitespace-pre-line">{turn.text}</p>
                     </div>
 
-                    {turn.role === "assistant" && turn.verificationUrl && turnIdx === turns.length - 1 && (
-                      <div className="flex w-full max-w-[88%] flex-wrap gap-2 sm:max-w-[80%]">
-                        <a
-                          href={turn.verificationUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex min-h-10 flex-1 items-center justify-center gap-2 rounded-md bg-emerald-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition-colors hover:bg-emerald-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600"
-                        >
-                          {turn.language === "ar"
-                            ? `إرسال رسالة واتساب إلى ${turn.verificationPhoneDisplay ?? "+1 (555) 983-8579"}`
-                            : `Send WhatsApp message to ${turn.verificationPhoneDisplay ?? "+1 (555) 983-8579"}`}
-                        </a>
-                      </div>
-                    )}
+                    {(() => {
+                      const verificationAction = turn.actions?.find((a) => a.waUrl || a.url || a.link);
+                      const verificationHref =
+                        turn.verificationUrl ||
+                        turn.waUrl ||
+                        verificationAction?.waUrl ||
+                        verificationAction?.url ||
+                        verificationAction?.link;
+                      if (turn.role !== "assistant" || !verificationHref || turnIdx !== turns.length - 1) {
+                        return null;
+                      }
+                      return (
+                        <div className="flex w-full max-w-[88%] flex-wrap gap-2 sm:max-w-[80%]">
+                          <a
+                            href={verificationHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex min-h-10 flex-1 items-center justify-center gap-2 rounded-md bg-emerald-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition-colors hover:bg-emerald-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600"
+                          >
+                            {turn.language === "ar"
+                              ? `إرسال رسالة واتساب إلى ${turn.verificationPhoneDisplay ?? "+1 (555) 983-8579"}`
+                              : `Send WhatsApp message to ${turn.verificationPhoneDisplay ?? "+1 (555) 983-8579"}`}
+                          </a>
+                        </div>
+                      );
+                    })()}
 
                     {showChoices && turn.choices && (
                       <div

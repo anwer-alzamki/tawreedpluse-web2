@@ -648,10 +648,7 @@ export function processOnboardingTurn(params: {
         return {
           nextState: next,
           handled: true,
-          replyText: isAr
-            ? 'يرجى إرسال أي رسالة واتساب إلى +1 (555) 983-8579 عبر الزر أدناه، ثم الضغط على «تحققت من الإرسال».'
-            : 'Please send any WhatsApp message to +1 (555) 983-8579 using the button below, then tap "I sent the message".',
-          choices: buildStepChoices('awaiting_returning_otp', lang),
+          checkInboundVerification: true,
         };
       }
       return {

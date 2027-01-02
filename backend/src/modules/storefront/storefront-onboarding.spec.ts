@@ -464,9 +464,10 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
     expect(r3.pricesUnlocked).toBe(false);
     expect(r3.turn.text).not.toContain('Aden Stationery');
     expect(r3.turn.verificationUrl).toMatch(/^https:\/\/wa\.me\/15559838579\?text=VERIFY-[A-Z0-9]+$/);
+    expect(r3.turn.waUrl).toBe(r3.turn.verificationUrl);
     expect(r3.turn.verificationPhoneDisplay).toBe('+1 (555) 983-8579');
 
-    // Checking before webhook inbound message arrives keeps prices locked
+    // Checking before webhook inbound message arrives keeps prices locked and preserves waUrl
     const pendingRes = await service.chat(null, null, {
       conversationId: r1.conversationId,
       guestSessionId: r1.guestSessionId,
@@ -476,6 +477,7 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
     expect(pendingRes.onboarding.stage).toBe('awaiting_returning_otp');
     expect(pendingRes.pricesUnlocked).toBe(false);
     expect(pendingRes.turn.verificationUrl).toBe(r3.turn.verificationUrl);
+    expect(pendingRes.turn.waUrl).toBe(r3.turn.verificationUrl);
 
     // Webhook auto-confirms inbound WhatsApp message -> "I sent the message" restores profile
     const shortToken = r3.turn.verificationUrl!.split('VERIFY-')[1];

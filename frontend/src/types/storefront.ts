@@ -76,6 +76,9 @@ export interface StorefrontAction {
   id: string;
   label: string;
   value: string;
+  url?: string;
+  waUrl?: string;
+  link?: string;
 }
 
 export interface StorefrontTurn {
@@ -92,6 +95,7 @@ export interface StorefrontTurn {
   authRequired?: boolean;
   phoneRequired?: boolean;
   verificationUrl?: string;
+  waUrl?: string;
   verificationPhoneDisplay?: string;
   createdAt: string;
 }

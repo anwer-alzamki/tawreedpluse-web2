@@ -68,6 +68,7 @@ export interface StorefrontTurn {
   authRequired?: boolean;
   phoneRequired?: boolean;
   verificationUrl?: string;
+  waUrl?: string;
   verificationPhoneDisplay?: string;
   createdAt: string;
 }
@@ -412,7 +413,9 @@ export class StorefrontService {
         text: returningAction.replyText,
         language: lang,
         ...(returningAction.choices?.length ? { choices: returningAction.choices } : {}),
-        ...(returningAction.verificationUrl ? { verificationUrl: returningAction.verificationUrl } : {}),
+        ...(returningAction.verificationUrl
+          ? { verificationUrl: returningAction.verificationUrl, waUrl: returningAction.verificationUrl }
+          : {}),
         ...(returningAction.verificationPhoneDisplay
           ? { verificationPhoneDisplay: returningAction.verificationPhoneDisplay }
           : {}),

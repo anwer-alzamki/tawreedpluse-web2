@@ -477,4 +477,39 @@ describe('WhatsAppOtpService', () => {
     const replay = await service.checkInboundVerificationStatus('guest:inb-1', 'conv-inb-1');
     expect(replay.ok).toBe(false);
   });
+
+  it('inbound verification: matches 00967 phone variants and falls back to VERIFY-* token from another number', async () => {
+    const c1 = await service.issueInboundVerificationChallenge({
+      ownerKey: 'guest:inb-2',
+      conversationId: 'conv-inb-2',
+      customerId: 'cust-inb-2',
+      normalizedPhone: '+967771234567',
+    });
+
+    // 00967... format without VERIFY-* token still matches stored +967771234567
+    const by00Phone = await confirmInboundVerificationChallenge(cacheMock, '00967771234567', 'مرحبا');
+    expect(by00Phone.matched).toBe(true);
+    const s1 = await service.checkInboundVerificationStatus('guest:inb-2', 'conv-inb-2');
+    expect(s1.ok).toBe(true);
+
+    // Token fallback: sending VERIFY-<shortToken> from a different number still confirms
+    const c2 = await service.issueInboundVerificationChallenge({
+      ownerKey: 'guest:inb-3',
+      conversationId: 'conv-inb-3',
+      customerId: 'cust-inb-3',
+      normalizedPhone: '+967771234567',
+    });
+    const byTokenFallback = await confirmInboundVerificationChallenge(
+      cacheMock,
+      '966501234567',
+      `VERIFY-${c2.shortToken}`,
+    );
+    expect(byTokenFallback.matched).toBe(true);
+    const s2 = await service.checkInboundVerificationStatus('guest:inb-3', 'conv-inb-3');
+    expect(s2).toEqual({
+      ok: true,
+      customerId: 'cust-inb-3',
+      normalizedPhone: '+967771234567',
+    });
+  });
 });

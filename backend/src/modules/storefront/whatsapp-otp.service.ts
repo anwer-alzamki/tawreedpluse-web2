@@ -1,7 +1,7 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Prisma } from '@prisma/client';
-import { randomBytes, randomInt, randomUUID, scryptSync, timingSafeEqual } from 'crypto';
+import { createHash, randomBytes, randomInt, randomUUID, scryptSync, timingSafeEqual } from 'crypto';
 import { CacheService } from '../../common/cache/cache.service';
 import type { AppConfig, WhatsAppConfig } from '../../config/configuration';
 import { PrismaService } from '../../database/prisma.service';
@@ -493,6 +493,10 @@ export class WhatsAppOtpService {
     const ttl = this.ttlSeconds;
 
     const normalizedPhone = input.normalizedPhone ? normalizeStorefrontPhone(input.normalizedPhone) : null;
+    const expiresAtMs = Date.now() + ttl * 1000;
+    const challengeId = randomUUID();
+    const sessionKey = `storefront:inbound-verify:session:${input.ownerKey}:${input.conversationId}`;
+
     if (input.customerId && normalizedPhone) {
       const saltHex = randomBytes(16).toString('hex');
       const tokenHashHex = this.hashOtp(shortToken, saltHex, {
@@ -501,10 +505,9 @@ export class WhatsAppOtpService {
         ownerKey: input.ownerKey,
         conversationId: input.conversationId,
       });
-      const expiresAtMs = Date.now() + ttl * 1000;
-      const challengeId = randomUUID();
-      const sessionKey = `storefront:inbound-verify:session:${input.ownerKey}:${input.conversationId}`;
       const phoneKey = `storefront:inbound-verify:phone:${normalizedPhone}`;
+      const tokenHash = createHash('sha256').update(shortToken).digest('hex');
+      const tokenKey = `storefront:inbound-verify:token:${tokenHash}`;
 
       await this.cache.set(
         sessionKey,
@@ -516,6 +519,7 @@ export class WhatsAppOtpService {
           conversationId: input.conversationId,
           saltHex,
           tokenHashHex,
+          tokenKey,
           waMeUrl,
           verified: false,
           used: false,
@@ -529,6 +533,34 @@ export class WhatsAppOtpService {
           challengeId,
           ownerKey: input.ownerKey,
           conversationId: input.conversationId,
+          expiresAtMs,
+        },
+        ttl,
+      );
+      await this.cache.set(
+        tokenKey,
+        {
+          challengeId,
+          ownerKey: input.ownerKey,
+          conversationId: input.conversationId,
+          expiresAtMs,
+        },
+        ttl,
+      );
+    } else {
+      await this.cache.set(
+        sessionKey,
+        {
+          challengeId,
+          customerId: '',
+          normalizedPhone: normalizedPhone ?? '',
+          ownerKey: input.ownerKey,
+          conversationId: input.conversationId,
+          saltHex: '',
+          tokenHashHex: '',
+          waMeUrl,
+          verified: false,
+          used: false,
           expiresAtMs,
         },
         ttl,
@@ -577,7 +609,7 @@ export class WhatsAppOtpService {
     if (!challenge || Date.now() > challenge.expiresAtMs) {
       return { ok: false };
     }
-    if (!challenge.verified) {
+    if (!challenge.verified || !challenge.customerId) {
       return { ok: false, waMeUrl: challenge.waMeUrl };
     }
 
@@ -589,6 +621,22 @@ export class WhatsAppOtpService {
       normalizedPhone: challenge.normalizedPhone,
     };
   }
+}
+
+function buildWebhookPhoneCandidates(senderPhone: string): string[] {
+  const candidates = new Set<string>();
+  const normalized = normalizeStorefrontPhone(senderPhone);
+  if (normalized) candidates.add(normalized);
+
+  const rawDigits = String(senderPhone ?? '')
+    .trim()
+    .replace(/[\s\-().]/g, '')
+    .replace(/^00/, '')
+    .replace(/\D/g, '');
+  if (rawDigits.length >= 8 && rawDigits.length <= 15 && !rawDigits.startsWith('0')) {
+    candidates.add(`+${rawDigits}`);
+  }
+  return Array.from(candidates);
 }
 
 export async function confirmInboundVerificationChallenge(
@@ -604,16 +652,42 @@ export async function confirmInboundVerificationChallenge(
   customerId?: string;
 }> {
   try {
-    const normalizedPhone = normalizeStorefrontPhone(senderPhone);
-    if (!normalizedPhone) return { matched: false };
+    const phoneCandidates = buildWebhookPhoneCandidates(senderPhone);
+    const tokenMatch = (textBody ?? '').trim().match(/VERIFY-([A-Z0-9_-]+)/i);
+    const providedToken = tokenMatch?.[1]?.toUpperCase();
 
-    const phoneKey = `storefront:inbound-verify:phone:${normalizedPhone}`;
-    const pointer = await cache.get<{
+    if (phoneCandidates.length === 0 && !providedToken) {
+      return { matched: false };
+    }
+
+    type InboundPointer = {
       challengeId: string;
       ownerKey: string;
       conversationId: string;
       expiresAtMs: number;
-    }>(phoneKey);
+    };
+    let pointer: InboundPointer | null = null;
+    let matchedPhoneKey: string | null = null;
+
+    for (const candidate of phoneCandidates) {
+      const candidateKey = `storefront:inbound-verify:phone:${candidate}`;
+      const hit = await cache.get<InboundPointer>(candidateKey);
+      if (hit && Date.now() <= hit.expiresAtMs) {
+        pointer = hit;
+        matchedPhoneKey = candidateKey;
+        break;
+      }
+    }
+
+    if (!pointer && providedToken) {
+      const tokenHash = createHash('sha256').update(providedToken).digest('hex');
+      const tokenLookupKey = `storefront:inbound-verify:token:${tokenHash}`;
+      const tokenHit = await cache.get<InboundPointer>(tokenLookupKey);
+      if (tokenHit && Date.now() <= tokenHit.expiresAtMs) {
+        pointer = tokenHit;
+      }
+    }
+
     if (!pointer || Date.now() > pointer.expiresAtMs) {
       return { matched: false };
     }
@@ -627,13 +701,19 @@ export async function confirmInboundVerificationChallenge(
       conversationId: string;
       saltHex: string;
       tokenHashHex: string;
+      tokenKey?: string;
       waMeUrl?: string;
       verified: boolean;
       used: boolean;
       expiresAtMs: number;
     }>(sessionKey);
 
-    if (!challenge || challenge.challengeId !== pointer.challengeId || Date.now() > challenge.expiresAtMs) {
+    if (
+      !challenge ||
+      !challenge.customerId ||
+      challenge.challengeId !== pointer.challengeId ||
+      Date.now() > challenge.expiresAtMs
+    ) {
       return { matched: false };
     }
     if (challenge.used && challenge.verified) {
@@ -645,16 +725,14 @@ export async function confirmInboundVerificationChallenge(
         customerId: challenge.customerId,
       };
     }
-    if (challenge.used || challenge.normalizedPhone !== normalizedPhone) {
+    if (challenge.used) {
       return { matched: false };
     }
 
-    const tokenMatch = (textBody ?? '').trim().match(/VERIFY-([A-Z0-9_-]+)/i);
-    if (tokenMatch?.[1]) {
-      const provided = tokenMatch[1].toUpperCase();
+    if (providedToken) {
       const expectedBuf = Buffer.from(challenge.tokenHashHex, 'hex');
       const actualHex = scryptSync(
-        provided,
+        providedToken,
         `${challenge.saltHex}:${challenge.customerId}:${challenge.normalizedPhone}:${challenge.ownerKey}:${challenge.conversationId}`,
         32,
       ).toString('hex');
@@ -662,6 +740,8 @@ export async function confirmInboundVerificationChallenge(
       if (expectedBuf.length !== actualBuf.length || !timingSafeEqual(expectedBuf, actualBuf)) {
         return { matched: false };
       }
+    } else if (!phoneCandidates.includes(challenge.normalizedPhone)) {
+      return { matched: false };
     }
 
     const remainingSeconds = Math.max(1, Math.ceil((challenge.expiresAtMs - Date.now()) / 1000));
@@ -674,7 +754,10 @@ export async function confirmInboundVerificationChallenge(
       },
       remainingSeconds,
     );
-    await cache.del(phoneKey);
+    await cache.del(matchedPhoneKey ?? `storefront:inbound-verify:phone:${challenge.normalizedPhone}`);
+    if (challenge.tokenKey) {
+      await cache.del(challenge.tokenKey);
+    }
 
     logger?.log(
       JSON.stringify({
