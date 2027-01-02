@@ -25,6 +25,7 @@ export interface StorefrontOnboardingState {
   phoneVerified?: boolean;
   returningCandidateName?: string;
   returningCandidatePhone?: string;
+  returningVerificationUrl?: string;
   businessName?: string;
   businessLocation?: string;
   businessActivity?: string;

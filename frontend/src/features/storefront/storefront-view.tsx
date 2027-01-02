@@ -196,7 +196,11 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
       let resolvedRecentProducts = res.recentProducts ?? [];
       let resolvedOrderSummary = res.orderSummary;
 
-      if (resolvedPricesUnlocked && !prevPricesUnlocked && res.conversationId) {
+      if (
+        res.conversationId &&
+        ((resolvedPricesUnlocked && !prevPricesUnlocked) ||
+          (res.onboarding?.stage === "onboarding_completed" && onboardingStage !== "onboarding_completed"))
+      ) {
         try {
           const freshConv = await storefrontService.getConversation(res.conversationId, nextGuestSessionId, lang);
           resolvedPricesUnlocked = Boolean(freshConv.pricesUnlocked ?? resolvedPricesUnlocked);
@@ -467,7 +471,7 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
                 const showChoices =
                   turn.role === "assistant" &&
                   Array.isArray(turn.choices) &&
-                  turn.choices.length === 2 &&
+                  turn.choices.length >= 2 &&
                   !turn.productCards?.length &&
                   (turnIdx === turns.length - 1 || (isSending && Boolean(selectedVal)));
 

@@ -347,7 +347,7 @@ export class WhatsAppService implements OnModuleInit {
         inboundVerifyPayload,
         this.logger,
       );
-      if (inboundVerify.matched && /VERIFY-[A-Z0-9]{6,12}/i.test(inboundVerifyPayload)) {
+      if (inboundVerify.matched && /VERIFY-[A-Z0-9]+/i.test(inboundVerifyPayload)) {
         await this.markEventProcessed(eventId);
         return { verifiedInbound: true };
       }

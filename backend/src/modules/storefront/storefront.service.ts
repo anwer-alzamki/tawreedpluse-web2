@@ -1465,9 +1465,18 @@ export class StorefrontService {
           })
         : null;
 
+    const normalizeNameForLookup = (value: string) =>
+      value
+        .trim()
+        .toLowerCase()
+        .replace(/[أإآ]/g, 'ا')
+        .replace(/ة/g, 'ه')
+        .replace(/ى/g, 'ي')
+        .replace(/\s+/g, ' ');
+
     const nameMatches =
       Boolean(existingCustomer) &&
-      existingCustomer!.fullName.trim().toLowerCase() === lookup.name.trim().toLowerCase();
+      normalizeNameForLookup(existingCustomer!.fullName) === normalizeNameForLookup(lookup.name);
 
     let verificationUrl: string | undefined;
     let verificationPhoneDisplay: string | undefined;
@@ -1488,6 +1497,7 @@ export class StorefrontService {
       ...(conv.onboarding ?? {}),
       stage: 'awaiting_returning_otp',
       ...(existingCustomer && nameMatches && normalizedPhone ? { returningCandidatePhone: normalizedPhone } : {}),
+      ...(verificationUrl ? { returningVerificationUrl: verificationUrl } : {}),
       businessQualified: false,
     };
     conv.onboarding = nextState;
@@ -1533,9 +1543,20 @@ export class StorefrontService {
       conv.onboarding?.returningCandidatePhone,
     );
     if (!status.ok || !status.customerId) {
+      let retryUrl = status.waMeUrl ?? conv.onboarding?.returningVerificationUrl;
+      if (!retryUrl) {
+        const reissued = await this.whatsAppOtp.issueInboundVerificationChallenge({
+          ownerKey: conv.ownerKey,
+          conversationId: conv.id,
+          customerId: null,
+          normalizedPhone: conv.onboarding?.returningCandidatePhone ?? null,
+        });
+        retryUrl = reissued.waMeUrl;
+      }
       const nextState: StorefrontOnboardingState = {
         ...(conv.onboarding ?? {}),
         stage: 'awaiting_returning_otp',
+        ...(retryUrl ? { returningVerificationUrl: retryUrl } : {}),
         businessQualified: false,
       };
       conv.onboarding = nextState;
@@ -1546,8 +1567,8 @@ export class StorefrontService {
             : 'We have not received your WhatsApp verification message to +1 (555) 983-8579 yet.\n\nTap the "Send WhatsApp message" button below and send the pre-filled message, then tap "I sent the message".',
         pricesUnlocked: false,
         choices: buildStepChoices('awaiting_returning_otp', lang),
-        verificationUrl: status.waMeUrl,
-        verificationPhoneDisplay: status.waMeUrl ? '+1 (555) 983-8579' : undefined,
+        verificationUrl: retryUrl,
+        verificationPhoneDisplay: retryUrl ? '+1 (555) 983-8579' : undefined,
       };
     }
 

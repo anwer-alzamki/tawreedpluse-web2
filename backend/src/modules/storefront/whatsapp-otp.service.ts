@@ -679,7 +679,7 @@ export async function confirmInboundVerificationChallenge(
 }> {
   try {
     const phoneCandidates = buildWebhookPhoneCandidates(senderPhone);
-    const tokenMatch = (textBody ?? '').trim().match(/VERIFY-([A-Z0-9]{6,12})/i);
+    const tokenMatch = (textBody ?? '').trim().match(/VERIFY-([A-Z0-9]+)/i);
     const providedToken = tokenMatch?.[1]?.toUpperCase();
 
     if (phoneCandidates.length === 0 && !providedToken) {
@@ -719,6 +719,16 @@ export async function confirmInboundVerificationChallenge(
     }
 
     if (!pointer || Date.now() > pointer.expiresAtMs) {
+      if (providedToken) {
+        logger?.warn(
+          JSON.stringify({
+            event: 'storefront.inbound_verification_miss',
+            reason: 'challenge_not_found_or_expired',
+            hasToken: true,
+            phoneCandidateCount: phoneCandidates.length,
+          }),
+        );
+      }
       return { matched: false };
     }
 
