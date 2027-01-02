@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, Param, ParseUUIDPipe, Patch, Post, Query, Sse } from '@nestjs/common';
 import { AdminApi, AuditEntity, CurrentUser, CustomerApi, RequirePermissions, SkipAudit } from '../../common/decorators';
 import type { CustomerPrincipal } from '../../common/types/principal';
 import { BroadcastPushDto, DeviceTokenDto, NotificationQueryDto, RemoveDeviceTokenDto } from './dto/notification.dto';
@@ -18,6 +18,12 @@ export class AdminNotificationsController {
   @Get('unread-count')
   unread() {
     return this.service.unreadCountAdmin();
+  }
+
+  @RequirePermissions('notifications:view')
+  @Sse('stream')
+  stream() {
+    return this.service.adminStream();
   }
 
   @SkipAudit()

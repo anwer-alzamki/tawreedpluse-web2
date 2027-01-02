@@ -1,6 +1,7 @@
 import { Injectable, Logger, NotFoundException, OnModuleInit, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NotificationType, Prisma } from '@prisma/client';
+import { Subject } from 'rxjs';
 import { PushService } from '../../common/push/push.service';
 import { QueueService } from '../../common/queue/queue.service';
 import { normalizeMediaUrl } from '../../common/utils/media-url';
@@ -24,6 +25,7 @@ const PUSH_BROADCAST = 'push.broadcast';
 @Injectable()
 export class NotificationsService implements OnModuleInit {
   private readonly logger = new Logger(NotificationsService.name);
+  private readonly adminEvents$ = new Subject<{ data: { id: string; type: string; titleEn: string; titleAr: string; data: unknown } }>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -37,11 +39,25 @@ export class NotificationsService implements OnModuleInit {
     this.queue.register<BroadcastPushDto>(PUSH_BROADCAST, (d) => this.deliverBroadcast(d));
   }
 
+  adminStream() {
+    return this.adminEvents$.asObservable();
+  }
+
   /** Staff inbox notification. Safe to call inside a transaction (pass `tx`). */
   async notifyAdmins(content: NotificationContent, tx: Tx = this.prisma) {
-    return tx.notification.create({
+    const created = await tx.notification.create({
       data: { audience: 'ADMIN', ...content, type: content.type as NotificationType, data: content.data ?? undefined },
     });
+    this.adminEvents$.next({
+      data: {
+        id: created.id,
+        type: String(created.type),
+        titleEn: created.titleEn,
+        titleAr: created.titleAr,
+        data: created.data ?? null,
+      },
+    });
+    return created;
   }
 
   /** Customer notification + FCM push. Call after the surrounding transaction has committed. */

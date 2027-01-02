@@ -64,7 +64,13 @@ export function OrdersView() {
     if (urlSearch) setSearch(urlSearch);
   }, [urlSearch, setSearch]);
 
-  const query = useQuery({ queryKey: ["orders", list.query], queryFn: () => ordersService.list(list.query), placeholderData: keepPreviousData });
+  const query = useQuery({
+    queryKey: ["orders", list.query],
+    queryFn: () => ordersService.list(list.query),
+    placeholderData: keepPreviousData,
+    refetchInterval: 10_000,
+    refetchOnWindowFocus: true,
+  });
   const paymentMethodsQuery = useQuery({
     queryKey: ["payment-methods", "order-filter"],
     queryFn: () => paymentMethodsService.list({ page: 1, limit: 100, status: "ALL" }),

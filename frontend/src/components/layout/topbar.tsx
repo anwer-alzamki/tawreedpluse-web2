@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bell, Languages, LogOut, Menu, Moon, Search, Sun, UserRound } from "lucide-react";
 import { useT } from "@/lib/i18n";
@@ -65,13 +65,26 @@ function NotificationsBell() {
   const qc = useQueryClient();
   const can = usePermission();
   const enabled = can("notifications:view");
+  const prevUnreadRef = useRef<number | null>(null);
   const count = useQuery({
     queryKey: ["notifications", "unread-count"],
     queryFn: notificationsService.unreadCount,
-    refetchInterval: 60_000,
+    refetchInterval: 10_000,
+    refetchOnWindowFocus: true,
     enabled,
   });
   const [open, setOpen] = useState(false);
+  const unread = count.data?.count ?? 0;
+
+  useEffect(() => {
+    if (prevUnreadRef.current !== null && unread > prevUnreadRef.current) {
+      qc.invalidateQueries({ queryKey: ["orders"] });
+      qc.invalidateQueries({ queryKey: ["notifications", "bell"] });
+      qc.invalidateQueries({ queryKey: ["notifications", "list"] });
+    }
+    prevUnreadRef.current = unread;
+  }, [unread, qc]);
+
   const list = useQuery({
     queryKey: ["notifications", "bell"],
     queryFn: () => notificationsService.list({ limit: 8 }),
@@ -87,7 +100,6 @@ function NotificationsBell() {
   });
 
   if (!enabled) return null;
-  const unread = count.data?.count ?? 0;
 
   return (
     <Popover open={open} onOpenChange={setOpen}>

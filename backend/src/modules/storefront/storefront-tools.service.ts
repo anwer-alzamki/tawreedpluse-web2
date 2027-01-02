@@ -914,6 +914,9 @@ export class StorefrontToolsService {
 
     const d = ctx.draftCheckout;
     const notes = typeof args.notes === 'string' && args.notes.trim() ? args.notes.trim() : d.notes;
+    const addressKey = d.addressId ?? d.pickupPointId ?? d.city ?? d.area ?? d.addressDescription ?? 'none';
+    const paymentKey = d.paymentMethodId ?? d.legacyPaymentMethod ?? 'none';
+    const addrPayHash = createHash('sha256').update(`${addressKey}:${paymentKey}`).digest('hex').slice(0, 8);
     const created = await this.orders.create(
       ctx.customerId,
       {
@@ -937,7 +940,7 @@ export class StorefrontToolsService {
       },
       ctx.lang,
       {
-        idempotencyKey: `web:${ctx.conversationId}:${previousHash.slice(0, 16)}`,
+        idempotencyKey: `web:${ctx.conversationId}:${previousHash.slice(0, 16)}:${addrPayHash}`,
         auditEntityType: 'WhatsAppOrder',
         auditMetadata: {
           conversationId: ctx.conversationId,

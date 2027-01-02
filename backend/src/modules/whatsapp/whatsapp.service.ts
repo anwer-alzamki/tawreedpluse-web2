@@ -28,6 +28,7 @@ import type { AdminPrincipal } from '../../common/types/principal';
 import type { AppConfig, WhatsAppConfig } from '../../config/configuration';
 import { PrismaService } from '../../database/prisma.service';
 import { DeliveryService } from '../delivery/delivery.service';
+import { deriveSmartActions } from '../storefront/storefront-actions';
 import { PaymentMethodsService } from '../payment-methods/payment-methods.service';
 import {
   WhatsAppControlsUpdateDto,
@@ -902,11 +903,12 @@ export class WhatsAppService implements OnModuleInit {
             lang === 'ar'
               ? 'تم حفظ عنوان التوصيل ✅\nاختر طريقة الدفع المناسبة:'
               : 'Delivery address saved ✅\nPlease choose your payment method:';
-          await this.sendAndLogButtons(conversation.id, ev.waId, payPrompt, [
-            { id: 'PAY_COD', title: lang === 'ar' ? 'الدفع عند الاستلام' : 'Cash on Delivery' },
-            { id: 'PAY_KURAIMI', title: lang === 'ar' ? 'الكريمي' : 'Kuraimi' },
-            { id: 'PAY_BANK_TRANSFER', title: lang === 'ar' ? 'تحويل بنكي' : 'Bank Transfer' },
-          ]);
+          await this.sendAndLogButtons(
+            conversation.id,
+            ev.waId,
+            payPrompt,
+            deriveSmartActions('AWAITING_PAYMENT_METHOD', 'payment', lang).map((a) => ({ id: a.id, title: a.label })),
+          );
         } else {
           const retryMsg =
             lang === 'ar'

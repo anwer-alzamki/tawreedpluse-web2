@@ -28,6 +28,7 @@ import {
   type StorefrontChoice,
   type StorefrontOnboardingState,
 } from './storefront-onboarding';
+import { deriveSmartActions, type SlotGuards } from './storefront-actions';
 import { looksLikePhoneInput, normalizeStorefrontPhone } from './storefront-phone';
 import { WhatsAppOtpService } from './whatsapp-otp.service';
 import {
@@ -1334,11 +1335,25 @@ export class StorefrontService {
       }));
 
       const verifiedName = sanitizeCustomerDisplayName(conv.onboarding.customerName) ?? sanitizeCustomerDisplayName(customerName);
+      const slotGuards: SlotGuards = {
+        hasName: Boolean(verifiedName),
+        hasBusinessActivity: Boolean(conv.onboarding.businessActivity || conv.onboarding.businessName),
+        hasNormalizedPhone: Boolean(hasCapturedPhone),
+        hasAddress: Boolean(
+          ctx.draftCheckout.addressId ||
+            ctx.draftCheckout.pickupPointId ||
+            ctx.draftCheckout.city ||
+            ctx.draftCheckout.area ||
+            ctx.draftCheckout.addressDescription,
+        ),
+        hasPaymentMethod: Boolean(ctx.draftCheckout.paymentMethodId || ctx.draftCheckout.legacyPaymentMethod),
+      };
       const stateSummary = JSON.stringify({
         authenticated: Boolean(effectiveCustomerId),
         customerPhoneRegistered: hasCapturedPhone,
         hasCapturedPhone,
         pricesUnlocked,
+        slotGuards,
         customerName: verifiedName,
         businessName: conv.onboarding.businessName || undefined,
         businessLocation: conv.onboarding.businessLocation || undefined,
@@ -1358,11 +1373,13 @@ export class StorefrontService {
       const priceLockInstruction = pricesUnlocked
         ? '- Business qualification is complete (`pricesUnlocked=true`). You may discuss verified YER prices returned by catalog tools.'
         : '- PRICES ARE LOCKED (`pricesUnlocked=false`). Do NOT state, estimate, or invent any product price or discount. Explain politely that registering business details is required to view prices.';
+      const antiRepetitionInstruction =
+        '- ANTI-REPETITION: Never ask again for any slot where `slotGuards.<flag>` is `true` (name, business activity, phone, address, or payment method).';
 
       const messages: ChatCompletionMessage[] = [
         {
           role: 'system',
-          content: `${COMMERCE_SYSTEM_PROMPT}\n${WEBSITE_ADDENDUM}\n${priceLockInstruction}\n\nCURRENT_SESSION_STATE:\n${stateSummary}`,
+          content: `${COMMERCE_SYSTEM_PROMPT}\n${WEBSITE_ADDENDUM}\n${priceLockInstruction}\n${antiRepetitionInstruction}\n\nCURRENT_SESSION_STATE:\n${stateSummary}`,
         },
         ...history,
         { role: 'user', content: defangTags(effectiveMessage) },
@@ -1538,17 +1555,7 @@ export class StorefrontService {
     }
 
     const awaitingConfirmationActions: StorefrontAction[] | undefined = isAwaitingConfirmation
-      ? lang === 'ar'
-        ? [
-            { id: 'confirm_order', label: 'تأكيد الطلب', value: 'تأكيد الطلب' },
-            { id: 'edit_address', label: 'تعديل العنوان', value: 'تعديل العنوان' },
-            { id: 'change_payment', label: 'تغيير طريقة الدفع', value: 'تغيير طريقة الدفع' },
-          ]
-        : [
-            { id: 'confirm_order', label: 'Confirm Order', value: 'Confirm Order' },
-            { id: 'edit_address', label: 'Edit Address', value: 'Edit Address' },
-            { id: 'change_payment', label: 'Change Payment', value: 'Change Payment' },
-          ]
+      ? deriveSmartActions('AWAITING_CONFIRMATION', 'awaiting_confirmation', lang, { hasItems: hasCartItems })
       : undefined;
 
     const isFulfillmentSelection =
@@ -1559,18 +1566,10 @@ export class StorefrontService {
         /سلتك جاهزة|your cart is ready/i.test(replyText));
 
     const fulfillmentActions: StorefrontAction[] | undefined = isFulfillmentSelection
-      ? lang === 'ar'
-        ? [
-            { id: 'delivery_home', label: 'توصيل للمنزل', value: 'توصيل للمنزل' },
-            { id: 'pickup_point', label: 'نقطة استلام', value: 'نقطة استلام' },
-            { id: 'add_more_items', label: 'إضافة منتج', value: 'إضافة منتج' },
-          ]
-        : [
-            { id: 'delivery_home', label: 'Home Delivery', value: 'Home Delivery' },
-            { id: 'pickup_point', label: 'Pickup Point', value: 'Pickup Point' },
-            { id: 'add_more_items', label: 'Add Product', value: 'Add Product' },
-          ]
-      : undefined;
+      ? deriveSmartActions('CART_CONFIRMATION', 'fulfillment', lang, { hasItems: hasCartItems })
+      : !ctx.createdOrder && !isAwaitingConfirmation && hasCartItems && ctx.draftCheckout.orderState === 'AWAITING_PAYMENT_METHOD'
+        ? deriveSmartActions('AWAITING_PAYMENT_METHOD', 'payment', lang, { hasItems: hasCartItems })
+        : undefined;
 
     if (isAwaitingConfirmation && ctx.latestOrderSummary) {
       const subtotalNum = Number(ctx.latestOrderSummary.subtotal || 0);
