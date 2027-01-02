@@ -513,7 +513,12 @@ export class OrdersService {
     };
   }
 
-  async create(customerId: string, dto: CreateOrderDto, lang: Lang, opts?: { idempotencyKey?: string }) {
+  async create(
+    customerId: string,
+    dto: CreateOrderDto,
+    lang: Lang,
+    opts?: { idempotencyKey?: string; auditEntityType?: string; auditMetadata?: Record<string, unknown> },
+  ) {
     await this.assertWholesaleEligible(customerId);
     const idempotencyKey = opts?.idempotencyKey?.trim() || undefined;
     if (idempotencyKey) {
@@ -605,6 +610,23 @@ export class OrdersService {
           },
           tx,
         );
+        if (opts?.auditEntityType) {
+          await tx.auditLog.create({
+            data: {
+              action: 'CREATE',
+              entityType: opts.auditEntityType,
+              entityId: created.id,
+              newValues: {
+                orderNumber: created.orderNumber,
+                customerId,
+                approvalStatus: 'PENDING_APPROVAL',
+                totalAmount: String(created.totalAmount),
+                currency: created.currency,
+                ...(opts.auditMetadata ?? {}),
+              } as Prisma.InputJsonValue,
+            },
+          });
+        }
         return created;
       });
     } catch (err) {

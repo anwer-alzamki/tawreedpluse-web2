@@ -420,14 +420,31 @@ export class StorefrontService {
     conv.language = lang;
 
     const currentOnboarding = conv.onboarding ?? buildInitialOnboardingState({ fullName: customerName });
-    const onboardingOutcome = processOnboardingTurn({
-      message: dto.message,
-      lang,
-      state: currentOnboarding,
-      isFirstTurn: conv.turns.length === 0,
-    });
+    const hasActiveQuoteOrConfirmation =
+      conv.draftCheckout?.orderState === 'AWAITING_CONFIRMATION' || Boolean(conv.draftCheckout?.confirmationHash);
+    const skipOnboardingForOrderAction =
+      (hasActiveQuoteOrConfirmation && isExplicitConfirmationMessage(dto.message)) ||
+      (Boolean(customerId ?? conv.persistedCustomerId) &&
+        /^(?:التأكد\s+من\s+طلبي|طلباتي|حالة\s+طلبي|حالة\s+طلباتي|check\s+my\s+order|my\s+orders|order\s+status)$/i.test(
+          dto.message.trim(),
+        ));
+    const onboardingOutcome = skipOnboardingForOrderAction
+      ? {
+          nextState: currentOnboarding,
+          handled: false,
+          profileUpdated: false,
+          shouldStartDiscovery: false,
+        }
+      : processOnboardingTurn({
+          message: dto.message,
+          lang,
+          state: currentOnboarding,
+          isFirstTurn: conv.turns.length === 0,
+        });
     conv.onboarding = onboardingOutcome.nextState;
-    let pricesUnlocked = computeBusinessQualified(conv.onboarding);
+    let pricesUnlocked =
+      computeBusinessQualified(conv.onboarding) ||
+      (Boolean(customerId) && (await this.isBusinessQualified(customerId, conv.id)));
 
     const userTurn: StorefrontTurn = {
       id: randomUUID(),
@@ -759,6 +776,170 @@ export class StorefrontService {
         orderSummary: ctx.latestOrderSummary ?? null,
         createdOrder: null,
       };
+    }
+
+    const isCheckMyOrderIntent =
+      !onboardingOutcome.shouldStartDiscovery &&
+      /^(?:التأكد\s+من\s+طلبي|طلباتي|حالة\s+طلبي|حالة\s+طلباتي|check\s+my\s+order|my\s+orders|order\s+status)$/i.test(
+        trimmedEffective,
+      );
+
+    if (isCheckMyOrderIntent) {
+      let statusText = '';
+      if (!effectiveCustomerId) {
+        statusText =
+          lang === 'ar'
+            ? 'يرجى تزويدي برقم هاتفك المسجل هنا في المحادثة للتحقق من طلباتك.'
+            : 'Please share your registered phone number here in the chat so I can check your orders.';
+      } else {
+        const statusRes = await this.tools.executeTool('get_order_status', {}, ctx);
+        const recent = Array.isArray(statusRes.recentOrders)
+          ? (statusRes.recentOrders as Array<{ orderNumber: string; status: string; totalAmount: string | number; currency: string }>)
+          : [];
+        if (!recent.length) {
+          statusText =
+            lang === 'ar'
+              ? 'لا توجد طلبات مسجلة لديك حالياً. يمكنك تصفح العروض وإضافة منتجات لبدء طلب جديد!'
+              : 'You have no orders recorded yet. You can browse offers and add products to start a new order!';
+        } else {
+          const lines = recent.map(
+            (o, idx) => `${idx + 1}. ${o.orderNumber} — ${o.status} (${String(o.totalAmount)} ${o.currency})`,
+          );
+          statusText = lang === 'ar' ? `طلباتك الأخيرة:\n${lines.join('\n')}` : `Your recent orders:\n${lines.join('\n')}`;
+        }
+      }
+      const choices: StorefrontChoice[] =
+        lang === 'ar'
+          ? [{ label: 'إضافة طلب جديد', value: 'إضافة طلب جديد' }]
+          : [{ label: 'New Order', value: 'New Order' }];
+      const assistantTurn: StorefrontTurn = {
+        id: randomUUID(),
+        role: 'assistant',
+        text: statusText,
+        language: lang,
+        choices,
+        orderSummary: null,
+        createdOrder: null,
+        createdAt: new Date().toISOString(),
+      };
+      conv.turns.push(userTurn, assistantTurn);
+      await this.saveConversation(conv);
+      const response: StorefrontChatResult = {
+        conversationId: conv.id,
+        guestSessionId,
+        language: lang,
+        usedFallback: false,
+        pricesUnlocked,
+        onboarding: conv.onboarding,
+        turn: assistantTurn,
+        recentProducts: conv.recentProducts,
+        orderSummary: null,
+        createdOrder: null,
+      };
+      if (clientMessageId) {
+        await this.cache.set(idemCacheKey(ownerKey, clientMessageId), response, IDEM_TTL_SECONDS);
+      }
+      return response;
+    }
+
+    const isConfirmOrderWebIntent =
+      !onboardingOutcome.shouldStartDiscovery &&
+      pricesUnlocked &&
+      isExplicitConfirmationMessage(trimmedEffective) &&
+      (ctx.draftCheckout.orderState === 'AWAITING_CONFIRMATION' || Boolean(ctx.draftCheckout.confirmationHash));
+
+    if (isConfirmOrderWebIntent) {
+      if (!ctx.draftCheckout.confirmationHash && effectiveCustomerId) {
+        await this.tools.buildAuthoritativeSummary(ctx);
+      }
+      if (ctx.draftCheckout.confirmationHash && effectiveCustomerId) {
+        ctx.customerId = effectiveCustomerId;
+        ctx.allowOrderConfirmation = true;
+        const confirmRes = await this.tools.confirmOrder({ confirmed: true }, ctx);
+        if (confirmRes.ok === true && ctx.createdOrder) {
+          ctx.draftCheckout.orderState = 'IDLE';
+          conv.draftCheckout = ctx.draftCheckout;
+          const okText =
+            lang === 'ar'
+              ? `تم اعتماد طلبك بنجاح! رقم الطلب: ${ctx.createdOrder.orderNumber}\nالإجمالي: ${ctx.createdOrder.totalAmount} ${ctx.createdOrder.currency}`
+              : `Your order has been confirmed! Order number: ${ctx.createdOrder.orderNumber}\nTotal: ${ctx.createdOrder.totalAmount} ${ctx.createdOrder.currency}`;
+          const choices: StorefrontChoice[] =
+            lang === 'ar'
+              ? [
+                  { label: 'التأكد من طلبي', value: 'التأكد من طلبي' },
+                  { label: 'إضافة طلب جديد', value: 'إضافة طلب جديد' },
+                ]
+              : [
+                  { label: 'Check My Order', value: 'Check My Order' },
+                  { label: 'New Order', value: 'New Order' },
+                ];
+          const assistantTurn: StorefrontTurn = {
+            id: randomUUID(),
+            role: 'assistant',
+            text: okText,
+            language: lang,
+            orderState: 'IDLE',
+            choices,
+            orderSummary: null,
+            createdOrder: ctx.createdOrder,
+            createdAt: new Date().toISOString(),
+          };
+          conv.turns.push(userTurn, assistantTurn);
+          await this.saveConversation(conv);
+          const response: StorefrontChatResult = {
+            conversationId: conv.id,
+            guestSessionId,
+            language: lang,
+            usedFallback: false,
+            pricesUnlocked,
+            onboarding: conv.onboarding,
+            turn: assistantTurn,
+            recentProducts: conv.recentProducts,
+            orderSummary: null,
+            createdOrder: ctx.createdOrder,
+          };
+          if (clientMessageId) {
+            await this.cache.set(idemCacheKey(ownerKey, clientMessageId), response, IDEM_TTL_SECONDS);
+          }
+          return response;
+        }
+
+        conv.draftCheckout = ctx.draftCheckout;
+        const failText =
+          typeof confirmRes.message === 'string' && confirmRes.message.trim()
+            ? confirmRes.message
+            : lang === 'ar'
+              ? 'تعذر اعتماد الطلب حالياً. يرجى مراجعة ملخص الطلب وتفاصيل التوصيل والدفع ثم المحاولة مرة أخرى.'
+              : 'Could not confirm the order right now. Please review your order summary, delivery, and payment details and try again.';
+        const assistantTurn: StorefrontTurn = {
+          id: randomUUID(),
+          role: 'assistant',
+          text: failText,
+          language: lang,
+          ...(ctx.draftCheckout.orderState ? { orderState: ctx.draftCheckout.orderState } : {}),
+          orderSummary: ctx.latestOrderSummary ?? null,
+          createdOrder: null,
+          createdAt: new Date().toISOString(),
+        };
+        conv.turns.push(userTurn, assistantTurn);
+        await this.saveConversation(conv);
+        const response: StorefrontChatResult = {
+          conversationId: conv.id,
+          guestSessionId,
+          language: lang,
+          usedFallback: false,
+          pricesUnlocked,
+          onboarding: conv.onboarding,
+          turn: assistantTurn,
+          recentProducts: conv.recentProducts,
+          orderSummary: ctx.latestOrderSummary ?? null,
+          createdOrder: null,
+        };
+        if (clientMessageId) {
+          await this.cache.set(idemCacheKey(ownerKey, clientMessageId), response, IDEM_TTL_SECONDS);
+        }
+        return response;
+      }
     }
 
     const isGoToCartIntent =
@@ -1162,6 +1343,27 @@ export class StorefrontService {
         productIdsToShow = fb.cards.map((c) => c.productId);
         usedFallback = true;
       }
+    }
+
+    replyText = replyText
+      .replace(/https?:\/\/[^\s]*\/orders[^\s]*/gi, '')
+      .replace(/(?:^|\s)\/orders(?:\/[^\s]*)?/gi, '')
+      .trim();
+
+    if (
+      !ctx.createdOrder &&
+      /(?:تم\s+(?:اعتماد|تأكيد|استلام\s+وتأكيد|رفع)\s+طلبك|order\s+(?:has\s+been\s+)?(?:confirmed|placed|submitted|approved))/i.test(
+        replyText,
+      )
+    ) {
+      replyText =
+        lang === 'ar'
+          ? 'لم يتم اعتماد الطلب بعد. يرجى مراجعة ملخص الطلب والضغط على زر «تأكيد الطلب» أدناه لإتمام الطلب.'
+          : 'Your order has not been confirmed yet. Please review the order summary and tap "Confirm Order" below to complete it.';
+    }
+
+    if (ctx.createdOrder) {
+      ctx.draftCheckout.orderState = 'IDLE';
     }
 
     const lastAssistantTurn = [...conv.turns].reverse().find((t) => t.role === 'assistant');

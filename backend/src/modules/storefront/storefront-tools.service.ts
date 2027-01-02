@@ -930,7 +930,15 @@ export class StorefrontToolsService {
         notes,
       },
       ctx.lang,
-      { idempotencyKey: `web:${ctx.conversationId}:${previousHash.slice(0, 16)}` },
+      {
+        idempotencyKey: `web:${ctx.conversationId}:${previousHash.slice(0, 16)}`,
+        auditEntityType: 'WhatsAppOrder',
+        auditMetadata: {
+          conversationId: ctx.conversationId,
+          approvalStatus: 'PENDING_APPROVAL',
+          source: 'storefront_chat',
+        },
+      },
     );
 
     ctx.draftCheckout = {};
@@ -944,6 +952,7 @@ export class StorefrontToolsService {
 
     return {
       ok: true,
+      orderId: created.id,
       order: ctx.createdOrder,
     };
   }

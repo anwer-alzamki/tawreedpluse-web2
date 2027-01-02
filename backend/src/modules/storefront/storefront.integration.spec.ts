@@ -484,4 +484,80 @@ describe('Storefront Conversational Commerce Integration', () => {
     expect(startB.body.data.turn.text).not.toContain('يسلم');
     expect(startB.body.data.turn.text).not.toContain('بقالة السعادة');
   });
+
+  it('persists order atomically on chat confirm_order, passes WhatsAppOrder audit metadata, supports check_my_order, and never emits /orders links', async () => {
+    const tokenA = await jwt.signAsync({ sub: custAId, typ: 'customer' }, { audience: JWT_AUDIENCE.customer });
+    const ordersSvc = app.get(OrdersService);
+    const chatInit = await request(app.getHttpServer())
+      .post('/api/v1/storefront/chat')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ message: 'مرحبا' });
+    expect(chatInit.status).toBe(200);
+    const convId = chatInit.body.data.conversationId;
+
+    // Attempting to confirm without an active quote must never emit "تم اعتماد طلبك بنجاح"
+    const emptyConfirm = await request(app.getHttpServer())
+      .post('/api/v1/storefront/chat')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ conversationId: convId, message: 'تأكيد الطلب' });
+    expect(emptyConfirm.status).toBe(200);
+    expect(emptyConfirm.body.data.createdOrder).toBeNull();
+    expect(emptyConfirm.body.data.turn.text).not.toMatch(/تم\s+اعتماد\s+طلبك\s+بنجاح/);
+    expect(emptyConfirm.body.data.turn.text).not.toContain('/orders');
+
+    // Add item + quote so AWAITING_CONFIRMATION is active
+    await request(app.getHttpServer())
+      .post('/api/v1/storefront/cart/items')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ productId: prodId, variantId: varId, quantity: 1, conversationId: convId });
+
+    const quoteRes = await request(app.getHttpServer())
+      .post('/api/v1/storefront/orders/quote')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({
+        conversationId: convId,
+        deliveryMethod: DeliveryMethod.PICKUP_POINT,
+        pickupPointId: pickupId,
+        paymentMethodId: pmId,
+      });
+    expect(quoteRes.status).toBe(200);
+    expect(quoteRes.body.data.summary.readyForConfirmation).toBe(true);
+
+    // Confirm via chat message "تأكيد الطلب"
+    const confirmChat = await request(app.getHttpServer())
+      .post('/api/v1/storefront/chat')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ conversationId: convId, message: 'تأكيد الطلب' });
+    expect(confirmChat.status).toBe(200);
+    expect(confirmChat.body.data.createdOrder).toBeTruthy();
+    expect(confirmChat.body.data.createdOrder.id).toBeTruthy();
+    expect(confirmChat.body.data.createdOrder.orderNumber).toMatch(/^TWD-/);
+    expect(confirmChat.body.data.turn.text).toContain('تم اعتماد طلبك بنجاح!');
+    expect(confirmChat.body.data.turn.text).not.toContain('/orders');
+    expect(confirmChat.body.data.turn.choices).toEqual([
+      { label: 'التأكد من طلبي', value: 'التأكد من طلبي' },
+      { label: 'إضافة طلب جديد', value: 'إضافة طلب جديد' },
+    ]);
+
+    const createMock = ordersSvc.create as jest.Mock;
+    const lastCreateCall = createMock.mock.calls[createMock.mock.calls.length - 1];
+    expect(lastCreateCall[3]).toEqual(
+      expect.objectContaining({
+        auditEntityType: 'WhatsAppOrder',
+        auditMetadata: expect.objectContaining({
+          approvalStatus: 'PENDING_APPROVAL',
+          source: 'storefront_chat',
+        }),
+      }),
+    );
+
+    // Check order in-chat via "التأكد من طلبي"
+    const checkChat = await request(app.getHttpServer())
+      .post('/api/v1/storefront/chat')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ conversationId: convId, message: 'التأكد من طلبي' });
+    expect(checkChat.status).toBe(200);
+    expect(checkChat.body.data.turn.text).toContain(confirmChat.body.data.createdOrder.orderNumber);
+    expect(checkChat.body.data.turn.text).not.toContain('/orders');
+  });
 });

@@ -1028,6 +1028,7 @@ export class WhatsAppCommerceToolsService {
       };
     }
 
+    const approvalSubmission = args.approvalSubmission === true;
     const created = await this.orders.create(
       ctx.customerId,
       {
@@ -1041,10 +1042,17 @@ export class WhatsAppCommerceToolsService {
         notes: typeof args.notes === 'string' && args.notes.trim() ? args.notes.trim() : ctx.draftCheckout.notes,
       },
       ctx.lang,
-      { idempotencyKey: previousIdempotencyKey },
+      {
+        idempotencyKey: previousIdempotencyKey,
+        auditEntityType: 'WhatsAppOrder',
+        auditMetadata: {
+          conversationId: ctx.conversationId,
+          approvalStatus: approvalSubmission ? 'PENDING_APPROVAL' : 'CONFIRMED',
+          source: 'whatsapp_chat',
+        },
+      },
     );
 
-    const approvalSubmission = args.approvalSubmission === true;
     const nextStage = 'IDLE';
     ctx.createdOrderId = created.id;
     ctx.draftCheckout = { orderState: 'IDLE' };
@@ -1053,24 +1061,6 @@ export class WhatsAppCommerceToolsService {
       stage: nextStage,
       lastOrderId: created.id,
     });
-
-    await this.prisma.auditLog
-      .create({
-        data: {
-          action: 'CREATE',
-          entityType: 'WhatsAppOrder',
-          entityId: created.id,
-          newValues: {
-            orderNumber: created.orderNumber,
-            customerId: ctx.customerId,
-            conversationId: ctx.conversationId,
-            approvalStatus: approvalSubmission ? 'PENDING_APPROVAL' : created.status,
-            totalAmount: String(created.totalAmount),
-            currency: created.currency,
-          } as Prisma.InputJsonValue,
-        },
-      })
-      .catch(() => undefined);
 
     return {
       ok: true,
