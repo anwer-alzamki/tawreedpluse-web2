@@ -1434,6 +1434,7 @@ export class StorefrontService {
     const nextState: StorefrontOnboardingState = {
       ...(conv.onboarding ?? {}),
       stage: 'awaiting_returning_otp',
+      ...(existingCustomer && nameMatches && normalizedPhone ? { returningCandidatePhone: normalizedPhone } : {}),
       businessQualified: false,
     };
     conv.onboarding = nextState;
@@ -1473,7 +1474,11 @@ export class StorefrontService {
       };
     }
 
-    const status = await this.whatsAppOtp.checkInboundVerificationStatus(conv.ownerKey, conv.id);
+    const status = await this.whatsAppOtp.checkInboundVerificationStatus(
+      conv.ownerKey,
+      conv.id,
+      conv.onboarding?.returningCandidatePhone,
+    );
     if (!status.ok || !status.customerId) {
       const nextState: StorefrontOnboardingState = {
         ...(conv.onboarding ?? {}),

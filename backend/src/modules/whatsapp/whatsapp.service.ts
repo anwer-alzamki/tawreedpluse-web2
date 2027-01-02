@@ -340,13 +340,14 @@ export class WhatsAppService implements OnModuleInit {
         },
       });
 
+      const inboundVerifyPayload = [ev.textBody, ev.interactiveId].filter(Boolean).join(' ').trim();
       const inboundVerify = await confirmInboundVerificationChallenge(
         this.cache,
         ev.waId,
-        ev.textBody,
+        inboundVerifyPayload,
         this.logger,
       );
-      if (inboundVerify.matched && /^VERIFY-/i.test(ev.textBody.trim())) {
+      if (inboundVerify.matched && /VERIFY-[A-Z0-9]{6,12}/i.test(inboundVerifyPayload)) {
         await this.markEventProcessed(eventId);
         return { verifiedInbound: true };
       }

@@ -512,4 +512,70 @@ describe('WhatsAppOtpService', () => {
       normalizedPhone: '+967771234567',
     });
   });
+
+  it('inbound verification: matches VERIFY-29182AEE by token first, marks VERIFIED, and binds phoneVerified on session', async () => {
+    // Seed an earlier challenge on the same phone so phoneKey points to the older one,
+    // then seed a newer challenge and confirm by token first (simulating VERIFY-29182AEE).
+    await service.issueInboundVerificationChallenge({
+      ownerKey: 'guest:old',
+      conversationId: 'conv-old',
+      customerId: 'cust-old',
+      normalizedPhone: '+967771234567',
+    });
+    const target = await service.issueInboundVerificationChallenge({
+      ownerKey: 'guest:new',
+      conversationId: 'conv-new',
+      customerId: 'cust-new',
+      normalizedPhone: '+967771234567',
+    });
+    // Simulate active storefront conversation in cache
+    cacheMap.set('storefront:conv:guest:new:conv-new', {
+      id: 'conv-new',
+      ownerKey: 'guest:new',
+      onboarding: { stage: 'awaiting_returning_otp', phoneVerified: false },
+    });
+
+    // Overwrite phoneKey with older challenge to prove token-first lookup wins
+    cacheMap.set('storefront:inbound-verify:phone:+967771234567', {
+      challengeId: 'stale-challenge-id',
+      ownerKey: 'guest:old',
+      conversationId: 'conv-old',
+      expiresAtMs: Date.now() + 60_000,
+    });
+
+    const res = await confirmInboundVerificationChallenge(
+      cacheMock,
+      '967771234567',
+      `  verify-${target.shortToken.toLowerCase()}  `,
+    );
+    expect(res).toEqual({
+      matched: true,
+      ownerKey: 'guest:new',
+      conversationId: 'conv-new',
+      customerId: 'cust-new',
+    });
+
+    const sessionChallenge = cacheMap.get('storefront:inbound-verify:session:guest:new:conv-new') as {
+      status: string;
+      verified: boolean;
+      verifiedAt: string;
+    };
+    expect(sessionChallenge.status).toBe('VERIFIED');
+    expect(sessionChallenge.verified).toBe(true);
+    expect(typeof sessionChallenge.verifiedAt).toBe('string');
+
+    const storedConv = cacheMap.get('storefront:conv:guest:new:conv-new') as {
+      onboarding: { phoneVerified: boolean; returningCandidatePhone: string };
+    };
+    expect(storedConv.onboarding.phoneVerified).toBe(true);
+    expect(storedConv.onboarding.returningCandidatePhone).toBe('+967771234567');
+
+    // Check-verification by phone fallback also succeeds within TTL
+    const checked = await service.checkInboundVerificationStatus('guest:new', 'conv-new', '+967771234567');
+    expect(checked).toEqual({
+      ok: true,
+      customerId: 'cust-new',
+      normalizedPhone: '+967771234567',
+    });
+  });
 });

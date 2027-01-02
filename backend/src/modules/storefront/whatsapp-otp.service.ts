@@ -591,6 +591,7 @@ export class WhatsAppOtpService {
   async checkInboundVerificationStatus(
     ownerKey: string,
     conversationId: string,
+    candidatePhone?: string,
   ): Promise<{
     ok: boolean;
     customerId?: string;
@@ -602,24 +603,49 @@ export class WhatsAppOtpService {
       customerId: string;
       normalizedPhone: string;
       waMeUrl?: string;
+      status?: string;
       verified: boolean;
+      verifiedAt?: string;
       expiresAtMs: number;
     }>(sessionKey);
+
+    if (challenge && Date.now() <= challenge.expiresAtMs && (challenge.verified || challenge.status === 'VERIFIED') && challenge.customerId) {
+      await this.cache.del(sessionKey);
+      if (challenge.normalizedPhone) {
+        await this.cache.del(`storefront:inbound-verify:verified-phone:${challenge.normalizedPhone}`);
+      }
+      return {
+        ok: true,
+        customerId: challenge.customerId,
+        normalizedPhone: challenge.normalizedPhone,
+      };
+    }
+
+    const normalizedCandidate = candidatePhone ? normalizeStorefrontPhone(candidatePhone) : null;
+    if (normalizedCandidate) {
+      const verifiedPhoneKey = `storefront:inbound-verify:verified-phone:${normalizedCandidate}`;
+      const byPhone = await this.cache.get<{
+        customerId: string;
+        normalizedPhone: string;
+        status?: string;
+        verified: boolean;
+        expiresAtMs: number;
+      }>(verifiedPhoneKey);
+      if (byPhone && Date.now() <= byPhone.expiresAtMs && (byPhone.verified || byPhone.status === 'VERIFIED') && byPhone.customerId) {
+        await this.cache.del(verifiedPhoneKey);
+        await this.cache.del(sessionKey);
+        return {
+          ok: true,
+          customerId: byPhone.customerId,
+          normalizedPhone: byPhone.normalizedPhone,
+        };
+      }
+    }
 
     if (!challenge || Date.now() > challenge.expiresAtMs) {
       return { ok: false };
     }
-    if (!challenge.verified || !challenge.customerId) {
-      return { ok: false, waMeUrl: challenge.waMeUrl };
-    }
-
-    // Consume single-use verification state after restoring profile.
-    await this.cache.del(sessionKey);
-    return {
-      ok: true,
-      customerId: challenge.customerId,
-      normalizedPhone: challenge.normalizedPhone,
-    };
+    return { ok: false, waMeUrl: challenge.waMeUrl };
   }
 }
 
@@ -653,7 +679,7 @@ export async function confirmInboundVerificationChallenge(
 }> {
   try {
     const phoneCandidates = buildWebhookPhoneCandidates(senderPhone);
-    const tokenMatch = (textBody ?? '').trim().match(/VERIFY-([A-Z0-9_-]+)/i);
+    const tokenMatch = (textBody ?? '').trim().match(/VERIFY-([A-Z0-9]{6,12})/i);
     const providedToken = tokenMatch?.[1]?.toUpperCase();
 
     if (phoneCandidates.length === 0 && !providedToken) {
@@ -669,22 +695,26 @@ export async function confirmInboundVerificationChallenge(
     let pointer: InboundPointer | null = null;
     let matchedPhoneKey: string | null = null;
 
-    for (const candidate of phoneCandidates) {
-      const candidateKey = `storefront:inbound-verify:phone:${candidate}`;
-      const hit = await cache.get<InboundPointer>(candidateKey);
-      if (hit && Date.now() <= hit.expiresAtMs) {
-        pointer = hit;
-        matchedPhoneKey = candidateKey;
-        break;
-      }
-    }
-
-    if (!pointer && providedToken) {
+    // 1. Match pending verification challenge by token first.
+    if (providedToken) {
       const tokenHash = createHash('sha256').update(providedToken).digest('hex');
       const tokenLookupKey = `storefront:inbound-verify:token:${tokenHash}`;
       const tokenHit = await cache.get<InboundPointer>(tokenLookupKey);
       if (tokenHit && Date.now() <= tokenHit.expiresAtMs) {
         pointer = tokenHit;
+      }
+    }
+
+    // 2. Fall back to normalized E.164 phone if still open and within TTL.
+    if (!pointer) {
+      for (const candidate of phoneCandidates) {
+        const candidateKey = `storefront:inbound-verify:phone:${candidate}`;
+        const hit = await cache.get<InboundPointer>(candidateKey);
+        if (hit && Date.now() <= hit.expiresAtMs) {
+          pointer = hit;
+          matchedPhoneKey = candidateKey;
+          break;
+        }
       }
     }
 
@@ -703,7 +733,9 @@ export async function confirmInboundVerificationChallenge(
       tokenHashHex: string;
       tokenKey?: string;
       waMeUrl?: string;
+      status?: string;
       verified: boolean;
+      verifiedAt?: string;
       used: boolean;
       expiresAtMs: number;
     }>(sessionKey);
@@ -716,7 +748,7 @@ export async function confirmInboundVerificationChallenge(
     ) {
       return { matched: false };
     }
-    if (challenge.used && challenge.verified) {
+    if (challenge.used && (challenge.verified || challenge.status === 'VERIFIED')) {
       return {
         matched: true,
         alreadyVerified: true,
@@ -745,15 +777,53 @@ export async function confirmInboundVerificationChallenge(
     }
 
     const remainingSeconds = Math.max(1, Math.ceil((challenge.expiresAtMs - Date.now()) / 1000));
+    const verifiedAt = new Date().toISOString();
     await cache.set(
       sessionKey,
       {
         ...challenge,
+        status: 'VERIFIED',
         verified: true,
+        verifiedAt,
         used: true,
       },
       remainingSeconds,
     );
+    await cache.set(
+      `storefront:inbound-verify:verified-phone:${challenge.normalizedPhone}`,
+      {
+        customerId: challenge.customerId,
+        normalizedPhone: challenge.normalizedPhone,
+        status: 'VERIFIED',
+        verified: true,
+        verifiedAt,
+        expiresAtMs: challenge.expiresAtMs,
+      },
+      remainingSeconds,
+    );
+
+    // Bind phoneVerified = true on the linked storefront conversation session idempotently.
+    const convKey = `storefront:conv:${challenge.ownerKey}:${challenge.conversationId}`;
+    const storedConv = await cache.get<Record<string, unknown>>(convKey);
+    if (storedConv && typeof storedConv === 'object') {
+      const prevOnboarding =
+        storedConv.onboarding && typeof storedConv.onboarding === 'object'
+          ? (storedConv.onboarding as Record<string, unknown>)
+          : {};
+      await cache.set(
+        convKey,
+        {
+          ...storedConv,
+          onboarding: {
+            ...prevOnboarding,
+            phoneVerified: true,
+            returningCandidatePhone: challenge.normalizedPhone,
+          },
+        },
+        60 * 60 * 24,
+      );
+    }
+
     await cache.del(matchedPhoneKey ?? `storefront:inbound-verify:phone:${challenge.normalizedPhone}`);
     if (challenge.tokenKey) {
       await cache.del(challenge.tokenKey);
@@ -762,6 +832,7 @@ export async function confirmInboundVerificationChallenge(
     logger?.log(
       JSON.stringify({
         event: 'storefront.inbound_verification_confirmed',
+        status: 'VERIFIED',
         conversationId: challenge.conversationId,
       }),
     );
