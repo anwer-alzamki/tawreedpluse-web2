@@ -1257,17 +1257,23 @@ export class StorefrontService {
     if (isAwaitingConfirmation) {
       ctx.draftCheckout.orderState = 'AWAITING_CONFIRMATION';
       conv.draftCheckout = ctx.draftCheckout;
+      if (!ctx.latestOrderSummary && effectiveCustomerId && pricesUnlocked) {
+        const sumRes = await this.tools.buildAuthoritativeSummary(ctx);
+        if (sumRes.ok === true && sumRes.summary) {
+          ctx.latestOrderSummary = sumRes.summary as StorefrontOrderSummaryView;
+        }
+      }
     }
 
     const awaitingConfirmationActions: StorefrontAction[] | undefined = isAwaitingConfirmation
       ? lang === 'ar'
         ? [
-            { id: 'confirm_order', label: 'أؤكد الطلب', value: 'أؤكد الطلب' },
+            { id: 'confirm_order', label: 'تأكيد نهائي', value: 'تأكيد نهائي' },
             { id: 'edit_address', label: 'تعديل العنوان', value: 'تعديل العنوان' },
             { id: 'change_payment', label: 'تغيير طريقة الدفع', value: 'تغيير طريقة الدفع' },
           ]
         : [
-            { id: 'confirm_order', label: 'Confirm Order', value: 'Confirm Order' },
+            { id: 'confirm_order', label: 'Final Confirm', value: 'Final Confirm' },
             { id: 'edit_address', label: 'Edit Address', value: 'Edit Address' },
             { id: 'change_payment', label: 'Change Payment', value: 'Change Payment' },
           ]
@@ -1295,10 +1301,14 @@ export class StorefrontService {
 
     if (isAwaitingConfirmation && ctx.latestOrderSummary) {
       const subtotalNum = Number(ctx.latestOrderSummary.subtotal || 0);
-      const deliveryNum = Number(ctx.latestOrderSummary.shippingFee || 0);
+      const deliveryNum = Number(ctx.latestOrderSummary.shippingFee ?? 0);
       const computedTotal = Number.isFinite(subtotalNum) && Number.isFinite(deliveryNum)
         ? subtotalNum + deliveryNum
         : Number(ctx.latestOrderSummary.total || 0);
+      if (ctx.latestOrderSummary.shippingFee === null) {
+        ctx.latestOrderSummary.shippingFee = deliveryNum.toFixed(2);
+      }
+      ctx.latestOrderSummary.total = computedTotal.toFixed(2);
       const fmt = (n: number) => n.toLocaleString('en-US', { maximumFractionDigits: 2 });
       const currencyLabel = lang === 'ar' && ctx.latestOrderSummary.currency === 'YER' ? 'ر.ي' : ctx.latestOrderSummary.currency;
       const singleTotalLine =

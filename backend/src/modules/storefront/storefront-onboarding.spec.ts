@@ -852,6 +852,12 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
     expect(rConfirmView.turn.orderState).toBe('AWAITING_CONFIRMATION');
     expect(rConfirmView.turn.text).toContain('الإجمالي النهائي: 8,000 + 25 = 8,025 ر.ي');
     expect(rConfirmView.turn.text).not.toContain('9999');
-    expect(rConfirmView.turn.actions?.map((a) => a.id)).toEqual(['confirm_order', 'edit_address', 'change_payment']);
+    expect(rConfirmView.turn.orderSummary?.total).toBe('8025.00');
+    expect(rConfirmView.turn.orderSummary?.shippingFee).toBe('25.00');
+    expect(rConfirmView.turn.actions).toEqual([
+      { id: 'confirm_order', label: 'تأكيد نهائي', value: 'تأكيد نهائي' },
+      { id: 'edit_address', label: 'تعديل العنوان', value: 'تعديل العنوان' },
+      { id: 'change_payment', label: 'تغيير طريقة الدفع', value: 'تغيير طريقة الدفع' },
+    ]);
   });
 });

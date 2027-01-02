@@ -736,8 +736,18 @@ export function StorefrontView({ initialLang = "ar" }: { initialLang?: Storefron
                               ? [
                                   {
                                     id: "confirm_order",
-                                    label: lang === "ar" ? "أؤكد الطلب" : "Confirm Order",
-                                    value: lang === "ar" ? "أؤكد الطلب" : "Confirm Order",
+                                    label: lang === "ar" ? "تأكيد نهائي" : "Final Confirm",
+                                    value: lang === "ar" ? "تأكيد نهائي" : "Final Confirm",
+                                  },
+                                  {
+                                    id: "edit_address",
+                                    label: lang === "ar" ? "تعديل العنوان" : "Edit Address",
+                                    value: lang === "ar" ? "تعديل العنوان" : "Edit Address",
+                                  },
+                                  {
+                                    id: "change_payment",
+                                    label: lang === "ar" ? "تغيير طريقة الدفع" : "Change Payment",
+                                    value: lang === "ar" ? "تغيير طريقة الدفع" : "Change Payment",
                                   },
                                 ]
                               : [];
@@ -1154,9 +1164,11 @@ function OrderSummaryCard({
         <div className="flex justify-between">
           <span className="text-muted-foreground">{copy.deliveryFee}</span>
           <span>
-            {summary.deliveryVerified && summary.shippingFee !== null
+            {summary.shippingFee !== null
               ? formatYer(summary.shippingFee, lang)
-              : copy.deliveryPending}
+              : summary.readyForConfirmation
+                ? formatYer("0.00", lang)
+                : copy.deliveryPending}
           </span>
         </div>
         {Number(summary.discountAmount) > 0 && (

@@ -812,6 +812,15 @@ export class StorefrontToolsService {
       }
     }
 
+    if (items.length && d.deliveryMethod && shippingFee === null) {
+      const dm = deliveryMethods.find((m) => m.method === d.deliveryMethod);
+      const fallbackFee = dm?.fee != null ? String(dm.fee) : d.deliveryMethod === DeliveryMethod.PICKUP_POINT ? '0.00' : null;
+      if (fallbackFee !== null) {
+        shippingFee = fallbackFee;
+        totalD = subtotalD.sub(discountD).add(D(fallbackFee)).add(taxD);
+      }
+    }
+
     const outOfStock = items.some((i) => !i.inStock || i.quantity > i.availableQuantity);
     if (outOfStock) missingFields.push('stockValidation');
 
