@@ -793,9 +793,26 @@ export class StorefrontService {
             : 'Please share your registered phone number here in the chat so I can check your orders.';
       } else {
         const statusRes = await this.tools.executeTool('get_order_status', {}, ctx);
-        const recent = Array.isArray(statusRes.recentOrders)
+        let recent = Array.isArray(statusRes.recentOrders)
           ? (statusRes.recentOrders as Array<{ orderNumber: string; status: string; totalAmount: string | number; currency: string }>)
           : [];
+        if (!recent.length && conv.onboarding?.customerPhone && typeof this.prisma?.order?.findMany === 'function') {
+          const phoneVariants = this.buildPhoneLookupVariants(conv.onboarding.customerPhone);
+          if (phoneVariants.length) {
+            const byPhone = await this.prisma.order.findMany({
+              where: { customer: { phone: { in: phoneVariants } } },
+              orderBy: { placedAt: 'desc' },
+              take: 5,
+              select: { orderNumber: true, status: true, totalAmount: true, currency: true },
+            });
+            recent = byPhone.map((o) => ({
+              orderNumber: o.orderNumber,
+              status: o.status,
+              totalAmount: String(o.totalAmount),
+              currency: o.currency,
+            }));
+          }
+        }
         if (!recent.length) {
           statusText =
             lang === 'ar'
@@ -941,6 +958,40 @@ export class StorefrontService {
         }
         return response;
       }
+
+      conv.draftCheckout = ctx.draftCheckout;
+      const missingText =
+        lang === 'ar'
+          ? 'يرجى استكمال تفاصيل التوصيل وطريقة الدفع في ملخص الطلب قبل الاعتماد.'
+          : 'Please complete your delivery and payment details in the order summary before confirming.';
+      const assistantTurn: StorefrontTurn = {
+        id: randomUUID(),
+        role: 'assistant',
+        text: missingText,
+        language: lang,
+        ...(ctx.draftCheckout.orderState ? { orderState: ctx.draftCheckout.orderState } : {}),
+        orderSummary: ctx.latestOrderSummary ?? null,
+        createdOrder: null,
+        createdAt: new Date().toISOString(),
+      };
+      conv.turns.push(userTurn, assistantTurn);
+      await this.saveConversation(conv);
+      const response: StorefrontChatResult = {
+        conversationId: conv.id,
+        guestSessionId,
+        language: lang,
+        usedFallback: false,
+        pricesUnlocked,
+        onboarding: conv.onboarding,
+        turn: assistantTurn,
+        recentProducts: conv.recentProducts,
+        orderSummary: ctx.latestOrderSummary ?? null,
+        createdOrder: null,
+      };
+      if (clientMessageId) {
+        await this.cache.set(idemCacheKey(ownerKey, clientMessageId), response, IDEM_TTL_SECONDS);
+      }
+      return response;
     }
 
     const isGoToCartIntent =
@@ -1349,13 +1400,15 @@ export class StorefrontService {
     replyText = replyText
       .replace(/https?:\/\/[^\s]*\/orders[^\s]*/gi, '')
       .replace(/(?:^|\s)\/orders(?:\/[^\s]*)?/gi, '')
+      .replace(/TWD-\[[^\]]+\]/gi, '')
       .trim();
 
     if (
       !ctx.createdOrder &&
-      /(?:تم\s+(?:اعتماد|تأكيد|استلام\s+وتأكيد|رفع)\s+طلبك|order\s+(?:has\s+been\s+)?(?:confirmed|placed|submitted|approved))/i.test(
+      (/(?:تم\s+(?:اعتماد|تأكيد|استلام\s+وتأكيد|رفع)\s+طلبك|order\s+(?:has\s+been\s+)?(?:confirmed|placed|submitted|approved))/i.test(
         replyText,
-      )
+      ) ||
+        /TWD-\[/i.test(replyText))
     ) {
       replyText =
         lang === 'ar'
@@ -1364,7 +1417,14 @@ export class StorefrontService {
     }
 
     if (ctx.createdOrder) {
-      ctx.draftCheckout.orderState = 'IDLE';
+      ctx.draftCheckout = { orderState: 'IDLE' };
+      ctx.latestOrderSummary = undefined;
+      if (!replyText.includes(ctx.createdOrder.orderNumber)) {
+        replyText =
+          lang === 'ar'
+            ? `تم اعتماد طلبك بنجاح! رقم الطلب: ${ctx.createdOrder.orderNumber}\nالإجمالي: ${ctx.createdOrder.totalAmount} ${ctx.createdOrder.currency}`
+            : `Your order has been confirmed! Order number: ${ctx.createdOrder.orderNumber}\nTotal: ${ctx.createdOrder.totalAmount} ${ctx.createdOrder.currency}`;
+      }
     }
 
     const lastAssistantTurn = [...conv.turns].reverse().find((t) => t.role === 'assistant');

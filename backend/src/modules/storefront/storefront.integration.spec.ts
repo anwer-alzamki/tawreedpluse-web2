@@ -533,7 +533,11 @@ describe('Storefront Conversational Commerce Integration', () => {
     expect(confirmChat.body.data.createdOrder.id).toBeTruthy();
     expect(confirmChat.body.data.createdOrder.orderNumber).toMatch(/^TWD-/);
     expect(confirmChat.body.data.turn.text).toContain('تم اعتماد طلبك بنجاح!');
+    expect(confirmChat.body.data.turn.text).not.toContain('TWD-[phone]');
+    expect(confirmChat.body.data.turn.text).not.toMatch(/TWD-\[/i);
     expect(confirmChat.body.data.turn.text).not.toContain('/orders');
+    expect(confirmChat.body.data.orderSummary).toBeNull();
+    expect(confirmChat.body.data.turn.orderSummary).toBeNull();
     expect(confirmChat.body.data.turn.choices).toEqual([
       { label: 'التأكد من طلبي', value: 'التأكد من طلبي' },
       { label: 'إضافة طلب جديد', value: 'إضافة طلب جديد' },
@@ -550,6 +554,20 @@ describe('Storefront Conversational Commerce Integration', () => {
         }),
       }),
     );
+
+    // Cart is cleared after confirmation
+    const cartAfter = await request(app.getHttpServer())
+      .get('/api/v1/storefront/cart')
+      .set('Authorization', `Bearer ${tokenA}`);
+    expect(cartAfter.status).toBe(200);
+    expect(cartAfter.body.data.summary.items).toHaveLength(0);
+
+    // Order appears in Orders query
+    const ordersAfter = await request(app.getHttpServer())
+      .get('/api/v1/storefront/orders')
+      .set('Authorization', `Bearer ${tokenA}`);
+    expect(ordersAfter.status).toBe(200);
+    expect(ordersAfter.body.data.data.some((o: { orderNumber: string }) => o.orderNumber === confirmChat.body.data.createdOrder.orderNumber)).toBe(true);
 
     // Check order in-chat via "التأكد من طلبي"
     const checkChat = await request(app.getHttpServer())

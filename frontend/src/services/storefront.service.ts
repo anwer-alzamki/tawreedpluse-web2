@@ -122,6 +122,11 @@ export const storefrontService = {
       order?: { id: string; orderNumber: string; status: string; totalAmount: string; currency: string };
     }>("/storefront/orders/confirm", { method: "POST", body: payload, lang }),
 
+  listOrders: (lang: "ar" | "en") =>
+    storefrontFetch<{
+      data: Array<{ id: string; orderNumber: string; status: string; totalAmount: string; currency: string }>;
+    }>("/storefront/orders", { lang }),
+
   loginCustomer: (payload: { identifier: string; password: string }, lang: "ar" | "en") =>
     storefrontFetch<{ accessToken: string; customer: StorefrontCustomer }>("/auth/login", { method: "POST", body: payload, lang }),
 

@@ -388,14 +388,15 @@ export function StorefrontView({
       const res = await storefrontService.confirmOrder({ quoteHash, confirmed: true, conversationId }, lang);
       if (res.ok && res.order) {
         setOrderSummary(null);
+        void storefrontService.listOrders(lang).catch(() => undefined);
         setTurns((prev) => [
-          ...prev,
+          ...prev.map((t) => (t.orderSummary ? { ...t, orderSummary: null } : t)),
           {
             id: `order-ok-${Date.now()}`,
             role: "assistant",
             text:
               lang === "ar"
-                ? `تم تأكيد طلبك بنجاح! رقم الطلب: ${res.order!.orderNumber}`
+                ? `تم اعتماد طلبك بنجاح! رقم الطلب: ${res.order!.orderNumber}`
                 : `Your order has been confirmed! Order number: ${res.order!.orderNumber}`,
             language: lang,
             choices:

@@ -76,15 +76,30 @@ export class OrdersService {
       ...(q.customerId ? { customerId: q.customerId } : {}),
       ...(q.from || q.to ? { placedAt } : {}),
       ...(q.search
-        ? {
-            OR: [
-              { orderNumber: { contains: q.search, mode: 'insensitive' } },
-              { customer: { fullName: { contains: q.search, mode: 'insensitive' } } },
-              { customer: { email: { contains: q.search, mode: 'insensitive' } } },
-              { customer: { phone: { contains: q.search } } },
-              { trackingNumber: { contains: q.search, mode: 'insensitive' } },
-            ],
-          }
+        ? (() => {
+            const digits = q.search.trim().replace(/[\s\-().]/g, '').replace(/^00/, '').replace(/^\+/, '');
+            const phoneCandidates = new Set<string>([q.search]);
+            if (/^\d{7,15}$/.test(digits)) {
+              phoneCandidates.add(digits);
+              phoneCandidates.add(`+${digits}`);
+              phoneCandidates.add(`00${digits}`);
+              if (digits.startsWith('967') && digits.length === 12) {
+                phoneCandidates.add(digits.slice(3));
+              } else if (digits.length === 9 && digits.startsWith('7')) {
+                phoneCandidates.add(`+967${digits}`);
+                phoneCandidates.add(`967${digits}`);
+              }
+            }
+            return {
+              OR: [
+                { orderNumber: { contains: q.search, mode: 'insensitive' } },
+                { customer: { fullName: { contains: q.search, mode: 'insensitive' } } },
+                { customer: { email: { contains: q.search, mode: 'insensitive' } } },
+                ...Array.from(phoneCandidates).map((p) => ({ customer: { phone: { contains: p } } })),
+                { trackingNumber: { contains: q.search, mode: 'insensitive' } },
+              ],
+            };
+          })()
         : {}),
     };
   }
