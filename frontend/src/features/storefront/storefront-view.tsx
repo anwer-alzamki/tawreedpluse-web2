@@ -249,7 +249,10 @@ export function StorefrontView({
       if (resolvedRecentProducts.length) {
         setRecentProducts(resolvedRecentProducts);
       }
-      if (resolvedOrderSummary !== undefined) {
+      const hasNonEmptySummary = Boolean(resolvedOrderSummary && resolvedOrderSummary.items.length > 0);
+      if (res.turn.createdOrder || res.createdOrder || res.turn.orderState === "IDLE" || !hasNonEmptySummary) {
+        setOrderSummary(null);
+      } else if (resolvedOrderSummary !== undefined) {
         setOrderSummary(resolvedOrderSummary);
       }
 
@@ -264,9 +267,22 @@ export function StorefrontView({
       }
 
       setTurns((prev) => {
-        const nextTurns = [...prev.slice(0, -1), optimisticUser, res.turn];
-        if (!resolvedPricesUnlocked || hydratedByKey.size === 0) return nextTurns;
-        return nextTurns.map((t) =>
+        const baseTurns =
+          res.turn.createdOrder || res.createdOrder || res.turn.orderState === "IDLE" || hasNonEmptySummary || resolvedOrderSummary?.items.length === 0
+            ? prev.slice(0, -1).map((t) => (t.orderSummary ? { ...t, orderSummary: null } : t))
+            : prev.slice(0, -1);
+        const combined = [...baseTurns, optimisticUser, res.turn];
+        const deduped: StorefrontTurn[] = [];
+        const seenIds = new Set<string>();
+        for (let i = combined.length - 1; i >= 0; i -= 1) {
+          const item = combined[i];
+          if (!seenIds.has(item.id)) {
+            seenIds.add(item.id);
+            deduped.unshift(item);
+          }
+        }
+        if (!resolvedPricesUnlocked || hydratedByKey.size === 0) return deduped;
+        return deduped.map((t) =>
           t.productCards?.length
             ? { ...t, productCards: t.productCards.map((pc) => hydratedByKey.get(pc.productId) ?? hydratedByKey.get(pc.sku) ?? pc) }
             : t,
@@ -493,7 +509,13 @@ export function StorefrontView({
               </div>
 
               {/* Conversation Turns */}
-              {turns.map((turn, turnIdx) => {
+              {(() => {
+                const latestCreatedIdx = turns.reduce((acc, t, idx) => (t.createdOrder ? idx : acc), -1);
+                const latestSummaryTurnIdx = turns.reduce(
+                  (acc, t, idx) => (t.orderSummary && t.orderSummary.items.length > 0 && idx > latestCreatedIdx ? idx : acc),
+                  -1,
+                );
+                return turns.map((turn, turnIdx) => {
                 const selectedVal = selectedChoices[turn.id];
                 const showChoices =
                   turn.role === "assistant" &&
@@ -724,7 +746,7 @@ export function StorefrontView({
                   )}
 
                   {/* Inline Order Summary Card */}
-                  {turn.orderSummary && turn.orderSummary.items.length > 0 && (
+                  {turnIdx === latestSummaryTurnIdx && turn.orderSummary && turn.orderSummary.items.length > 0 && (
                     <div className="w-full space-y-2">
                       <OrderSummaryCard
                         summary={turn.orderSummary}
@@ -821,7 +843,8 @@ export function StorefrontView({
                   )}
                 </div>
                 );
-              })}
+              });
+              })()}
 
               {/* Typing / Loading Indicator */}
               {isSending && (
@@ -920,7 +943,12 @@ export function StorefrontView({
               <h2 className="mb-2.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                 {copy.currentOrderTitle}
               </h2>
-              {orderSummary && orderSummary.items.length > 0 ? (
+              {orderSummary &&
+              orderSummary.items.length > 0 &&
+              !turns.some((t, idx) => {
+                const latestCreatedIdx = turns.reduce((acc, x, i) => (x.createdOrder ? i : acc), -1);
+                return t.orderSummary && t.orderSummary.items.length > 0 && idx > latestCreatedIdx;
+              }) ? (
                 <OrderSummaryCard
                   summary={orderSummary}
                   lang={lang}

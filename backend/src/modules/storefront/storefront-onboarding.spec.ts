@@ -926,4 +926,99 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
       { label: 'حالة طلباتي', value: 'حالة طلباتي' },
     ]);
   });
+
+  it('25. Never renders AWAITING_CONFIRMATION or orderSummary when cart is empty, and strips verbatim أؤكد الطلب echo', async () => {
+    customerFindFirstSpy.mockResolvedValue({
+      id: 'cust-empty-guard-1',
+      fullName: 'أحمد صالح',
+      businessName: 'مكتبة النور',
+      city: 'عدن',
+      isWholesaleBuyer: true,
+      qualificationNotes: JSON.stringify({ businessActivity: 'قرطاسية', purchasingType: 'wholesale' }),
+    });
+
+    const r1 = await service.chat(null, null, { message: 'عميل حالي', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'أحمد صالح', language: 'ar' });
+    const rChallenge = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: '771234567', language: 'ar' });
+    const shortToken = rChallenge.turn.verificationUrl!.split('VERIFY-')[1];
+    await (service as any).whatsAppOtp.confirmInboundVerificationFromWebhook('+967771234567', `VERIFY-${shortToken}`);
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'تحققت من الإرسال', language: 'ar' });
+
+    // Stale AWAITING_CONFIRMATION + confirmationHash in draftCheckout while cart is empty
+    const convKey = `storefront:conv:guest:${r1.guestSessionId}:${r1.conversationId}`;
+    const convObj = cacheMap.get(convKey) as Record<string, any>;
+    convObj.draftCheckout = { orderState: 'AWAITING_CONFIRMATION', confirmationHash: 'stale-hash-21500' };
+    cacheMap.set(convKey, convObj);
+
+    (service as any).tools.buildAuthoritativeSummary = jest.fn(async () => ({
+      ok: true,
+      summary: {
+        items: [],
+        itemCount: 0,
+        subtotal: '0.00',
+        discountAmount: '0.00',
+        shippingFee: null,
+        taxAmount: '0.00',
+        total: '0.00',
+        currency: 'YER',
+        deliveryMethod: null,
+        deliveryVerified: false,
+        paymentMethodName: null,
+        quoteHash: null,
+        readyForConfirmation: false,
+        missingFields: ['cartItems'],
+      },
+    }));
+
+    const rEmpty = await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: 'مرحبا',
+      language: 'ar',
+    });
+    expect(rEmpty.orderSummary).toBeNull();
+    expect(rEmpty.turn.orderSummary).toBeNull();
+    expect(rEmpty.turn.orderState).toBe('IDLE');
+    expect(rEmpty.turn.actions).toBeUndefined();
+
+    // Non-empty cart in AWAITING_CONFIRMATION strips verbatim "اكتب أؤكد الطلب" instruction
+    (service as any).tools.buildAuthoritativeSummary = jest.fn(async () => ({
+      ok: true,
+      summary: {
+        items: [{ itemId: 'i1', productId: 'p1', variantId: null, name: 'ورق', variantTitle: null, imageUrl: null, quantity: 1, unitPrice: '8000.00', lineTotal: '8000.00', inStock: true, availableQuantity: 5 }],
+        itemCount: 1,
+        subtotal: '8000.00',
+        discountAmount: '0.00',
+        shippingFee: '25.00',
+        taxAmount: '0.00',
+        total: '8025.00',
+        currency: 'YER',
+        deliveryMethod: 'HOME_DELIVERY',
+        deliveryVerified: true,
+        paymentMethodName: 'الكريمي',
+        quoteHash: 'qh-nonempty',
+        readyForConfirmation: true,
+        missingFields: [],
+      },
+    }));
+    (service as any).gemini.chat = jest.fn(async () => ({
+      content: JSON.stringify({
+        replyText: 'ملخص طلبك جاهز. اكتب "أؤكد الطلب" لإتمام الطلب.',
+        productIdsToShow: [],
+      }),
+    }));
+    const convObj2 = cacheMap.get(convKey) as Record<string, any>;
+    convObj2.draftCheckout = { orderState: 'AWAITING_CONFIRMATION', confirmationHash: 'qh-nonempty' };
+    cacheMap.set(convKey, convObj2);
+
+    const rConfirm = await service.chat(null, null, {
+      conversationId: r1.conversationId,
+      guestSessionId: r1.guestSessionId,
+      message: 'اعرض الملخص',
+      language: 'ar',
+    });
+    expect(rConfirm.turn.orderState).toBe('AWAITING_CONFIRMATION');
+    expect(rConfirm.turn.text).not.toMatch(/اكتب\s*[«"']?أؤكد الطلب/);
+    expect(rConfirm.turn.text).toContain('اضغط على زر «تأكيد الطلب» أدناه');
+  });
 });

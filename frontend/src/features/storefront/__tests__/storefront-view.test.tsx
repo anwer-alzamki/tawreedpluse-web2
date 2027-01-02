@@ -160,4 +160,66 @@ describe("Storefront Conversational Commerce UI", () => {
     expect(html).not.toContain("تُحسب عند تحديد التوصيل");
     expect(html).toContain("ر.ي");
   });
+
+  it("renders at most one ملخص الطلب الحالي card even when earlier turns carry stale orderSummary", () => {
+    const sampleSummary = {
+      items: [
+        {
+          itemId: "it-1",
+          productId: "prod-1",
+          variantId: null,
+          name: "ورق A4",
+          variantTitle: null,
+          imageUrl: null,
+          quantity: 1,
+          unitPrice: "8000.00",
+          lineTotal: "8000.00",
+          inStock: true,
+          availableQuantity: 10,
+        },
+      ],
+      itemCount: 1,
+      subtotal: "8000.00",
+      discountAmount: "0.00",
+      shippingFee: "25.00",
+      taxAmount: "0.00",
+      total: "8025.00",
+      currency: "YER",
+      deliveryMethod: "HOME_DELIVERY",
+      deliveryVerified: true,
+      paymentMethodName: "الكريمي",
+      quoteHash: "qh-1",
+      readyForConfirmation: true,
+      missingFields: [],
+    };
+    const html = renderToStaticMarkup(
+      <StorefrontView
+        initialLang="ar"
+        initialTurns={[
+          {
+            id: "turn-old",
+            role: "assistant",
+            text: "ملخص قديم",
+            language: "ar",
+            orderState: "AWAITING_CONFIRMATION",
+            orderSummary: sampleSummary,
+            createdOrder: null,
+            createdAt: new Date().toISOString(),
+          },
+          {
+            id: "turn-new",
+            role: "assistant",
+            text: "ملخص جديد",
+            language: "ar",
+            orderState: "AWAITING_CONFIRMATION",
+            orderSummary: sampleSummary,
+            createdOrder: null,
+            createdAt: new Date().toISOString(),
+          },
+        ]}
+      />,
+    );
+    const cardMatches = html.match(/الإجمالي النهائي:/g) ?? [];
+    expect(cardMatches.length).toBe(1);
+  });
 });

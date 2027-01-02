@@ -835,7 +835,13 @@ export class StorefrontToolsService {
       paymentMethodId: selectedPayment?.id ?? d.paymentMethodId ?? d.legacyPaymentMethod ?? null,
     });
     const quoteHash = items.length ? createHash('sha256').update(quotePayload).digest('hex').slice(0, 24) : null;
-    if (readyForConfirmation && quoteHash) {
+    if (!items.length) {
+      d.quoteHash = undefined;
+      d.confirmationHash = undefined;
+      if (d.orderState === 'AWAITING_CONFIRMATION' || d.orderState === 'CART_CONFIRMATION') {
+        d.orderState = 'IDLE';
+      }
+    } else if (readyForConfirmation && quoteHash) {
       d.quoteHash = quoteHash;
       d.confirmationHash = quoteHash;
     } else {
@@ -941,7 +947,8 @@ export class StorefrontToolsService {
       },
     );
 
-    ctx.draftCheckout = {};
+    ctx.draftCheckout = { orderState: 'IDLE' };
+    ctx.latestOrderSummary = undefined;
     ctx.createdOrder = {
       id: created.id,
       orderNumber: created.orderNumber,

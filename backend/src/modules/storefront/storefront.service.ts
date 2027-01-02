@@ -857,8 +857,9 @@ export class StorefrontService {
         ctx.allowOrderConfirmation = true;
         const confirmRes = await this.tools.confirmOrder({ confirmed: true }, ctx);
         if (confirmRes.ok === true && ctx.createdOrder) {
-          ctx.draftCheckout.orderState = 'IDLE';
-          conv.draftCheckout = ctx.draftCheckout;
+          ctx.draftCheckout = { orderState: 'IDLE' };
+          conv.draftCheckout = { orderState: 'IDLE' };
+          ctx.latestOrderSummary = undefined;
           const okText =
             lang === 'ar'
               ? `تم اعتماد طلبك بنجاح! رقم الطلب: ${ctx.createdOrder.orderNumber}\nالإجمالي: ${ctx.createdOrder.totalAmount} ${ctx.createdOrder.currency}`
@@ -1448,8 +1449,20 @@ export class StorefrontService {
           ]
       : undefined;
 
+    if (ctx.latestOrderSummary && ctx.latestOrderSummary.items.length === 0) {
+      ctx.draftCheckout.confirmationHash = undefined;
+      ctx.draftCheckout.quoteHash = undefined;
+      if (ctx.draftCheckout.orderState === 'AWAITING_CONFIRMATION' || ctx.draftCheckout.orderState === 'CART_CONFIRMATION') {
+        ctx.draftCheckout.orderState = 'IDLE';
+      }
+      conv.draftCheckout = ctx.draftCheckout;
+      ctx.latestOrderSummary = undefined;
+    }
+
+    const hasCartItems = Boolean(ctx.latestOrderSummary && ctx.latestOrderSummary.items.length > 0);
     const isAwaitingConfirmation =
       !ctx.createdOrder &&
+      hasCartItems &&
       Boolean(
         ctx.draftCheckout.orderState === 'AWAITING_CONFIRMATION' ||
           (ctx.latestOrderSummary?.readyForConfirmation && ctx.latestOrderSummary?.quoteHash) ||
@@ -1459,12 +1472,9 @@ export class StorefrontService {
     if (isAwaitingConfirmation) {
       ctx.draftCheckout.orderState = 'AWAITING_CONFIRMATION';
       conv.draftCheckout = ctx.draftCheckout;
-      if (!ctx.latestOrderSummary && effectiveCustomerId && pricesUnlocked) {
-        const sumRes = await this.tools.buildAuthoritativeSummary(ctx);
-        if (sumRes.ok === true && sumRes.summary) {
-          ctx.latestOrderSummary = sumRes.summary as StorefrontOrderSummaryView;
-        }
-      }
+      replyText = replyText
+        .replace(/(?:اكتب|أرسل|رد\s+بـ?)\s*[«"']?(?:أؤكد\s+الطلب|اؤكد\s+الطلب|تأكيد\s+الطلب|نعم\s+أؤكد)[»"']?/gi, 'اضغط على زر «تأكيد الطلب» أدناه')
+        .replace(/\b(?:type|send|reply\s+with)\s*["']?(?:confirm\s+order|confirm)["']?/gi, 'tap "Confirm Order" below');
     }
 
     const awaitingConfirmationActions: StorefrontAction[] | undefined = isAwaitingConfirmation
@@ -1484,6 +1494,7 @@ export class StorefrontService {
     const isFulfillmentSelection =
       !ctx.createdOrder &&
       !isAwaitingConfirmation &&
+      hasCartItems &&
       (ctx.draftCheckout.orderState === 'CART_CONFIRMATION' ||
         /سلتك جاهزة|your cart is ready/i.test(replyText));
 
