@@ -94,6 +94,8 @@ export interface StorefrontTurn {
   createdOrder?: StorefrontCreatedOrder | null;
   authRequired?: boolean;
   phoneRequired?: boolean;
+  addressFormRequired?: boolean;
+  transferRefRequired?: boolean;
   verificationUrl?: string;
   waUrl?: string;
   verificationPhoneDisplay?: string;

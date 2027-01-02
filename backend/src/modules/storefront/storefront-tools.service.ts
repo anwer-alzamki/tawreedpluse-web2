@@ -49,8 +49,10 @@ export interface StorefrontDraftCheckout {
     | 'CART_CONFIRMATION'
     | 'AWAITING_ADDRESS'
     | 'AWAITING_PAYMENT_METHOD'
+    | 'AWAITING_TRANSFER_REF'
     | 'AWAITING_CONFIRMATION'
     | 'SUBMITTED_FOR_APPROVAL';
+  savedAddressId?: string;
   deliveryMethod?: DeliveryMethod;
   pickupPointId?: string;
   addressId?: string;
@@ -63,7 +65,9 @@ export interface StorefrontDraftCheckout {
   contactPhone?: string;
   instructions?: string;
   paymentMethodId?: string;
+  paymentMethodCode?: 'COD' | 'KURAIMI' | 'BANK_TRANSFER';
   legacyPaymentMethod?: PaymentMethod;
+  transferRef?: string;
   couponCode?: string;
   notes?: string;
   quoteHash?: string;

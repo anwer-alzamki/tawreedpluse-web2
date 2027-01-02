@@ -61,7 +61,7 @@ export function deriveSmartActions(
     return isAr
       ? [
           { id: 'PAY_COD', label: 'الدفع عند الاستلام', value: 'الدفع عند الاستلام' },
-          { id: 'PAY_KURAIMI', label: 'الكريمي', value: 'الكريمي' },
+          { id: 'PAY_KURAIMI', label: 'محفظة / الكريمي', value: 'محفظة / الكريمي' },
           { id: 'PAY_BANK_TRANSFER', label: 'تحويل بنكي', value: 'تحويل بنكي' },
         ]
       : [

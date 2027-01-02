@@ -1092,7 +1092,7 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
       await opts.executeTool('add_to_cart', { productId: 'prod-off-001', quantity: 1 });
       return {
         content: JSON.stringify({
-          replyText: 'تمت إضافة ورق A4 إلى السلة.',
+          replyText: 'تمت إضافة ورق A4 إلى السلة. لم توجد منتجات مشابهة حالياً.',
           productIdsToShow: ['prod-off-001'],
         }),
       };
@@ -1106,9 +1106,91 @@ describe('Storefront Conversational Onboarding & Business Qualification', () => 
     });
     expect(rAdd.turn.orderState).toBe('CART_BUILDING');
     expect(rAdd.turn.productCards).toBeUndefined();
+    expect(rAdd.turn.text).not.toContain('لم توجد منتجات مشابهة');
     expect(rAdd.turn.choices).toEqual([
       { label: 'إضافة منتج آخر', value: 'إضافة منتج آخر' },
-      { label: 'الاستمرار في إكمال الطلب', value: 'الاستمرار في إكمال الطلب' },
+      { label: 'إكمال الطلب', value: 'إكمال الطلب' },
     ]);
+  });
+
+  it('27. Checks saved address vs 3-field form on continue_checkout and branches COD vs AWAITING_TRANSFER_REF', async () => {
+    customerFindFirstSpy.mockResolvedValue({
+      id: 'cust-addr-27',
+      fullName: 'سالم العامري',
+      businessName: 'مكتبة السلام',
+      city: 'عدن',
+      isWholesaleBuyer: true,
+      qualificationNotes: JSON.stringify({ businessActivity: 'قرطاسية', purchasingType: 'wholesale' }),
+    });
+    (service as any).prisma.customerAddress = {
+      findFirst: jest.fn(async () => ({
+        id: 'addr-saved-1',
+        city: 'عدن',
+        street: 'شارع التسعين',
+        district: 'جولة كالتكس',
+        notes: null,
+      })),
+      create: jest.fn(async () => ({ id: 'addr-new-2' })),
+    };
+
+    const r1 = await service.chat(null, null, { message: 'عميل حالي', language: 'ar' });
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'سالم العامري', language: 'ar' });
+    const rChallenge = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: '771234567', language: 'ar' });
+    const shortToken = rChallenge.turn.verificationUrl!.split('VERIFY-')[1];
+    await (service as any).whatsAppOtp.confirmInboundVerificationFromWebhook('+967771234567', `VERIFY-${shortToken}`);
+    await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'تحققت من الإرسال', language: 'ar' });
+
+    const sampleSummary = {
+      items: [{ itemId: 'i1', productId: 'p1', variantId: null, name: 'ورق A4', variantTitle: null, imageUrl: null, quantity: 1, unitPrice: '4500.00', lineTotal: '4500.00', inStock: true, availableQuantity: 10 }],
+      itemCount: 1,
+      subtotal: '4500.00',
+      discountAmount: '0.00',
+      shippingFee: '25.00',
+      taxAmount: '0.00',
+      total: '4525.00',
+      currency: 'YER',
+      deliveryMethod: 'HOME_DELIVERY',
+      deliveryVerified: true,
+      paymentMethodName: null,
+      quoteHash: 'qh-27',
+      readyForConfirmation: true,
+      missingFields: [],
+    };
+    (service as any).tools.buildAuthoritativeSummary = jest.fn(async () => ({ ok: true, summary: sampleSummary }));
+    (service as any).tools.calculateCart = jest.fn(async (_args: unknown, ctx: any) => {
+      ctx.draftCheckout.confirmationHash = 'qh-27';
+      ctx.latestOrderSummary = sampleSummary;
+      return { ok: true, summary: sampleSummary };
+    });
+    (service as any).tools.confirmOrder = jest.fn(async (_args: unknown, ctx: any) => {
+      ctx.createdOrder = { id: 'ord-27', orderNumber: 'TWD-270102-00027', status: 'PENDING', totalAmount: '4525.00', currency: 'YER' };
+      return { ok: true, orderId: 'ord-27', order: ctx.createdOrder };
+    });
+
+    // Saved address found -> use_saved_address + add_new_address
+    const rCont = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'إكمال الطلب', language: 'ar' });
+    expect(rCont.turn.orderState).toBe('AWAITING_ADDRESS');
+    expect(rCont.turn.actions?.map((a) => a.id)).toEqual(['use_saved_address', 'add_new_address']);
+    expect(rCont.turn.actions?.[0].label).toContain('اعتماد العنوان: عدن, شارع التسعين, جولة كالتكس');
+
+    // Add new address -> addressFormRequired: true
+    const rNewAddr = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'إضافة عنوان جديد', language: 'ar' });
+    expect(rNewAddr.turn.addressFormRequired).toBe(true);
+
+    // Submit 3-field address -> AWAITING_PAYMENT_METHOD with PAY_COD / PAY_KURAIMI / PAY_BANK_TRANSFER
+    const rAddrSave = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'العنوان: عدن، خورمكسر، جولة العاقل', language: 'ar' });
+    expect(rAddrSave.turn.orderState).toBe('AWAITING_PAYMENT_METHOD');
+    expect(rAddrSave.turn.actions?.map((a) => a.id)).toEqual(['PAY_COD', 'PAY_KURAIMI', 'PAY_BANK_TRANSFER']);
+
+    // Select PAY_KURAIMI -> AWAITING_TRANSFER_REF
+    const rKuraimi = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: 'محفظة / الكريمي', language: 'ar' });
+    expect(rKuraimi.turn.orderState).toBe('AWAITING_TRANSFER_REF');
+    expect(rKuraimi.turn.transferRefRequired).toBe(true);
+
+    // Submit transfer ref -> confirms Order & resets to IDLE
+    const rRef = await service.chat(null, null, { conversationId: r1.conversationId, guestSessionId: r1.guestSessionId, message: '99887766', language: 'ar' });
+    expect(rRef.createdOrder?.orderNumber).toBe('TWD-270102-00027');
+    expect(rRef.turn.orderState).toBe('IDLE');
+    expect(rRef.turn.text).toContain('99887766');
   });
 });

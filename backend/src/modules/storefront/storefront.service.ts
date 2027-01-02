@@ -1,5 +1,5 @@
 import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common';
-import { DeliveryMethod, WholesaleQualificationStatus } from '@prisma/client';
+import { DeliveryMethod, PaymentMethod, WholesaleQualificationStatus } from '@prisma/client';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 import { CacheService } from '../../common/cache/cache.service';
@@ -68,6 +68,8 @@ export interface StorefrontTurn {
   createdOrder?: { id: string; orderNumber: string; status: string; totalAmount: string; currency: string } | null;
   authRequired?: boolean;
   phoneRequired?: boolean;
+  addressFormRequired?: boolean;
+  transferRefRequired?: boolean;
   verificationUrl?: string;
   waUrl?: string;
   verificationPhoneDisplay?: string;
@@ -571,7 +573,11 @@ export class StorefrontService {
 
     const trimmedEffective = effectiveMessage.trim();
     let hasCapturedPhone = Boolean(effectiveCustomerId || conv.onboarding?.customerPhone);
-    if (!onboardingOutcome.shouldStartDiscovery && looksLikePhoneInput(trimmedEffective)) {
+    if (
+      !onboardingOutcome.shouldStartDiscovery &&
+      ctx.draftCheckout.orderState !== 'AWAITING_TRANSFER_REF' &&
+      looksLikePhoneInput(trimmedEffective)
+    ) {
       if (hasCapturedPhone) {
         if (effectiveCustomerId && pricesUnlocked) {
           const summaryRes = await this.tools.buildAuthoritativeSummary(ctx);
@@ -1219,6 +1225,344 @@ export class StorefrontService {
       };
     }
 
+    const isUseSavedAddressIntent =
+      !onboardingOutcome.shouldStartDiscovery &&
+      /^(?:اعتماد\s+العنوان(?:\s+المحفوظ)?|use\s+saved\s+address)$/i.test(trimmedEffective);
+    const isAddNewAddressIntent =
+      !onboardingOutcome.shouldStartDiscovery &&
+      /^(?:إضافة\s+عنوان(?:\s+جديد)?|اضافة\s+عنوان(?:\s+جديد)?|add\s+(?:new\s+)?address)$/i.test(trimmedEffective);
+    const isAddressSubmission =
+      !onboardingOutcome.shouldStartDiscovery &&
+      ctx.draftCheckout.orderState === 'AWAITING_ADDRESS' &&
+      !isAddNewAddressIntent &&
+      !isUseSavedAddressIntent &&
+      !isAddAnotherIntent &&
+      !isGoToCartIntent &&
+      !isContinueCheckoutWebIntent &&
+      trimmedEffective.length >= 3;
+
+    if (isUseSavedAddressIntent || isAddNewAddressIntent || isAddressSubmission) {
+      let reply = '';
+      let actions: StorefrontAction[] | undefined;
+      let addressFormRequired = false;
+
+      if (isAddNewAddressIntent) {
+        ctx.draftCheckout.orderState = 'AWAITING_ADDRESS';
+        conv.draftCheckout = ctx.draftCheckout;
+        addressFormRequired = true;
+        reply =
+          lang === 'ar'
+            ? 'أدخل تفاصيل عنوان التوصيل (المدينة، الشارع، أقرب معلم) في النموذج أدناه:'
+            : 'Please enter your delivery address details (City, Street, Landmark) below:';
+        actions = [
+          {
+            id: 'add_new_address',
+            label: lang === 'ar' ? 'إضافة عنوان' : 'Add Address',
+            value: lang === 'ar' ? 'إضافة عنوان جديد' : 'Add new address',
+          },
+        ];
+      } else if (isUseSavedAddressIntent && ctx.draftCheckout.savedAddressId) {
+        ctx.draftCheckout.deliveryMethod = DeliveryMethod.HOME_DELIVERY;
+        ctx.draftCheckout.addressId = ctx.draftCheckout.savedAddressId;
+        ctx.draftCheckout.orderState = 'AWAITING_PAYMENT_METHOD';
+        conv.draftCheckout = ctx.draftCheckout;
+        reply =
+          lang === 'ar'
+            ? 'تم اعتماد عنوانك المحفوظ ✅ اختر طريقة الدفع المناسبة:'
+            : 'Saved address confirmed ✅ Choose your payment method:';
+        actions = deriveSmartActions('AWAITING_PAYMENT_METHOD', 'payment', lang, { hasItems: true });
+      } else {
+        const cleanedAddr = trimmedEffective.replace(/^(?:العنوان|address)\s*:\s*/i, '').trim();
+        const parts = cleanedAddr
+          .split(/[،,|]+/)
+          .map((p) => p.trim())
+          .filter(Boolean);
+        const city = parts[0] || cleanedAddr;
+        const street = parts[1] || cleanedAddr;
+        const landmark = parts[2] || '';
+        ctx.draftCheckout.deliveryMethod = DeliveryMethod.HOME_DELIVERY;
+        ctx.draftCheckout.city = city;
+        ctx.draftCheckout.street = street;
+        ctx.draftCheckout.area = landmark || city;
+        ctx.draftCheckout.addressDescription = cleanedAddr;
+        if (effectiveCustomerId && typeof this.prisma?.customerAddress?.create === 'function') {
+          try {
+            const saved = await this.prisma.customerAddress.create({
+              data: {
+                customerId: effectiveCustomerId,
+                recipientName: conv.onboarding?.customerName || 'Customer',
+                phone: conv.onboarding?.customerPhone || '',
+                city,
+                street,
+                district: landmark || null,
+              },
+              select: { id: true },
+            });
+            ctx.draftCheckout.addressId = saved.id;
+            ctx.draftCheckout.savedAddressId = saved.id;
+          } catch {
+            // Optional address book save; checkout proceeds with inline deliveryDetails
+          }
+        }
+        ctx.draftCheckout.orderState = 'AWAITING_PAYMENT_METHOD';
+        conv.draftCheckout = ctx.draftCheckout;
+        reply =
+          lang === 'ar'
+            ? 'تم حفظ عنوان التوصيل ✅ اختر طريقة الدفع المناسبة:'
+            : 'Delivery address saved ✅ Choose your payment method:';
+        actions = deriveSmartActions('AWAITING_PAYMENT_METHOD', 'payment', lang, { hasItems: true });
+      }
+
+      const assistantTurn: StorefrontTurn = {
+        id: randomUUID(),
+        role: 'assistant',
+        text: reply,
+        language: lang,
+        orderState: ctx.draftCheckout.orderState,
+        ...(addressFormRequired ? { addressFormRequired: true } : {}),
+        ...(actions ? { actions } : {}),
+        orderSummary: null,
+        createdOrder: null,
+        createdAt: new Date().toISOString(),
+      };
+      conv.turns.push(userTurn, assistantTurn);
+      await this.saveConversation(conv);
+      const response: StorefrontChatResult = {
+        conversationId: conv.id,
+        guestSessionId,
+        language: lang,
+        usedFallback: false,
+        pricesUnlocked,
+        onboarding: conv.onboarding,
+        turn: assistantTurn,
+        recentProducts: conv.recentProducts,
+        orderSummary: null,
+        createdOrder: null,
+      };
+      if (clientMessageId) {
+        await this.cache.set(idemCacheKey(ownerKey, clientMessageId), response, IDEM_TTL_SECONDS);
+      }
+      return response;
+    }
+
+    const parsedPayBranch = (() => {
+      const t = trimmedEffective.toLowerCase();
+      if (/^(?:الدفع\s+عند\s+الاستلام|كاش|نقد|cash\s+on\s+delivery|cod)$/i.test(t)) return 'COD' as const;
+      if (/^(?:محفظة\s*\/\s*الكريمي|الكريمي|محفظة|kuraimi)$/i.test(t)) return 'KURAIMI' as const;
+      if (/^(?:تحويل\s+بنكي|بنكي|bank\s+transfer)$/i.test(t)) return 'BANK_TRANSFER' as const;
+      return null;
+    })();
+
+    if (ctx.draftCheckout.orderState === 'AWAITING_PAYMENT_METHOD' && parsedPayBranch) {
+      if (parsedPayBranch === 'COD') {
+        ctx.draftCheckout.paymentMethodCode = 'COD';
+        ctx.draftCheckout.legacyPaymentMethod = PaymentMethod.CASH_ON_DELIVERY;
+        ctx.draftCheckout.orderState = 'AWAITING_CONFIRMATION';
+        if (effectiveCustomerId && pricesUnlocked) {
+          ctx.customerId = effectiveCustomerId;
+          await this.tools.calculateCart(
+            {
+              deliveryMethod: ctx.draftCheckout.deliveryMethod ?? DeliveryMethod.HOME_DELIVERY,
+              addressId: ctx.draftCheckout.addressId,
+              city: ctx.draftCheckout.city,
+              street: ctx.draftCheckout.street,
+              area: ctx.draftCheckout.area,
+              addressDescription: ctx.draftCheckout.addressDescription,
+              legacyPaymentMethod: PaymentMethod.CASH_ON_DELIVERY,
+            },
+            ctx,
+          );
+        }
+        conv.draftCheckout = ctx.draftCheckout;
+        const summary = ctx.latestOrderSummary ?? null;
+        const actions = deriveSmartActions('AWAITING_CONFIRMATION', 'awaiting_confirmation', lang, {
+          hasItems: Boolean(summary?.items.length),
+        });
+        const msg =
+          lang === 'ar'
+            ? 'تم اختيار الدفع عند الاستلام ✅ راجع ملخص الطلب واضغط على زر «تأكيد الطلب» لإتمام طلبك.'
+            : 'Cash on Delivery selected ✅ Review your order summary and tap "Confirm Order" to place your order.';
+        const assistantTurn: StorefrontTurn = {
+          id: randomUUID(),
+          role: 'assistant',
+          text: msg,
+          language: lang,
+          orderState: 'AWAITING_CONFIRMATION',
+          ...(actions.length ? { actions } : {}),
+          orderSummary: summary,
+          createdOrder: null,
+          createdAt: new Date().toISOString(),
+        };
+        conv.turns.push(userTurn, assistantTurn);
+        await this.saveConversation(conv);
+        const response: StorefrontChatResult = {
+          conversationId: conv.id,
+          guestSessionId,
+          language: lang,
+          usedFallback: false,
+          pricesUnlocked,
+          onboarding: conv.onboarding,
+          turn: assistantTurn,
+          recentProducts: conv.recentProducts,
+          orderSummary: summary,
+          createdOrder: null,
+        };
+        if (clientMessageId) {
+          await this.cache.set(idemCacheKey(ownerKey, clientMessageId), response, IDEM_TTL_SECONDS);
+        }
+        return response;
+      }
+
+      // KURAIMI or BANK_TRANSFER -> AWAITING_TRANSFER_REF
+      ctx.draftCheckout.paymentMethodCode = parsedPayBranch;
+      ctx.draftCheckout.legacyPaymentMethod = PaymentMethod.BANK_TRANSFER;
+      ctx.draftCheckout.orderState = 'AWAITING_TRANSFER_REF';
+      conv.draftCheckout = ctx.draftCheckout;
+      const refPrompt =
+        lang === 'ar'
+          ? 'يرجى إدخال رقم الحوالة أو الإيصال للمتابعة وتأكيد الطلب:'
+          : 'Please enter your transfer or receipt reference number to confirm your order:';
+      const assistantTurn: StorefrontTurn = {
+        id: randomUUID(),
+        role: 'assistant',
+        text: refPrompt,
+        language: lang,
+        orderState: 'AWAITING_TRANSFER_REF',
+        transferRefRequired: true,
+        orderSummary: null,
+        createdOrder: null,
+        createdAt: new Date().toISOString(),
+      };
+      conv.turns.push(userTurn, assistantTurn);
+      await this.saveConversation(conv);
+      const response: StorefrontChatResult = {
+        conversationId: conv.id,
+        guestSessionId,
+        language: lang,
+        usedFallback: false,
+        pricesUnlocked,
+        onboarding: conv.onboarding,
+        turn: assistantTurn,
+        recentProducts: conv.recentProducts,
+        orderSummary: null,
+        createdOrder: null,
+      };
+      if (clientMessageId) {
+        await this.cache.set(idemCacheKey(ownerKey, clientMessageId), response, IDEM_TTL_SECONDS);
+      }
+      return response;
+    }
+
+    if (ctx.draftCheckout.orderState === 'AWAITING_TRANSFER_REF') {
+      const asciiRef = trimmedEffective
+        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+        .replace(/[\s-]+/g, '');
+      const isValidRef = /^[A-Za-z0-9]{4,40}$/.test(asciiRef);
+      if (!isValidRef) {
+        const invalidRefMsg =
+          lang === 'ar'
+            ? 'يرجى إدخال رقم حوالة أو إيصال صحيح (4 أرقام/حروف على الأقل).'
+            : 'Please enter a valid transfer/receipt reference (at least 4 alphanumeric characters).';
+        const assistantTurn: StorefrontTurn = {
+          id: randomUUID(),
+          role: 'assistant',
+          text: invalidRefMsg,
+          language: lang,
+          orderState: 'AWAITING_TRANSFER_REF',
+          transferRefRequired: true,
+          orderSummary: null,
+          createdOrder: null,
+          createdAt: new Date().toISOString(),
+        };
+        conv.turns.push(userTurn, assistantTurn);
+        await this.saveConversation(conv);
+        const response: StorefrontChatResult = {
+          conversationId: conv.id,
+          guestSessionId,
+          language: lang,
+          usedFallback: false,
+          pricesUnlocked,
+          onboarding: conv.onboarding,
+          turn: assistantTurn,
+          recentProducts: conv.recentProducts,
+          orderSummary: null,
+          createdOrder: null,
+        };
+        if (clientMessageId) {
+          await this.cache.set(idemCacheKey(ownerKey, clientMessageId), response, IDEM_TTL_SECONDS);
+        }
+        return response;
+      }
+
+      ctx.draftCheckout.transferRef = asciiRef;
+      ctx.draftCheckout.notes = [ctx.draftCheckout.notes, `رقم الحوالة/الإيصال: ${asciiRef}`].filter(Boolean).join(' | ');
+      if (effectiveCustomerId && pricesUnlocked) {
+        ctx.customerId = effectiveCustomerId;
+        await this.tools.calculateCart(
+          {
+            deliveryMethod: ctx.draftCheckout.deliveryMethod ?? DeliveryMethod.HOME_DELIVERY,
+            addressId: ctx.draftCheckout.addressId,
+            city: ctx.draftCheckout.city,
+            street: ctx.draftCheckout.street,
+            area: ctx.draftCheckout.area,
+            addressDescription: ctx.draftCheckout.addressDescription,
+            legacyPaymentMethod: ctx.draftCheckout.legacyPaymentMethod ?? PaymentMethod.BANK_TRANSFER,
+            notes: ctx.draftCheckout.notes,
+          },
+          ctx,
+        );
+        if (ctx.draftCheckout.confirmationHash) {
+          ctx.allowOrderConfirmation = true;
+          const confirmRes = await this.tools.confirmOrder(
+            { confirmed: true, notes: ctx.draftCheckout.notes },
+            ctx,
+          );
+          if (confirmRes.ok === true && ctx.createdOrder) {
+            ctx.draftCheckout = { orderState: 'IDLE' };
+            conv.draftCheckout = { orderState: 'IDLE' };
+            ctx.latestOrderSummary = undefined;
+            const okText =
+              lang === 'ar'
+                ? `تم اعتماد طلبك بنجاح! رقم الطلب: ${ctx.createdOrder.orderNumber}\nرقم الحوالة: ${asciiRef}\nالإجمالي: ${ctx.createdOrder.totalAmount} ${ctx.createdOrder.currency}`
+                : `Your order has been confirmed! Order number: ${ctx.createdOrder.orderNumber}\nTransfer Ref: ${asciiRef}\nTotal: ${ctx.createdOrder.totalAmount} ${ctx.createdOrder.currency}`;
+            const choices = deriveSmartActions('IDLE', 'post_order', lang, { hasCreatedOrder: true }).map((a) => ({
+              label: a.label,
+              value: a.value,
+            }));
+            const assistantTurn: StorefrontTurn = {
+              id: randomUUID(),
+              role: 'assistant',
+              text: okText,
+              language: lang,
+              orderState: 'IDLE',
+              choices,
+              orderSummary: null,
+              createdOrder: ctx.createdOrder,
+              createdAt: new Date().toISOString(),
+            };
+            conv.turns.push(userTurn, assistantTurn);
+            await this.saveConversation(conv);
+            const response: StorefrontChatResult = {
+              conversationId: conv.id,
+              guestSessionId,
+              language: lang,
+              usedFallback: false,
+              pricesUnlocked,
+              onboarding: conv.onboarding,
+              turn: assistantTurn,
+              recentProducts: conv.recentProducts,
+              orderSummary: null,
+              createdOrder: ctx.createdOrder,
+            };
+            if (clientMessageId) {
+              await this.cache.set(idemCacheKey(ownerKey, clientMessageId), response, IDEM_TTL_SECONDS);
+            }
+            return response;
+          }
+        }
+      }
+    }
+
     if (isGoToCartIntent || isAddAnotherIntent || isContinueCheckoutWebIntent) {
       if ((isGoToCartIntent || isContinueCheckoutWebIntent) && effectiveCustomerId && pricesUnlocked) {
         const summaryRes = await this.tools.buildAuthoritativeSummary(ctx);
@@ -1227,16 +1571,63 @@ export class StorefrontService {
         }
       }
       const hasItems = Boolean(ctx.latestOrderSummary && ctx.latestOrderSummary.items.length > 0);
+      let addressFormRequired = false;
+      let savedAddressActions: StorefrontAction[] | undefined;
+      let savedAddressText: string | undefined;
+
       if (isContinueCheckoutWebIntent && hasItems) {
-        ctx.draftCheckout.orderState = 'CART_CONFIRMATION';
-        conv.draftCheckout = ctx.draftCheckout;
+        if (effectiveCustomerId && typeof this.prisma?.customerAddress?.findFirst === 'function') {
+          const savedAddr = await this.prisma.customerAddress.findFirst({
+            where: { customerId: effectiveCustomerId, deletedAt: null },
+            orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
+            select: { id: true, city: true, street: true, district: true, notes: true },
+          });
+          ctx.draftCheckout.orderState = 'AWAITING_ADDRESS';
+          if (savedAddr) {
+            ctx.draftCheckout.savedAddressId = savedAddr.id;
+            const landmark = savedAddr.district || savedAddr.notes || '';
+            const addrLabel = [savedAddr.city, savedAddr.street, landmark].filter(Boolean).join(', ');
+            savedAddressText =
+              lang === 'ar'
+                ? `وجدنا عنوانك المحفوظ (${addrLabel}). هل تود اعتماده أم إضافة عنوان جديد؟`
+                : `We found your saved address (${addrLabel}). Would you like to use it or add a new one?`;
+            savedAddressActions =
+              lang === 'ar'
+                ? [
+                    { id: 'use_saved_address', label: `اعتماد العنوان: ${addrLabel}`, value: 'اعتماد العنوان المحفوظ' },
+                    { id: 'add_new_address', label: 'إضافة عنوان جديد', value: 'إضافة عنوان جديد' },
+                  ]
+                : [
+                    { id: 'use_saved_address', label: `Use address: ${addrLabel}`, value: 'Use saved address' },
+                    { id: 'add_new_address', label: 'Add new address', value: 'Add new address' },
+                  ];
+          } else {
+            addressFormRequired = true;
+            savedAddressText =
+              lang === 'ar'
+                ? 'لإتمام الطلب، يرجى إدخال عنوان التوصيل (المدينة، الشارع، أقرب معلم):'
+                : 'To complete your order, please enter your delivery address (City, Street, Landmark):';
+            savedAddressActions = [
+              {
+                id: 'add_new_address',
+                label: lang === 'ar' ? 'إضافة عنوان' : 'Add Address',
+                value: lang === 'ar' ? 'إضافة عنوان جديد' : 'Add new address',
+              },
+            ];
+          }
+          conv.draftCheckout = ctx.draftCheckout;
+        } else {
+          ctx.draftCheckout.orderState = 'CART_CONFIRMATION';
+          conv.draftCheckout = ctx.draftCheckout;
+        }
       }
 
       const quickReplyText = isContinueCheckoutWebIntent
         ? hasItems
-          ? lang === 'ar'
-            ? 'سلتك جاهزة! اختر طريقة الاستلام المناسبة أو أضف منتجاً آخر:'
-            : 'Your cart is ready! Choose your preferred fulfillment method or add another item:'
+          ? savedAddressText ??
+            (lang === 'ar'
+              ? 'سلتك جاهزة! اختر طريقة الاستلام المناسبة أو أضف منتجاً آخر:'
+              : 'Your cart is ready! Choose your preferred fulfillment method or add another item:')
           : lang === 'ar'
             ? 'سلتك فارغة حالياً. اكتب اسم المنتج الذي تبحث عنه وسأعرضه لك فوراً.'
             : 'Your cart is currently empty. Type the product name you are looking for and I will show it right away.'
@@ -1254,28 +1645,29 @@ export class StorefrontService {
 
       const fulfillmentActions: StorefrontAction[] | undefined =
         isContinueCheckoutWebIntent && hasItems
-          ? lang === 'ar'
-            ? [
-                { id: 'delivery_home', label: 'توصيل للمنزل', value: 'توصيل للمنزل' },
-                { id: 'pickup_point', label: 'نقطة استلام', value: 'نقطة استلام' },
-                { id: 'add_more_items', label: 'إضافة منتج', value: 'إضافة منتج' },
-              ]
-            : [
-                { id: 'delivery_home', label: 'Home Delivery', value: 'Home Delivery' },
-                { id: 'pickup_point', label: 'Pickup Point', value: 'Pickup Point' },
-                { id: 'add_more_items', label: 'Add Product', value: 'Add Product' },
-              ]
+          ? savedAddressActions ??
+            (lang === 'ar'
+              ? [
+                  { id: 'delivery_home', label: 'توصيل للمنزل', value: 'توصيل للمنزل' },
+                  { id: 'pickup_point', label: 'نقطة استلام', value: 'نقطة استلام' },
+                  { id: 'add_more_items', label: 'إضافة منتج', value: 'إضافة منتج' },
+                ]
+              : [
+                  { id: 'delivery_home', label: 'Home Delivery', value: 'Home Delivery' },
+                  { id: 'pickup_point', label: 'Pickup Point', value: 'Pickup Point' },
+                  { id: 'add_more_items', label: 'Add Product', value: 'Add Product' },
+                ])
           : undefined;
 
       const cartChoices: StorefrontChoice[] | undefined =
         isGoToCartIntent && !isContinueCheckoutWebIntent && hasItems
           ? lang === 'ar'
             ? [
-                { label: 'إضافة منتج', value: 'إضافة منتج' },
+                { label: 'إضافة منتج آخر', value: 'إضافة منتج آخر' },
                 { label: 'إكمال الطلب', value: 'إكمال الطلب' },
               ]
             : [
-                { label: 'Add product', value: 'Add product' },
+                { label: 'Add another product', value: 'Add another product' },
                 { label: 'Continue checkout', value: 'Continue checkout' },
               ]
           : undefined;
@@ -1286,9 +1678,10 @@ export class StorefrontService {
         text: quickReplyText,
         language: lang,
         ...(ctx.draftCheckout.orderState ? { orderState: ctx.draftCheckout.orderState } : {}),
+        ...(addressFormRequired ? { addressFormRequired: true } : {}),
         ...(fulfillmentActions ? { actions: fulfillmentActions } : {}),
         ...(cartChoices ? { choices: cartChoices } : {}),
-        orderSummary: ctx.latestOrderSummary ?? null,
+        orderSummary: savedAddressActions ? null : ctx.latestOrderSummary ?? null,
         createdOrder: null,
         createdAt: new Date().toISOString(),
       };
@@ -1303,7 +1696,7 @@ export class StorefrontService {
         onboarding: conv.onboarding,
         turn: assistantTurn,
         recentProducts: conv.recentProducts,
-        orderSummary: ctx.latestOrderSummary ?? null,
+        orderSummary: savedAddressActions ? null : ctx.latestOrderSummary ?? null,
         createdOrder: null,
       };
       if (clientMessageId) {
@@ -1486,18 +1879,22 @@ export class StorefrontService {
       if (!ctx.createdOrder && ctx.draftCheckout.orderState !== 'AWAITING_CONFIRMATION') {
         ctx.draftCheckout.orderState = 'CART_BUILDING';
       }
+      replyText = replyText
+        .replace(/(?:لم|لا)\s+توجد\s+منتجات\s+مشابهة[^\n]*/gi, '')
+        .replace(/(?:no\s+similar\s+products\s+found[^\n]*)/gi, '')
+        .trim();
       const followUpQuestion =
         lang === 'ar'
-          ? 'تمت إضافة المنتج إلى السلة ✅ هل تريد إضافة منتج آخر أم الاستمرار في إكمال الطلب؟'
-          : 'Added to your cart ✅ Would you like to add another product or continue checkout?';
-      if (!/(?:الاستمرار\s+في\s+إكمال\s+الطلب|السلة\s+والفاتورة|continue\s+checkout)/i.test(replyText)) {
+          ? 'تمت إضافة المنتج إلى السلة ✅ هل تريد إضافة منتج آخر أم إكمال الطلب؟'
+          : 'Added to your cart ✅ Would you like to add another item or continue checkout?';
+      if (!/(?:إكمال\s+الطلب|السلة\s+والفاتورة|continue\s+checkout)/i.test(replyText)) {
         replyText = replyText ? `${replyText}\n\n${followUpQuestion}` : followUpQuestion;
       }
       postAddChoices =
         lang === 'ar'
           ? [
               { label: 'إضافة منتج آخر', value: 'إضافة منتج آخر' },
-              { label: 'الاستمرار في إكمال الطلب', value: 'الاستمرار في إكمال الطلب' },
+              { label: 'إكمال الطلب', value: 'إكمال الطلب' },
             ]
           : [
               { label: 'Add another product', value: 'Add another product' },

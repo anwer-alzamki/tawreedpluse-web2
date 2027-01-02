@@ -90,6 +90,10 @@ export function StorefrontView({
   const [countryCode, setCountryCode] = useState("967");
   const [inlinePhoneInput, setInlinePhoneInput] = useState("");
   const [submittedPhoneTurns, setSubmittedPhoneTurns] = useState<Record<string, boolean>>({});
+  const [addressCity, setAddressCity] = useState("");
+  const [addressStreet, setAddressStreet] = useState("");
+  const [addressLandmark, setAddressLandmark] = useState("");
+  const [submittedAddressTurns, setSubmittedAddressTurns] = useState<Record<string, boolean>>({});
   const [isSending, setIsSending] = useState(false);
   const [pendingVerificationUrl, setPendingVerificationUrl] = useState<string | null>(null);
   const [pendingVerificationPhone, setPendingVerificationPhone] = useState<string | null>(null);
@@ -347,8 +351,8 @@ export function StorefrontView({
             },
             {
               id: "continue_checkout",
-              label: lang === "ar" ? "الاستمرار في إكمال الطلب" : "Continue checkout",
-              value: lang === "ar" ? "الاستمرار في إكمال الطلب" : "Continue checkout",
+              label: lang === "ar" ? "إكمال الطلب" : "Continue checkout",
+              value: lang === "ar" ? "إكمال الطلب" : "Continue checkout",
             },
           ],
           orderSummary: null,
@@ -689,6 +693,82 @@ export function StorefrontView({
                         >
                           {copy.send}
                         </Button>
+                      </form>
+                    )}
+
+                  {turn.id === lastTurn?.id &&
+                    turn.role === "assistant" &&
+                    turn.addressFormRequired &&
+                    !submittedAddressTurns[turn.id] && (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const city = addressCity.trim();
+                          const street = addressStreet.trim();
+                          const landmark = addressLandmark.trim();
+                          if (!city || !street || !landmark || isSending) return;
+                          setSubmittedAddressTurns((prev) => ({
+                            ...prev,
+                            [turn.id]: true,
+                          }));
+                          setAddressCity("");
+                          setAddressStreet("");
+                          setAddressLandmark("");
+                          void handleSendMessage(
+                            lang === "ar"
+                              ? `العنوان: ${city}، ${street}، ${landmark}`
+                              : `Address: ${city}, ${street}, ${landmark}`,
+                          );
+                        }}
+                        className="mt-2.5 flex flex-col gap-2 rounded-xl border border-emerald-200 bg-emerald-50/60 p-3"
+                        style={{ touchAction: "manipulation" }}
+                      >
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                          <input
+                            type="text"
+                            value={addressCity}
+                            onChange={(e) => setAddressCity(e.target.value)}
+                            placeholder={lang === "ar" ? "المدينة" : "City"}
+                            aria-label={lang === "ar" ? "المدينة" : "City"}
+                            disabled={isSending}
+                            style={{ fontSize: "16px" }}
+                            className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-base text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none"
+                          />
+                          <input
+                            type="text"
+                            value={addressStreet}
+                            onChange={(e) => setAddressStreet(e.target.value)}
+                            placeholder={lang === "ar" ? "الشارع" : "Street"}
+                            aria-label={lang === "ar" ? "الشارع" : "Street"}
+                            disabled={isSending}
+                            style={{ fontSize: "16px" }}
+                            className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-base text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none"
+                          />
+                          <input
+                            type="text"
+                            value={addressLandmark}
+                            onChange={(e) => setAddressLandmark(e.target.value)}
+                            placeholder={lang === "ar" ? "أقرب معلم" : "Nearest landmark"}
+                            aria-label={lang === "ar" ? "أقرب معلم" : "Nearest landmark"}
+                            disabled={isSending}
+                            style={{ fontSize: "16px" }}
+                            className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-base text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none"
+                          />
+                        </div>
+                        <div className="flex justify-end">
+                          <Button
+                            type="submit"
+                            size="sm"
+                            disabled={
+                              isSending ||
+                              !addressCity.trim() ||
+                              !addressStreet.trim() ||
+                              !addressLandmark.trim()
+                            }
+                          >
+                            {lang === "ar" ? "اعتماد العنوان" : "Confirm address"}
+                          </Button>
+                        </div>
                       </form>
                     )}
 
